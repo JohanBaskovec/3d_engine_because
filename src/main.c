@@ -26,6 +26,8 @@ typedef struct Options {
     float ao_radius;        /* < 0 = default (fits the scene) */
     float ao_power;
     bool show_ao;
+    float bloom;
+    bool no_fxaa;
     bool has_sun;           /* --sun given */
     Vec3 sun_direction;
 } Options;
@@ -51,6 +53,8 @@ static void print_usage(const char* exe) {
            "                    (default: fitted to the scene; 0 = off)\n"
            "  --ao-power X      ambient occlusion strength (default 2)\n"
            "  --show-ao         display the ambient occlusion buffer (debug view)\n"
+           "  --bloom X         glow around bright areas (default 0.04; 0 = off)\n"
+           "  --no-fxaa         disable anti-aliasing\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, Esc to quit.\n",
@@ -70,6 +74,7 @@ static Options parse_options(int argc, char** argv) {
         .shadow_distance = -1.0f,
         .ao_radius = -1.0f,
         .ao_power = 2.0f,
+        .bloom = 0.04f,
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validation") == 0) {
@@ -99,6 +104,10 @@ static Options parse_options(int argc, char** argv) {
             opts.ao_radius = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--ao-power") == 0 && i + 1 < argc) {
             opts.ao_power = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--bloom") == 0 && i + 1 < argc) {
+            opts.bloom = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--no-fxaa") == 0) {
+            opts.no_fxaa = true;
         } else if (strcmp(argv[i], "--show-ao") == 0) {
             opts.show_ao = true;
         } else if (strcmp(argv[i], "--show-cascades") == 0) {
@@ -273,11 +282,13 @@ int main(int argc, char** argv) {
          * room-sized scenes (Sponza's radius is about 17 m). */
         .ao_radius = has_model ? 0.06f * model_radius(&model) : 1.0f,
         .ao_power = opts.ao_power,
+        .bloom_strength = opts.bloom,
     };
     if (opts.shadow_distance >= 0.0f) lighting.shadow_distance = opts.shadow_distance;
     if (opts.ao_radius >= 0.0f) lighting.ao_radius = opts.ao_radius;
     renderer.show_cascades = opts.show_cascades;
     renderer.show_ao = opts.show_ao;
+    renderer.fxaa = !opts.no_fxaa;
     if (opts.env_path && !renderer_load_environment(&renderer, opts.env_path)) {
         LOG_WARN("Keeping the procedural sky");
     } else if (opts.env_path) {
@@ -325,9 +336,9 @@ int main(int argc, char** argv) {
         ++frame_count;
         ++fps_frames;
         if (now - fps_timer >= 1.0) {
-            char title[128];
-            snprintf(title, sizeof(title), "engine | %.0f fps | speed %.2f", fps_frames / (now - fps_timer),
-                     camera.move_speed);
+            char title[160];
+            snprintf(title, sizeof(title), "engine | %.0f fps | %u/%u drawn | speed %.2f",
+                     fps_frames / (now - fps_timer), renderer.stats_drawn, renderer.stats_total, camera.move_speed);
             window_set_title(&window, title);
             fps_timer = now;
             fps_frames = 0;

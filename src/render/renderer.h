@@ -8,6 +8,7 @@
 #include "render/model.h"
 #include "render/pipeline.h"
 #include "render/shadows.h"
+#include "render/postfx.h"
 #include "render/ssao.h"
 #include "render/swapchain.h"
 #include "render/texture.h"
@@ -58,6 +59,9 @@ typedef struct Lighting {
      * it stronger. */
     float ao_radius;
     float ao_power;
+    /* Glow around bright areas: how much of the blurred image is mixed in
+     * (0 = off). */
+    float bloom_strength;
 } Lighting;
 
 /* A renderer_draw_model call, recorded at the end of the frame. */
@@ -96,10 +100,6 @@ typedef struct Renderer {
     Pipeline blend_pipeline;  /* alpha-blended materials */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
-    Pipeline tonemap_pipeline; /* HDR target -> swapchain */
-    VkDescriptorSetLayout tonemap_set_layout;
-    VkDescriptorPool tonemap_pool;
-    VkDescriptorSet tonemap_set;
 
     /* Screen-sized render targets, recreated with the swapchain (which owns
      * the depth buffer). */
@@ -107,6 +107,7 @@ typedef struct Renderer {
     GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
     VkSampler nearest_sampler;
     Ssao ssao;
+    PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
     Texture white_texture;       /* bound for missing colour/data textures */
@@ -117,11 +118,18 @@ typedef struct Renderer {
     ShadowMap shadows;       /* sun shadow cascades */
     bool show_cascades;      /* debug: tint each shadow cascade */
     bool show_ao;            /* debug: display the ambient occlusion buffer */
+    bool fxaa;               /* smooth jagged edges (on by default) */
+
+    /* Primitives drawn in the lighting pass last frame, and how many were
+     * queued: the rest were outside the view. */
+    uint32_t stats_drawn;
+    uint32_t stats_total;
 
     /* The frame being built: begin_frame stores the view, draw_model queues,
      * end_frame records everything (shadows need all casters up front). */
     Camera frame_camera;
     Lighting frame_lighting;
+    Vec4 frustum[6]; /* camera frustum planes (inside: dot(xyz, p) + w >= 0) */
     QueuedDraw* queue;
     uint32_t queue_count;
     uint32_t queue_capacity;

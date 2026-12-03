@@ -16,6 +16,8 @@ Current state:
   alpha-masked materials cast cut-out shadows)
 - Screen-space ambient occlusion (SSAO), which darkens environment light in creases and corners
 - A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
+- Bloom (a soft glow around bright light) and FXAA anti-aliasing
+- Frustum culling: primitives outside the camera's view aren't drawn
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, and a grid of
   spheres showing how metallic and roughness change a material
 
@@ -94,6 +96,11 @@ build use `-DCMAKE_BUILD_TYPE=Release`.
 | `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
 | `--ao-power X`    | Ambient occlusion strength (default 2)               |
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
+| `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
+| `--no-fxaa`       | Disable anti-aliasing                                |
+
+The window title shows the frame rate and how many primitives were drawn out of those
+queued (the rest were outside the view).
 
 ### Controls
 
@@ -125,6 +132,7 @@ src/render/
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
+  postfx            Bloom, tone mapping and FXAA: HDR target -> swapchain
   model             Vertex format, materials, Model and ModelBuilder
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
@@ -179,20 +187,28 @@ so overlapping transparent surfaces can come out in the wrong order.
    mapped uniform buffer.
 5. Record the passes, each with the barriers that hand its outputs to the next:
    1. **Shadows**: one depth-only render per cascade (`shadows.c`).
-   2. **Depth prepass**: every opaque and alpha-masked primitive, writing depth and view-space
-      normals (`prepass.frag`).
+   2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
+      view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer (`ssao.c`).
    4. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
       opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
       pixel is shaded once), and finally every blended one.
-   5. **Tone mapping**: one full-screen triangle maps the HDR target to the swapchain image
-      (`tonemap.frag`).
+   5. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
+      back up (`postfx.c`).
+   6. **Tone mapping**: one full-screen triangle mixes in the bloom and maps the HDR target to
+      an 8-bit image (`tonemap.frag`).
+   7. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
+      (`fxaa.frag`).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence.
 7. Present.
 
-The screen-sized targets (depth, normals, HDR colour, AO) are shared by the frames in flight;
+Primitives are frustum-culled in the prepass and the lighting pass: the six planes of the
+camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
+its world-space bounding box is entirely behind one of them. Whole models are tested first.
+
+The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
 recreated along with the swapchain when the window is resized.
 
@@ -215,11 +231,12 @@ recreated along with the swapchain when the window is resized.
   ambient occlusion darken only this part, since the sun has real shadows.
 - **Emission** is added on top, and the result is written to the HDR target in linear light.
   Blended surfaces blend there too, before tone mapping.
-- **Tone mapping** (`tonemap.frag`) multiplies by the exposure, applies the Khronos PBR
-  Neutral curve, and writes to the sRGB swapchain, whose hardware sRGB encoding does the rest.
+- **Tone mapping** (`tonemap.frag`) mixes in the bloom, multiplies by the exposure, applies
+  the Khronos PBR Neutral curve and encodes to sRGB into an 8-bit image, which FXAA then
+  copies to the sRGB swapchain (see below).
 
 Lighting is set with a `Lighting` struct (sun direction, color and intensity; environment
-intensity; exposure; shadow distance; AO radius and power), which is passed to
+intensity; exposure; shadow distance; AO radius and power; bloom strength), which is passed to
 `renderer_begin_frame`.
 
 Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
@@ -298,10 +315,36 @@ blocked by nearby geometry:
 The result is raised to the AO power and multiplies the environment lighting. Blended surfaces
 aren't in the prepass, so they get none. `--show-ao` displays the buffer.
 
+## How post-processing works
+
+**Bloom** follows the downsample/upsample scheme from Call of Duty: Advanced Warfare (Jimenez,
+SIGGRAPH 2014), in two compute shaders over a half-resolution image with up to 6 mips:
+
+- `bloom_down.comp` builds each mip from the one above it (the first from the HDR target) with
+  a 13-tap filter that avoids the blockiness of a plain 2×2 average. The first pass weights
+  each group of samples by 1 / (1 + luma) (a "Karis average"), so a single very bright pixel,
+  such as a specular highlight, doesn't turn into a flickering square.
+- `bloom_up.comp` walks back up: each mip gets the one below it added on, blurred with a 3×3
+  tent filter. Mip 0 then holds the sum of blurs of every size, wide and narrow.
+- Tone mapping mixes it in: `mix(hdr, bloom / mips, strength)`. There is no brightness
+  threshold: everything glows a little, but only light far above 1 glows visibly, which keeps
+  it physically plausible (it mimics light scattering in a lens).
+
+**FXAA** (Lottes' Fast Approximate Anti-Aliasing, 3.11 "quality" variant, in `fxaa.frag`)
+works on the final image, so it needs no extra geometry work. Tone mapping writes sRGB-encoded
+colour to an 8-bit image, with its luma in alpha. For each pixel, FXAA:
+
+1. Skips it unless the luma contrast with its neighbours is high (not an edge).
+2. Decides whether the edge is horizontal or vertical, and which side is the other surface.
+3. Walks along the edge in both directions (up to 12 steps) until it ends.
+4. Blends with the neighbour across the edge, more near the edge's ends, where the stair
+   steps are, plus a little sub-pixel smoothing for thin features.
+
+The result is decoded back to linear, since the sRGB swapchain encodes it again on write.
+`--no-fxaa` copies the image unchanged.
+
 ## Ideas for next steps
 
-- Bloom and other post-processing, now that there is an HDR target
-- Frustum culling for the main passes (the shadow pass already culls per cascade)
 - SSAO at half resolution (it's the most expensive pass on software renderers)
 - Light probes for indirect light that SSAO can't see
 - Sorting transparent draws back to front
@@ -310,5 +353,6 @@ aren't in the prepass, so they get none. `--show-ao` displays the buffer.
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Multiple lights
 - A scene/entity system
-- Anti-aliasing (MSAA or a post-process filter such as FXAA/TAA)
+- Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
+- Lens effects on top of bloom: lens dirt, auto exposure from the scene's average brightness
 - Hot-reloading of shaders

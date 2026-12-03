@@ -1,0 +1,60 @@
+#version 450
+
+// Bloom, downsampling half: each mip of the bloom chain is the previous one
+// (or, for the first, the HDR image) at half size, filtered with the 13-tap
+// pattern from Jimenez, "Next Generation Post Processing in Call of Duty:
+// Advanced Warfare" (SIGGRAPH 2014): a wide, smooth filter that doesn't
+// flicker as the camera moves.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source; // bilinear, clamp to edge
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dest;
+layout(push_constant) uniform Push {
+    vec2 source_texel; // 1 / source size
+    uint first;        // 1 for the pass reading the HDR image
+} pc;
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// Karis average: the groups are averaged after compressing each with
+// x / (1 + luma(x)), and the result expanded back. Ordinary values pass
+// almost unchanged, but a single extremely bright pixel can't dominate the
+// average; without this it would flash as a big blob whenever it moved.
+vec3 karis(vec3 a, vec3 b, vec3 c, vec3 d) {
+    vec3 avg = (a + b + c + d) * 0.25;
+    return avg / (1.0 + luma(avg));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dest);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    vec2 t = pc.source_texel;
+
+    vec3 a = textureLod(source, uv + t * vec2(-2.0, -2.0), 0.0).rgb;
+    vec3 b = textureLod(source, uv + t * vec2(0.0, -2.0), 0.0).rgb;
+    vec3 c = textureLod(source, uv + t * vec2(2.0, -2.0), 0.0).rgb;
+    vec3 d = textureLod(source, uv + t * vec2(-2.0, 0.0), 0.0).rgb;
+    vec3 e = textureLod(source, uv, 0.0).rgb;
+    vec3 f = textureLod(source, uv + t * vec2(2.0, 0.0), 0.0).rgb;
+    vec3 g = textureLod(source, uv + t * vec2(-2.0, 2.0), 0.0).rgb;
+    vec3 h = textureLod(source, uv + t * vec2(0.0, 2.0), 0.0).rgb;
+    vec3 i = textureLod(source, uv + t * vec2(2.0, 2.0), 0.0).rgb;
+    vec3 j = textureLod(source, uv + t * vec2(-1.0, -1.0), 0.0).rgb;
+    vec3 k = textureLod(source, uv + t * vec2(1.0, -1.0), 0.0).rgb;
+    vec3 l = textureLod(source, uv + t * vec2(-1.0, 1.0), 0.0).rgb;
+    vec3 m = textureLod(source, uv + t * vec2(1.0, 1.0), 0.0).rgb;
+
+    // Five overlapping boxes: the inner one (j, k, l, m) counts for half,
+    // the four corner boxes for an eighth each.
+    vec3 color;
+    if (pc.first != 0u) {
+        color = karis(j, k, l, m) * 0.5 + (karis(a, b, d, e) + karis(b, c, e, f) + karis(d, e, g, h) +
+                                           karis(e, f, h, i)) * 0.125;
+        color /= max(1.0 - luma(color), 1e-4); // expand: inverse of x / (1 + luma(x))
+    } else {
+        color = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+    }
+    imageStore(dest, p, vec4(max(color, vec3(0.0)), 1.0));
+}

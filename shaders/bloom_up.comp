@@ -1,0 +1,29 @@
+#version 450
+
+// Bloom, upsampling half: from the smallest mip up, each mip adds the next
+// smaller one to itself, enlarged with a 3x3 tent filter. Mip 0 ends up
+// holding the image blurred at every scale at once, which looks like the
+// soft glow a lens gives around bright lights.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source; // the next smaller mip
+layout(set = 0, binding = 1, rgba16f) uniform image2D dest;
+layout(push_constant) uniform Push {
+    vec2 source_texel;
+    uint first;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dest);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    vec2 t = pc.source_texel;
+
+    vec3 sum = textureLod(source, uv, 0.0).rgb * 4.0;
+    sum += (textureLod(source, uv + t * vec2(0.0, -1.0), 0.0).rgb + textureLod(source, uv + t * vec2(-1.0, 0.0), 0.0).rgb +
+            textureLod(source, uv + t * vec2(1.0, 0.0), 0.0).rgb + textureLod(source, uv + t * vec2(0.0, 1.0), 0.0).rgb) * 2.0;
+    sum += textureLod(source, uv + t * vec2(-1.0, -1.0), 0.0).rgb + textureLod(source, uv + t * vec2(1.0, -1.0), 0.0).rgb +
+           textureLod(source, uv + t * vec2(-1.0, 1.0), 0.0).rgb + textureLod(source, uv + t * vec2(1.0, 1.0), 0.0).rgb;
+    imageStore(dest, p, vec4(imageLoad(dest, p).rgb + sum / 16.0, 1.0));
+}

@@ -33,6 +33,7 @@ typedef struct MaterialData {
 } MaterialData;
 
 #define MATERIAL_FLAG_NORMAL_MAP 1u
+#define MATERIAL_FLAG_BLEND 2u /* alpha-blended: not in the depth prepass, so no ambient occlusion */
 
 MaterialDesc material_desc_default(void) {
     MaterialDesc desc = {
@@ -192,7 +193,8 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
             .emissive_factor = vec4_from_vec3(desc->emissive_factor, 0.0f),
             .pbr = {desc->metallic_factor, desc->roughness_factor, desc->normal_scale, desc->occlusion_strength},
             .alpha_cutoff = desc->alpha_mode == ALPHA_MODE_MASK ? desc->alpha_cutoff : 0.0f,
-            .flags = has_normal_map ? MATERIAL_FLAG_NORMAL_MAP : 0u,
+            .flags = (has_normal_map ? MATERIAL_FLAG_NORMAL_MAP : 0u) |
+                     (desc->alpha_mode == ALPHA_MODE_BLEND ? MATERIAL_FLAG_BLEND : 0u),
         };
         memcpy((char*)m->material_buffer.mapped + stride * i, &data, sizeof(data));
 

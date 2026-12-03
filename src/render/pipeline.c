@@ -91,7 +91,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = has_depth && desc->depth_test,
         .depthWriteEnable = has_depth && desc->depth_write,
-        .depthCompareOp = VK_COMPARE_OP_LESS,
+        .depthCompareOp = desc->depth_equal_ok ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS,
     };
     VkPipelineColorBlendAttachmentState blend_attachment = {
         .blendEnable = desc->alpha_blend,
@@ -148,8 +148,8 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     if (frag) vkDestroyShaderModule(ctx->device, frag, NULL);
 }
 
-void pipeline_create_compute(GpuContext* ctx, const char* shader_path, VkDescriptorSetLayout set_layout,
-                             uint32_t push_constant_size, Pipeline* out) {
+void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkDescriptorSetLayout* set_layouts,
+                             uint32_t set_layout_count, uint32_t push_constant_size, Pipeline* out) {
     memset(out, 0, sizeof(*out));
     VkPushConstantRange push = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -158,8 +158,8 @@ void pipeline_create_compute(GpuContext* ctx, const char* shader_path, VkDescrip
     };
     VkPipelineLayoutCreateInfo layout_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1,
-        .pSetLayouts = &set_layout,
+        .setLayoutCount = set_layout_count,
+        .pSetLayouts = set_layouts,
         .pushConstantRangeCount = push_constant_size ? 1u : 0u,
         .pPushConstantRanges = &push,
     };

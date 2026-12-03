@@ -14,7 +14,8 @@ Current state:
   diffuse light and roughness-dependent reflections from every direction
 - A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
   alpha-masked materials cast cut-out shadows)
-- Tone mapping
+- Screen-space ambient occlusion (SSAO), which darkens environment light in creases and corners
+- A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, and a grid of
   spheres showing how metallic and roughness change a material
 
@@ -90,6 +91,9 @@ build use `-DCMAKE_BUILD_TYPE=Release`.
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
+| `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
+| `--ao-power X`    | Ambient occlusion strength (default 2)               |
+| `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
 
 ### Controls
 
@@ -120,6 +124,7 @@ src/render/
   texture           Texture upload, GPU mipmap generation, procedural textures
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
+  ssao              Screen-space ambient occlusion and its blur (compute)
   model             Vertex format, materials, Model and ModelBuilder
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
@@ -167,18 +172,29 @@ so overlapping transparent surfaces can come out in the wrong order.
 
 1. Wait on the frame's fence, so the GPU is done with this frame's command buffer and uniform buffer.
 2. Acquire a swapchain image. If the swapchain is out of date, recreate it and skip this frame.
-3. `renderer_draw_model` calls only queue the model and its transform: the shadow pass needs
-   every caster before the main pass can start.
+3. `renderer_draw_model` calls only queue the model and its transform: the passes below need
+   every model before the first can start.
 4. In `renderer_end_frame`, fit the shadow cascades to the view and the queued models, and
-   write per-frame `SceneData` (camera, lights, cascades) into a persistently mapped uniform
-   buffer.
-5. Record commands: the shadow pass (one depth-only render per cascade), then the main pass:
-   barriers to move images into attachment layouts, `vkCmdBeginRendering`, bind set 0 (scene
-   data, environment maps, shadow map), draw the skybox as one full-screen triangle, then every
-   opaque primitive and finally every blended one, each with one push constant and indexed draw.
+   write per-frame `SceneData` (camera, lights, cascades, AO settings) into a persistently
+   mapped uniform buffer.
+5. Record the passes, each with the barriers that hand its outputs to the next:
+   1. **Shadows**: one depth-only render per cascade (`shadows.c`).
+   2. **Depth prepass**: every opaque and alpha-masked primitive, writing depth and view-space
+      normals (`prepass.frag`).
+   3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
+      buffer (`ssao.c`).
+   4. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
+      opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
+      pixel is shaded once), and finally every blended one.
+   5. **Tone mapping**: one full-screen triangle maps the HDR target to the swapchain image
+      (`tonemap.frag`).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence.
 7. Present.
+
+The screen-sized targets (depth, normals, HDR colour, AO) are shared by the frames in flight;
+each pass's barrier also waits for the previous frame to finish reading them. They are
+recreated along with the swapchain when the window is resized.
 
 ## How shading works
 
@@ -195,12 +211,22 @@ so overlapping transparent surfaces can come out in the wrong order.
 - **Environment** (image-based lighting): diffuse light is looked up in the irradiance map by
   the surface normal. Reflections are looked up in the prefiltered map along the reflected
   view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
-  table (the "split sum" approximation). Occlusion maps darken only this part.
-- **Emission** is added on top. The result is multiplied by the exposure and tone mapped with
-  the Khronos PBR Neutral curve, then written to the sRGB swapchain.
+  table (the "split sum" approximation). The material's occlusion map and the screen-space
+  ambient occlusion darken only this part, since the sun has real shadows.
+- **Emission** is added on top, and the result is written to the HDR target in linear light.
+  Blended surfaces blend there too, before tone mapping.
+- **Tone mapping** (`tonemap.frag`) multiplies by the exposure, applies the Khronos PBR
+  Neutral curve, and writes to the sRGB swapchain, whose hardware sRGB encoding does the rest.
 
 Lighting is set with a `Lighting` struct (sun direction, color and intensity; environment
-intensity; exposure; shadow distance), which is passed to `renderer_begin_frame`.
+intensity; exposure; shadow distance; AO radius and power), which is passed to
+`renderer_begin_frame`.
+
+Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
+used. Shadows only block the sun, and screen-space AO only sees what's on screen within its
+radius. The light that leaks into Sponza's colonnades comes from openings several metres away,
+so it needs a real global illumination technique (light probes, baked or ray-traced
+occlusion).
 
 ## How image-based lighting works
 
@@ -229,12 +255,6 @@ energy, so extracting the sun from them wouldn't give a usable light.
 The procedural sky has no sun disk in it. The skybox shader draws the disk where the
 directional light comes from, so the sun's light isn't counted twice.
 
-Known approximations: blended surfaces are tone mapped one by one before blending (there is no
-HDR render target yet), generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
-used. Shadows only block the sun. Nothing blocks the environment light yet (there's no ambient
-occlusion beyond the model's own occlusion maps), so enclosed spaces like Sponza look too
-bright inside.
-
 ## How shadows work
 
 `shadows.c` implements cascaded shadow maps for the sun:
@@ -258,16 +278,37 @@ bright inside.
 
 `--show-cascades` tints the four cascades red, green, blue and yellow.
 
+## How ambient occlusion works
+
+`ssao.comp` estimates, for each pixel, how much of the hemisphere above the surface is
+blocked by nearby geometry:
+
+- The pixel's view-space position comes from the depth buffer (undoing the projection) and
+  its normal from the prepass. The prepass writes geometric normals; normal-map detail
+  would push samples below the surface.
+- 16 points are scattered in the hemisphere around the normal, within the AO radius: cosine
+  weighted, mostly close to the surface, with distance chosen independently of direction.
+  Each point is projected to the screen. If the depth buffer there shows a surface in front
+  of the point, the point is blocked. Blockers much farther than the radius are ignored, so
+  silhouettes don't get dark halos.
+- The pattern is rotated differently in each pixel of a 4×4 tile. `ssao_blur.comp` averages
+  exactly one tile, which removes the noise, and leaves out neighbours at a different depth so
+  occlusion doesn't bleed across edges.
+
+The result is raised to the AO power and multiplies the environment lighting. Blended surfaces
+aren't in the prepass, so they get none. `--show-ao` displays the buffer.
+
 ## Ideas for next steps
 
-- Screen-space ambient occlusion, so the environment light doesn't leak indoors
-- Frustum culling for the main pass (the shadow pass already culls per cascade)
-- An HDR render target with post-processing (bloom, proper blending before tone mapping)
+- Bloom and other post-processing, now that there is an HDR target
+- Frustum culling for the main passes (the shadow pass already culls per cascade)
+- SSAO at half resolution (it's the most expensive pass on software renderers)
+- Light probes for indirect light that SSAO can't see
 - Sorting transparent draws back to front
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - glTF animation and skinning
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Multiple lights
 - A scene/entity system
-- MSAA, HDR with tonemapping, post-processing
+- Anti-aliasing (MSAA or a post-process filter such as FXAA/TAA)
 - Hot-reloading of shaders

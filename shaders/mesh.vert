@@ -20,6 +20,10 @@ layout(location = 2) out vec2 v_uv;
 layout(location = 3) out vec4 v_color;
 layout(location = 4) out vec4 v_tangent;
 
+// The depth prepass and the lighting pass both use this shader; their depths
+// must match exactly for the lighting pass's LESS_OR_EQUAL test.
+invariant gl_Position;
+
 void main() {
     vec4 world = pc.model * vec4(in_position, 1.0);
     v_world_position = world.xyz;

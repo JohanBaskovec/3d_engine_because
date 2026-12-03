@@ -83,7 +83,7 @@ static const Pipeline* baker_pipeline(Baker* b, const char* shader_name, uint32_
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.comp.spv", SHADER_DIR, shader_name);
     Pipeline* p = &b->pipelines[b->pipeline_count++];
-    pipeline_create_compute(b->ctx, path, b->set_layout, push_size, p);
+    pipeline_create_compute(b->ctx, path, &b->set_layout, 1, push_size, p);
     return p;
 }
 

@@ -13,8 +13,6 @@ typedef struct MeshPushConstants {
     Mat4 normal_matrix;
 } MeshPushConstants;
 
-static const VkClearColorValue k_clear_color = {{0.02f, 0.02f, 0.03f, 1.0f}};
-
 static VkImageAspectFlags depth_aspect(VkFormat format) {
     bool has_stencil = format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     return VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -58,7 +56,15 @@ static void create_frames(Renderer* r) {
 
 #define SCENE_ENVIRONMENT_BINDINGS 4 /* bindings 1..4 */
 #define SCENE_SHADOW_BINDING 5
-#define SCENE_BINDING_COUNT 6
+#define SCENE_AO_BINDING 6
+#define SCENE_BINDING_COUNT 7
+#define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+#define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
+
+typedef struct TonemapPush {
+    float exposure;
+    uint32_t view; /* 0 = scene, 1 = ambient occlusion */
+} TonemapPush;
 #define CASCADE_BLEND_BAND 0.1f /* fraction of each cascade that fades into the next */
 
 /* Points every frame's set 0 at the current environment maps. Only call
@@ -116,14 +122,15 @@ static void create_descriptors(Renderer* r) {
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
 
     /* Set 0: per-frame scene data (binding 0), the environment maps
-     * (bindings 1..4) and the shadow map (binding 5); see scene.glsl. */
+     * (bindings 1..4), the shadow map (binding 5) and the ambient occlusion
+     * (binding 6); see scene.glsl. The SSAO compute shaders use it too. */
     VkDescriptorSetLayoutBinding bindings[SCENE_BINDING_COUNT];
     for (uint32_t i = 0; i < SCENE_BINDING_COUNT; ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = i,
             .descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
         };
     }
     VkDescriptorSetLayoutCreateInfo layout_info = {
@@ -177,6 +184,101 @@ static void create_descriptors(Renderer* r) {
     }
 }
 
+/* The tone-mapping pass's set: the HDR image and the AO buffer (for the
+ * debug view), both read with texelFetch. */
+static void create_tonemap_descriptors(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    VkDescriptorSetLayoutBinding bindings[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+    }
+    VkDescriptorSetLayoutCreateInfo layout_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2,
+        .pBindings = bindings,
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &r->tonemap_set_layout));
+    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2};
+    VkDescriptorPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &size,
+    };
+    VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &r->tonemap_pool));
+    VkDescriptorSetAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = r->tonemap_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &r->tonemap_set_layout,
+    };
+    VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &r->tonemap_set));
+
+    /* Screen-space buffers are read texel by texel; some of their formats
+     * can't be filtered linearly anyway. */
+    VkSamplerCreateInfo sampler = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    VK_CHECK(vkCreateSampler(ctx->device, &sampler, NULL, &r->nearest_sampler));
+}
+
+/* Screen-sized targets and everything that points at them. Only call while
+ * no frame is in flight. */
+static void create_targets(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    VkExtent2D extent = r->swapchain.extent;
+    gpu_image_create(ctx, extent, 1, HDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_target);
+    gpu_image_create(ctx, extent, 1, NORMAL_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &r->normal_target);
+    ssao_resize(ctx, &r->ssao, extent, r->swapchain.depth.view, r->normal_target.view, r->nearest_sampler);
+
+    VkDescriptorImageInfo tonemap_infos[2] = {
+        {.sampler = r->nearest_sampler, .imageView = r->hdr_target.view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {.sampler = r->nearest_sampler, .imageView = r->ssao.result.view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    };
+    VkWriteDescriptorSet writes[2 + FRAMES_IN_FLIGHT];
+    for (uint32_t i = 0; i < 2; ++i) {
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->tonemap_set,
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &tonemap_infos[i],
+        };
+    }
+    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
+        writes[2 + f] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->frames[f].scene_set,
+            .dstBinding = SCENE_AO_BINDING,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &tonemap_infos[1],
+        };
+    }
+    vkUpdateDescriptorSets(ctx->device, 2 + FRAMES_IN_FLIGHT, writes, 0, NULL);
+}
+
+static void destroy_targets(Renderer* r) {
+    gpu_image_destroy(&r->ctx, &r->hdr_target);
+    gpu_image_destroy(&r->ctx, &r->normal_target);
+}
+
 static void create_pipelines(Renderer* r) {
     VkPushConstantRange push_range = {
         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
@@ -195,17 +297,25 @@ static void create_pipelines(Renderer* r) {
         .set_layout_count = 2,
         .push_constant_ranges = &push_range,
         .push_constant_range_count = 1,
-        .color_format = r->swapchain.format,
+        .color_format = NORMAL_FORMAT,
         .depth_format = r->swapchain.depth.format,
         .depth_test = true,
         .depth_write = true,
         .alpha_blend = false,
     };
+    /* The prepass writes depth (and normals); the lighting pass then only
+     * shades the surfaces that ended up in front. */
+    desc.fragment_shader_path = SHADER_DIR "/prepass.frag.spv";
+    pipeline_create(&r->ctx, &desc, &r->prepass_pipeline);
+
+    desc.fragment_shader_path = SHADER_DIR "/mesh.frag.spv";
+    desc.color_format = HDR_FORMAT;
+    desc.depth_equal_ok = true;
+    desc.depth_write = false;
     pipeline_create(&r->ctx, &desc, &r->opaque_pipeline);
 
     /* Transparent surfaces test against depth but don't write it, so things
      * behind them still get drawn. (We don't sort them back to front yet.) */
-    desc.depth_write = false;
     desc.alpha_blend = true;
     pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
 
@@ -219,10 +329,22 @@ static void create_pipelines(Renderer* r) {
         .set_layout_count = 2,
         .push_constant_ranges = &push_range,
         .push_constant_range_count = 1,
-        .color_format = r->swapchain.format,
+        .color_format = HDR_FORMAT,
         .depth_format = r->swapchain.depth.format,
     };
     pipeline_create(&r->ctx, &sky, &r->skybox_pipeline);
+
+    VkPushConstantRange tonemap_push = {.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .size = sizeof(TonemapPush)};
+    PipelineDesc tonemap = {
+        .vertex_shader_path = SHADER_DIR "/fullscreen.vert.spv",
+        .fragment_shader_path = SHADER_DIR "/tonemap.frag.spv",
+        .set_layouts = &r->tonemap_set_layout,
+        .set_layout_count = 1,
+        .push_constant_ranges = &tonemap_push,
+        .push_constant_range_count = 1,
+        .color_format = r->swapchain.format,
+    };
+    pipeline_create(&r->ctx, &tonemap, &r->tonemap_pipeline);
 
     shadow_map_create_pipelines(&r->ctx, &r->shadows, set_layouts);
 }
@@ -231,6 +353,8 @@ static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->opaque_pipeline);
     pipeline_destroy(&r->ctx, &r->blend_pipeline);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
+    pipeline_destroy(&r->ctx, &r->prepass_pipeline);
+    pipeline_destroy(&r->ctx, &r->tonemap_pipeline);
     shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
 }
 
@@ -266,6 +390,8 @@ static void recreate_swapchain(Renderer* r) {
     swapchain_create(&r->swapchain, &r->ctx, r->window, old.handle);
     swapchain_destroy(&old, &r->ctx);
     r->window->resized = false;
+    destroy_targets(r);
+    create_targets(r);
 
     if (r->swapchain.format != old.format) {
         destroy_pipelines(r);
@@ -281,6 +407,9 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_frames(r);
     shadow_map_create(&r->ctx, &r->shadows);
     create_descriptors(r);
+    create_tonemap_descriptors(r);
+    ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
+    create_targets(r);
     create_pipelines(r);
     texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
     texture_create_flat_normal(&r->ctx, &r->flat_normal_texture);
@@ -295,6 +424,11 @@ void renderer_shutdown(Renderer* r) {
     vkDeviceWaitIdle(ctx->device);
 
     destroy_pipelines(r);
+    destroy_targets(r);
+    ssao_destroy(ctx, &r->ssao);
+    vkDestroySampler(ctx->device, r->nearest_sampler, NULL);
+    vkDestroyDescriptorPool(ctx->device, r->tonemap_pool, NULL);
+    vkDestroyDescriptorSetLayout(ctx->device, r->tonemap_set_layout, NULL);
     environment_destroy(ctx, &r->environment);
     gpu_image_destroy(ctx, &r->brdf_lut);
     shadow_map_destroy(ctx, &r->shadows);
@@ -381,7 +515,7 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
     s.view = mat4_look_at(camera->position, camera->target, camera->up);
     s.proj = mat4_perspective(camera->fov_y_radians, aspect, camera->near_z, camera->far_z);
     s.view_proj = mat4_mul(s.proj, s.view);
-    s.camera_position = vec4_from_vec3(camera->position, lighting->exposure);
+    s.camera_position = vec4_from_vec3(camera->position, 0.0f);
     s.sun_direction = vec4_from_vec3(vec3_normalize(lighting->sun_direction), 0.0f);
     s.sun_color = vec4_from_vec3(vec3_scale(lighting->sun_color, lighting->sun_intensity), 0.0f);
     s.environment = vec4(lighting->environment_intensity, (float)(r->environment.prefiltered.mip_levels - 1), 0.0f,
@@ -396,6 +530,7 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
     s.cascade_texel_size = vec4(texels[0], texels[1], texels[2], texels[3]);
     s.shadow = vec4(shadows_on ? 1.0f : 0.0f, 1.0f / SHADOW_MAP_SIZE, CASCADE_BLEND_BAND,
                     r->show_cascades ? 1.0f : 0.0f);
+    s.ao = vec4(lighting->ao_radius, lighting->ao_power, lighting->ao_radius > 0.0f ? 1.0f : 0.0f, 0.0f);
     return s;
 }
 
@@ -449,10 +584,15 @@ static float mat4_determinant3(Mat4 m) {
     return vec3_dot(r0, vec3_cross(r1, r2));
 }
 
-/* Draws the opaque (and alpha-masked) or the blended primitives of every
- * queued model. */
-static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, bool blended) {
-    const Pipeline* pipeline = blended ? &r->blend_pipeline : &r->opaque_pipeline;
+typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED } DrawPass;
+
+/* Draws the queued models' opaque (and alpha-masked) primitives, for the
+ * prepass or the lighting pass, or their blended primitives. */
+static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
+    const Pipeline* pipeline = pass == DRAW_PREPASS  ? &r->prepass_pipeline
+                               : pass == DRAW_OPAQUE ? &r->opaque_pipeline
+                                                     : &r->blend_pipeline;
+    bool blended = pass == DRAW_BLENDED;
     bool pipeline_bound = false;
 
     for (uint32_t q = 0; q < r->queue_count; ++q) {
@@ -495,41 +635,100 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, bool blended) {
     }
 }
 
-/* Records the main pass: sky, then the queued models, into the swapchain image. */
-static void record_main_pass(Renderer* r, VkCommandBuffer cmd) {
+static void set_viewport(VkCommandBuffer cmd, VkExtent2D extent) {
+    VkViewport viewport = {.width = (float)extent.width, .height = (float)extent.height, .maxDepth = 1.0f};
+    VkRect2D scissor = {{0, 0}, extent};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+}
+
+static const VkPipelineStageFlags2 k_depth_stages =
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+/* Depth prepass: depth and view-space normals of every opaque surface. */
+static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
     FrameData* f = &r->frames[r->frame_index];
-    VkImage color_image = r->swapchain.images[r->image_index];
     GpuImage* depth = &r->swapchain.depth;
 
-    /* Contents from the previous frame are discarded (UNDEFINED -> attachment). */
-    image_barrier(cmd, color_image, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    /* The depth image is shared between frames in flight, so also wait for the
-     * previous frame's depth writes to finish before clearing it. */
+    /* Both targets are shared by the frames in flight: wait for the previous
+     * frame to finish reading them, then discard their contents. */
     image_barrier(cmd, depth->handle, depth_aspect(depth->format),
-                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                  k_depth_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_NONE, k_depth_stages,
                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-    VkRenderingAttachmentInfo color_attachment = {
+    VkRenderingAttachmentInfo normal_attachment = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = r->swapchain.views[r->image_index],
+        .imageView = r->normal_target.view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.color = k_clear_color},
+        .clearValue = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}, /* facing the camera */
     };
     VkRenderingAttachmentInfo depth_attachment = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = depth->view,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue = {.depthStencil = {1.0f, 0}},
+    };
+    VkRenderingInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, r->swapchain.extent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &normal_attachment,
+        .pDepthAttachment = &depth_attachment,
+    };
+    vkCmdBeginRendering(cmd, &rendering);
+    set_viewport(cmd, r->swapchain.extent);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
+                            NULL);
+    draw_queue_pass(r, cmd, DRAW_PREPASS);
+    vkCmdEndRendering(cmd);
+
+    /* From here on depth is only read: by SSAO, and by the lighting pass's
+     * depth test. */
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), k_depth_stages,
+                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  k_depth_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* Lighting pass: sky, then the queued models, into the HDR target. */
+static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
+    FrameData* f = &r->frames[r->frame_index];
+    GpuImage* depth = &r->swapchain.depth;
+
+    /* The previous frame's tone mapping may still be reading it. */
+    image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    VkRenderingAttachmentInfo color_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = r->hdr_target.view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, /* the sky covers every pixel */
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingAttachmentInfo depth_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth->view,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
     };
     VkRenderingInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -540,18 +739,10 @@ static void record_main_pass(Renderer* r, VkCommandBuffer cmd) {
         .pDepthAttachment = &depth_attachment,
     };
     vkCmdBeginRendering(cmd, &rendering);
+    set_viewport(cmd, r->swapchain.extent);
 
-    VkViewport viewport = {
-        .width = (float)r->swapchain.extent.width,
-        .height = (float)r->swapchain.extent.height,
-        .maxDepth = 1.0f,
-    };
-    VkRect2D scissor = {{0, 0}, r->swapchain.extent};
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-    /* All graphics pipelines have compatible layouts, so set 0 stays bound
-     * when switching between them. */
+    /* All mesh and sky pipelines have compatible layouts, so set 0 stays
+     * bound when switching between them. */
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->skybox_pipeline.handle);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->skybox_pipeline.layout, 0, 1, &f->scene_set, 0,
                             NULL);
@@ -561,8 +752,46 @@ static void record_main_pass(Renderer* r, VkCommandBuffer cmd) {
     vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
-    draw_queue_pass(r, cmd, false);
-    draw_queue_pass(r, cmd, true);
+    draw_queue_pass(r, cmd, DRAW_OPAQUE);
+    draw_queue_pass(r, cmd, DRAW_BLENDED);
+    vkCmdEndRendering(cmd);
+
+    image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* Tone mapping: HDR target -> swapchain image. */
+static void record_tonemap_pass(Renderer* r, VkCommandBuffer cmd) {
+    image_barrier(cmd, r->swapchain.images[r->image_index], VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo color_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = r->swapchain.views[r->image_index],
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, r->swapchain.extent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_attachment,
+    };
+    vkCmdBeginRendering(cmd, &rendering);
+    set_viewport(cmd, r->swapchain.extent);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->tonemap_pipeline.handle);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->tonemap_pipeline.layout, 0, 1, &r->tonemap_set,
+                            0, NULL);
+    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    TonemapPush push = {r->frame_lighting.exposure, r->show_ao ? 1u : 0u};
+    vkCmdPushConstants(cmd, r->tonemap_pipeline.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
 }
 
@@ -613,7 +842,10 @@ void renderer_end_frame(Renderer* r) {
     VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
 
     shadow_record(r, f->cmd, &cascades, shadows_on);
-    record_main_pass(r, f->cmd);
+    record_prepass(r, f->cmd);
+    ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
+    record_lighting_pass(r, f->cmd);
+    record_tonemap_pass(r, f->cmd);
 
     image_barrier(f->cmd, r->swapchain.images[r->image_index], VK_IMAGE_ASPECT_COLOR_BIT,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,

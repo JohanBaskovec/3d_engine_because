@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Averages the raw ambient occlusion over 4x4 pixels, exactly one tile of
+// ssao.comp's rotation pattern, which removes its noise. Neighbours at a
+// clearly different depth (across an object's edge) are left out, so
+// occlusion doesn't bleed from one surface onto another.
+
+#include "scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
+layout(set = 1, binding = 2, r32f) uniform readonly image2D ao_in;
+layout(set = 1, binding = 3, r32f) uniform writeonly image2D ao_out;
+
+float view_distance(ivec2 p) {
+    float depth = texelFetch(depth_buffer, p, 0).r;
+    return scene.proj[3][2] / (depth + scene.proj[2][2]); // -z, see view_position_from_depth
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(ao_out);
+    if (any(greaterThanEqual(p, size))) return;
+
+    float center = view_distance(p);
+    float sum = 0.0, weight_sum = 0.0;
+    for (int y = -2; y < 2; ++y) {
+        for (int x = -2; x < 2; ++x) {
+            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
+            float w = max(0.0, 1.0 - abs(view_distance(q) - center) / (0.05 * center));
+            sum += imageLoad(ao_in, q).r * w;
+            weight_sum += w;
+        }
+    }
+    imageStore(ao_out, p, vec4(weight_sum > 0.0 ? sum / weight_sum : imageLoad(ao_in, p).r));
+}

@@ -8,6 +8,7 @@
 #include "render/model.h"
 #include "render/pipeline.h"
 #include "render/shadows.h"
+#include "render/ssao.h"
 #include "render/swapchain.h"
 #include "render/texture.h"
 
@@ -19,7 +20,7 @@ typedef struct SceneData {
     Mat4 view;
     Mat4 proj;
     Mat4 view_proj;
-    Vec4 camera_position; /* xyz; w = exposure */
+    Vec4 camera_position; /* xyz; w unused */
     Vec4 sun_direction;   /* xyz, towards the sun */
     Vec4 sun_color;       /* rgb, premultiplied by intensity */
     Vec4 environment;     /* x: environment intensity, y: max LOD of the prefiltered map */
@@ -27,6 +28,7 @@ typedef struct SceneData {
     Vec4 cascade_splits;     /* view-space distance where each cascade ends */
     Vec4 cascade_texel_size; /* world-space size of a shadow map texel, per cascade */
     Vec4 shadow;             /* x: on, y: 1 / map size, z: cascade blend band, w: tint cascades */
+    Vec4 ao;                 /* x: radius, y: power, z: on */
 } SceneData;
 
 typedef struct Camera {
@@ -47,10 +49,15 @@ typedef struct Lighting {
     /* Light from the environment map (see renderer_load_environment):
      * diffuse light and reflections from every direction. */
     float environment_intensity;
-    float exposure;
+    float exposure; /* overall brightness multiplier before tone mapping */
     /* How far from the camera the sun casts shadows; 0 = no shadows. Shorter
      * distances give sharper shadows. */
-    float shadow_distance; /* overall brightness multiplier before tone mapping */
+    float shadow_distance;
+    /* Screen-space ambient occlusion darkens environment light in creases
+     * and enclosed spaces. Radius in world units (0 = off); power > 1 makes
+     * it stronger. */
+    float ao_radius;
+    float ao_power;
 } Lighting;
 
 /* A renderer_draw_model call, recorded at the end of the frame. */
@@ -88,6 +95,18 @@ typedef struct Renderer {
     Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
     Pipeline blend_pipeline;  /* alpha-blended materials */
     Pipeline skybox_pipeline; /* environment behind everything */
+    Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
+    Pipeline tonemap_pipeline; /* HDR target -> swapchain */
+    VkDescriptorSetLayout tonemap_set_layout;
+    VkDescriptorPool tonemap_pool;
+    VkDescriptorSet tonemap_set;
+
+    /* Screen-sized render targets, recreated with the swapchain (which owns
+     * the depth buffer). */
+    GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */
+    GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
+    VkSampler nearest_sampler;
+    Ssao ssao;
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
     Texture white_texture;       /* bound for missing colour/data textures */
@@ -97,6 +116,7 @@ typedef struct Renderer {
     Environment environment; /* skybox and the lighting maps baked from it */
     ShadowMap shadows;       /* sun shadow cascades */
     bool show_cascades;      /* debug: tint each shadow cascade */
+    bool show_ao;            /* debug: display the ambient occlusion buffer */
 
     /* The frame being built: begin_frame stores the view, draw_model queues,
      * end_frame records everything (shadows need all casters up front). */

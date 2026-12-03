@@ -25,6 +25,7 @@ typedef struct PipelineDesc {
     VkFormat color_format; /* VK_FORMAT_UNDEFINED for no colour attachment */
     VkFormat depth_format; /* VK_FORMAT_UNDEFINED for no depth attachment */
     bool depth_test;       /* compare against the depth buffer (LESS) */
+    bool depth_equal_ok;   /* LESS_OR_EQUAL instead: redraw what a depth prepass laid down */
     bool depth_write;
     bool alpha_blend;      /* standard "over" blending: src * a + dst * (1 - a) */
     /* Depth bias (both 0 = off): pushes depth away from the viewer by a
@@ -37,9 +38,9 @@ typedef struct PipelineDesc {
  * survive window resizes), cull mode and front face (so one pipeline serves
  * single- and double-sided materials and mirrored transforms). */
 void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out);
-/* Compute pipeline with one descriptor set and optional push constants. */
-void pipeline_create_compute(GpuContext* ctx, const char* shader_path, VkDescriptorSetLayout set_layout,
-                             uint32_t push_constant_size, Pipeline* out);
+/* Compute pipeline with the given descriptor sets and optional push constants. */
+void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkDescriptorSetLayout* set_layouts,
+                             uint32_t set_layout_count, uint32_t push_constant_size, Pipeline* out);
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline);
 
 #endif

@@ -3,35 +3,17 @@
 
 // Physically based shading following the glTF 2.0 metallic-roughness model
 // (glTF spec, Appendix B): a Lambert diffuse lobe plus a GGX / Smith /
-// Schlick-Fresnel specular lobe, lit by an optional directional "sun" and by
-// image-based lighting from the environment, then tone mapped for display.
+// Schlick-Fresnel specular lobe, lit by an optional directional "sun" (with
+// shadows) and by image-based lighting from the environment (with ambient
+// occlusion). Writes linear HDR colour; tonemap.frag maps it for display.
 
 #include "scene.glsl"
 
-// Per-material data (set 1).
-layout(set = 1, binding = 0) uniform sampler2D base_color_texture;         // sRGB
-layout(set = 1, binding = 1) uniform sampler2D metallic_roughness_texture; // g = roughness, b = metallic
-layout(set = 1, binding = 2) uniform sampler2D normal_texture;             // tangent space
-layout(set = 1, binding = 3) uniform sampler2D occlusion_texture;          // r = occlusion
-layout(set = 1, binding = 4) uniform sampler2D emissive_texture;           // sRGB
-layout(set = 1, binding = 5) uniform MaterialData {
-    vec4 base_color_factor;
-    vec4 emissive_factor; // rgb
-    vec4 pbr;             // x: metallic, y: roughness, z: normal scale, w: occlusion strength
-    float alpha_cutoff;   // 0 = no alpha test
-    uint flags;
-} material;
+#include "surface.glsl"
 
-const uint MATERIAL_FLAG_NORMAL_MAP = 1u;
 const float PI = 3.14159265359;
 
-layout(location = 0) in vec3 v_world_position;
-layout(location = 1) in vec3 v_normal;
-layout(location = 2) in vec2 v_uv;
-layout(location = 3) in vec4 v_color;
-layout(location = 4) in vec4 v_tangent;
-
-layout(location = 0) out vec4 out_color;
+layout(location = 0) out vec4 out_color; // linear HDR; tone mapped later (tonemap.frag)
 
 // --- Sun shadows -------------------------------------------------------------
 
@@ -78,22 +60,6 @@ float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
         lit = mix(lit, next, smoothstep(band_start, 1.0, t));
     }
     return lit;
-}
-
-// Shading normal: the interpolated vertex normal, perturbed by the normal map.
-vec3 shading_normal() {
-    vec3 ng = normalize(v_normal);
-    if ((material.flags & MATERIAL_FLAG_NORMAL_MAP) == 0u) return ng;
-
-    // Build the tangent frame (TBN) and re-orthogonalize it after interpolation.
-    vec3 t = v_tangent.xyz - ng * dot(ng, v_tangent.xyz);
-    if (dot(t, t) < 1e-12) return ng;
-    t = normalize(t);
-    vec3 b = cross(ng, t) * (v_tangent.w < 0.0 ? -1.0 : 1.0);
-
-    vec3 tn = texture(normal_texture, v_uv).xyz * 2.0 - 1.0;
-    tn.xy *= material.pbr.z;
-    return normalize(mat3(t, b, ng) * tn);
 }
 
 void main() {
@@ -152,14 +118,17 @@ void main() {
     vec3 prefiltered = textureLod(prefiltered_map, reflected, roughness * scene.environment.y).rgb;
     vec2 brdf = texture(brdf_lut, vec2(n_dot_v, roughness)).rg;
     vec3 ambient = diffuse_color * irradiance + prefiltered * (f0 * brdf.x + brdf.y);
-    // Occlusion only darkens environment light (direct light would need shadows).
+    // Occlusion only darkens environment light (the sun has real shadows):
+    // the material's baked occlusion map times screen-space ambient occlusion.
     float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, v_uv).r - 1.0);
+    // Blended surfaces aren't in the depth prepass the SSAO was computed from.
+    if (scene.ao.z != 0.0 && (material.flags & MATERIAL_FLAG_BLEND) == 0u) {
+        occlusion *= pow(texelFetch(ao_map, ivec2(gl_FragCoord.xy), 0).r, scene.ao.y);
+    }
     color += ambient * occlusion * scene.environment.x;
 
     // --- Emission ----------------------------------------------------------
     color += texture(emissive_texture, v_uv).rgb * material.emissive_factor.rgb;
-
-    color = tone_map_pbr_neutral(color * scene.camera_position.w);
 
     // Debug view: tint each cascade (red, green, blue, yellow).
     if (scene.shadow.w != 0.0 && n_dot_l > 0.0 && cascade >= 0) {

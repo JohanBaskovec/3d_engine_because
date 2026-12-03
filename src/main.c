@@ -23,6 +23,9 @@ typedef struct Options {
     float env_intensity;
     float shadow_distance;  /* < 0 = default (fits the scene) */
     bool show_cascades;
+    float ao_radius;        /* < 0 = default (fits the scene) */
+    float ao_power;
+    bool show_ao;
     bool has_sun;           /* --sun given */
     Vec3 sun_direction;
 } Options;
@@ -44,6 +47,10 @@ static void print_usage(const char* exe) {
            "                    (default: fitted to the scene; 0 = no shadows)\n"
            "  --show-cascades   tint each shadow cascade (debug view)\n"
            "  --sun X,Y,Z       direction towards the sun\n"
+           "  --ao-radius X     ambient occlusion radius in world units\n"
+           "                    (default: fitted to the scene; 0 = off)\n"
+           "  --ao-power X      ambient occlusion strength (default 2)\n"
+           "  --show-ao         display the ambient occlusion buffer (debug view)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, Esc to quit.\n",
@@ -61,6 +68,8 @@ static Options parse_options(int argc, char** argv) {
         .sun_intensity = -1.0f,
         .env_intensity = 1.0f,
         .shadow_distance = -1.0f,
+        .ao_radius = -1.0f,
+        .ao_power = 2.0f,
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validation") == 0) {
@@ -86,6 +95,12 @@ static Options parse_options(int argc, char** argv) {
             opts.env_intensity = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--shadow-distance") == 0 && i + 1 < argc) {
             opts.shadow_distance = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--ao-radius") == 0 && i + 1 < argc) {
+            opts.ao_radius = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--ao-power") == 0 && i + 1 < argc) {
+            opts.ao_power = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--show-ao") == 0) {
+            opts.show_ao = true;
         } else if (strcmp(argv[i], "--show-cascades") == 0) {
             opts.show_cascades = true;
         } else if (strcmp(argv[i], "--sun") == 0 && i + 1 < argc) {
@@ -254,9 +269,15 @@ int main(int argc, char** argv) {
         .exposure = opts.exposure,
         /* Shadows reach about as far as the scene is big (the demo floor is 40 m). */
         .shadow_distance = has_model ? 3.0f * model_radius(&model) : 30.0f,
+        /* Ambient occlusion looks for blockers within about a metre in
+         * room-sized scenes (Sponza's radius is about 17 m). */
+        .ao_radius = has_model ? 0.06f * model_radius(&model) : 1.0f,
+        .ao_power = opts.ao_power,
     };
     if (opts.shadow_distance >= 0.0f) lighting.shadow_distance = opts.shadow_distance;
+    if (opts.ao_radius >= 0.0f) lighting.ao_radius = opts.ao_radius;
     renderer.show_cascades = opts.show_cascades;
+    renderer.show_ao = opts.show_ao;
     if (opts.env_path && !renderer_load_environment(&renderer, opts.env_path)) {
         LOG_WARN("Keeping the procedural sky");
     } else if (opts.env_path) {

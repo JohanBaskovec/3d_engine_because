@@ -15,5 +15,5 @@ void main() {
     float disk = smoothstep(cos(radians(0.55)), cos(radians(0.45)), cos_angle);
     color += scene.sun_color.rgb * disk * 50.0;
 
-    out_color = vec4(tone_map_pbr_neutral(color * scene.camera_position.w), 1.0);
+    out_color = vec4(color, 1.0); // linear HDR
 }

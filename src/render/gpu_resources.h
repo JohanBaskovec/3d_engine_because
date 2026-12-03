@@ -1,0 +1,36 @@
+#ifndef ENGINE_GPU_RESOURCES_H
+#define ENGINE_GPU_RESOURCES_H
+
+#include "render/gpu_context.h"
+
+typedef struct GpuBuffer {
+    VkBuffer handle;
+    VkDeviceMemory memory;
+    VkDeviceSize size;
+    void* mapped; /* non-NULL for host-visible buffers (persistently mapped) */
+} GpuBuffer;
+
+typedef struct GpuImage {
+    VkImage handle;
+    VkDeviceMemory memory;
+    VkImageView view;
+    VkFormat format;
+    VkExtent2D extent;
+} GpuImage;
+
+uint32_t gpu_find_memory_type(const GpuContext* ctx, uint32_t type_bits, VkMemoryPropertyFlags properties);
+
+/* Host-visible buffers are mapped on creation and stay mapped. */
+void gpu_buffer_create(GpuContext* ctx, VkDeviceSize size, VkBufferUsageFlags usage,
+                       VkMemoryPropertyFlags properties, GpuBuffer* out);
+void gpu_buffer_destroy(GpuContext* ctx, GpuBuffer* buffer);
+
+/* Creates a device-local buffer and fills it via a staging buffer. */
+void gpu_buffer_create_device_local(GpuContext* ctx, const void* data, VkDeviceSize size,
+                                    VkBufferUsageFlags usage, GpuBuffer* out);
+
+void gpu_image_create(GpuContext* ctx, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,
+                      VkImageAspectFlags aspect, GpuImage* out);
+void gpu_image_destroy(GpuContext* ctx, GpuImage* image);
+
+#endif

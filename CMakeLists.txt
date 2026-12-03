@@ -1,0 +1,83 @@
+cmake_minimum_required(VERSION 3.20)
+project(engine LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(Vulkan REQUIRED)
+find_package(glfw3 3.3 QUIET)
+if(NOT glfw3_FOUND)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GLFW REQUIRED IMPORTED_TARGET glfw3)
+    add_library(glfw ALIAS PkgConfig::GLFW)
+endif()
+
+# ---------------------------------------------------------------------------
+# Shaders: GLSL -> SPIR-V
+# ---------------------------------------------------------------------------
+find_program(GLSLC glslc HINTS $ENV{VULKAN_SDK}/bin)
+find_program(GLSLANG glslangValidator HINTS $ENV{VULKAN_SDK}/bin)
+if(NOT GLSLC AND NOT GLSLANG)
+    message(FATAL_ERROR "Need glslc or glslangValidator to compile shaders")
+endif()
+
+set(SHADER_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/shaders)
+set(SHADER_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS
+    ${SHADER_SRC_DIR}/*.vert ${SHADER_SRC_DIR}/*.frag ${SHADER_SRC_DIR}/*.comp)
+
+set(SPIRV_OUTPUTS)
+foreach(SHADER ${SHADER_SOURCES})
+    get_filename_component(NAME ${SHADER} NAME)
+    set(SPIRV ${SHADER_OUT_DIR}/${NAME}.spv)
+    if(GLSLC)
+        set(COMPILE_CMD ${GLSLC} --target-env=vulkan1.3 -o ${SPIRV} ${SHADER})
+    else()
+        set(COMPILE_CMD ${GLSLANG} -V --target-env vulkan1.3 -o ${SPIRV} ${SHADER})
+    endif()
+    add_custom_command(
+        OUTPUT ${SPIRV}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT_DIR}
+        COMMAND ${COMPILE_CMD}
+        DEPENDS ${SHADER}
+        COMMENT "Compiling shader ${NAME}"
+        VERBATIM)
+    list(APPEND SPIRV_OUTPUTS ${SPIRV})
+endforeach()
+add_custom_target(shaders DEPENDS ${SPIRV_OUTPUTS})
+
+# ---------------------------------------------------------------------------
+# Engine executable
+# ---------------------------------------------------------------------------
+add_executable(engine
+    src/main.c
+    src/core/log.c
+    src/core/file.c
+    src/platform/window.c
+    src/render/gpu_context.c
+    src/render/gpu_resources.c
+    src/render/swapchain.c
+    src/render/pipeline.c
+    src/render/mesh.c
+    src/render/renderer.c
+)
+add_dependencies(engine shaders)
+
+target_include_directories(engine PRIVATE src)
+target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw)
+if(UNIX)
+    target_link_libraries(engine PRIVATE m)
+endif()
+target_compile_definitions(engine PRIVATE SHADER_DIR="${SHADER_OUT_DIR}")
+
+if(MSVC)
+    target_compile_options(engine PRIVATE /W4)
+else()
+    target_compile_options(engine PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wno-unused-parameter)
+endif()

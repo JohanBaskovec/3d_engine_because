@@ -1,0 +1,38 @@
+#ifndef ENGINE_GPU_CONTEXT_H
+#define ENGINE_GPU_CONTEXT_H
+
+#include <stdbool.h>
+#include <vulkan/vulkan.h>
+
+#include "platform/window.h"
+
+/* Everything that lives for the whole program: instance, device, queues. */
+typedef struct GpuContext {
+    VkInstance instance;
+    VkDebugUtilsMessengerEXT debug_messenger;
+    VkSurfaceKHR surface;
+
+    VkPhysicalDevice physical_device;
+    VkPhysicalDeviceProperties properties;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+
+    VkDevice device;
+    uint32_t graphics_family;
+    uint32_t present_family;
+    VkQueue graphics_queue;
+    VkQueue present_queue;
+
+    /* Pool for short-lived command buffers (uploads, one-off transfers). */
+    VkCommandPool immediate_pool;
+
+    bool validation_enabled;
+} GpuContext;
+
+void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);
+void gpu_context_shutdown(GpuContext* ctx);
+
+/* Record and synchronously submit a one-off command buffer. */
+VkCommandBuffer gpu_immediate_begin(GpuContext* ctx);
+void gpu_immediate_submit(GpuContext* ctx, VkCommandBuffer cmd);
+
+#endif

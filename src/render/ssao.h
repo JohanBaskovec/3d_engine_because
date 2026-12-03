@@ -8,8 +8,9 @@
 
 /*
  * Screen-space ambient occlusion: from the depth prepass's depth and normals,
- * estimates how enclosed each pixel's surface is (ssao.comp), then smooths
- * the result (ssao_blur.comp). mesh.frag darkens environment light with it.
+ * estimates how enclosed each pixel's surface is (ssao.comp, at half
+ * resolution), then smooths and upsamples the result without blurring across
+ * depth edges (ssao_blur.comp). mesh.frag darkens environment light with it.
  */
 typedef struct Ssao {
     VkDescriptorSetLayout set_layout; /* set 1 of both compute shaders */
@@ -17,8 +18,8 @@ typedef struct Ssao {
     VkDescriptorSet set;
     Pipeline pipeline;
     Pipeline blur_pipeline;
-    GpuImage raw;    /* R32F, noisy */
-    GpuImage result; /* R32F, blurred; sampled by mesh.frag */
+    GpuImage raw;    /* R32F, noisy, half resolution */
+    GpuImage result; /* R32F, blurred, full resolution; sampled by mesh.frag */
 } Ssao;
 
 void ssao_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Ssao* out);

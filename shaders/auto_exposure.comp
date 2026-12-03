@@ -1,0 +1,63 @@
+#version 450
+
+// Auto exposure, step 2: turn the histogram into the scene's average
+// brightness, and ease the exposure towards it the way eyes adapt.
+//
+// The average is taken in log2 (a geometric mean, which matches how we
+// perceive brightness), ignoring the darkest and brightest few percent of
+// pixels so that a small light or a deep shadow doesn't swing the exposure.
+// The result moves towards that target exponentially, in stops, faster when
+// the scene gets brighter than when it gets darker. Tone mapping divides by it.
+// It also clears the histogram for the next frame.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer Histogram { uint bins[256]; } histogram;
+layout(set = 0, binding = 1) buffer Exposure {
+    float adapted_luminance; // 0 = none yet: jump straight to the target
+} exposure;
+layout(push_constant) uniform Push {
+    float min_log2;
+    float log2_range;
+    float dt;          // seconds since the last frame
+    float speed_up;    // adaptation rate (1/s) when the scene gets brighter...
+    float speed_down;  // ...and darker
+    float low_cut;     // fraction of the darkest pixels ignored
+    float high_cut;    // ...and of the brightest
+} pc;
+
+shared uint counts[256];
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    counts[i] = histogram.bins[i];
+    histogram.bins[i] = 0u;
+    memoryBarrierShared();
+    barrier();
+    if (i != 0u) return;
+
+    uint total = 0u;
+    for (uint b = 1u; b < 256u; ++b) total += counts[b];
+    if (total == 0u) return; // all black: keep the current exposure
+
+    // Mean log2 luminance of the pixels ranked between low_cut and high_cut.
+    float lo = float(total) * pc.low_cut, hi = float(total) * pc.high_cut;
+    float seen = 0.0, sum = 0.0, weight = 0.0;
+    for (uint b = 1u; b < 256u; ++b) {
+        float c = float(counts[b]);
+        float take = max(0.0, min(seen + c, hi) - max(seen, lo));
+        seen += c;
+        sum += take * (pc.min_log2 + (float(b) - 0.5) / 254.0 * pc.log2_range);
+        weight += take;
+    }
+    float target = sum / max(weight, 1.0);
+
+    float previous = exposure.adapted_luminance;
+    float adapted = target;
+    if (previous > 0.0 && !isinf(previous) && !isnan(previous)) {
+        float current = log2(previous);
+        float rate = target > current ? pc.speed_up : pc.speed_down;
+        adapted = mix(current, target, 1.0 - exp(-pc.dt * rate));
+    }
+    exposure.adapted_luminance = exp2(adapted);
+}

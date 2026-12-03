@@ -1,0 +1,38 @@
+#version 450
+
+// Auto exposure, step 1: a histogram of how bright the HDR image is. Each
+// thread looks at one pixel of every 2x2 block and counts its luminance into
+// one of 256 bins spaced evenly in log2 (that is, in photographic stops).
+// Bin 0 holds black pixels, which say nothing about how bright the scene is.
+// Each workgroup counts into shared memory first, then adds its counts to the
+// global histogram: far fewer global atomics than one per pixel.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hdr_image;
+layout(set = 0, binding = 1) buffer Histogram { uint bins[256]; } histogram;
+layout(push_constant) uniform Push {
+    float min_log2;       // luminance of the bottom of bin 1, in stops
+    float inv_log2_range; // 1 / stops covered by bins 1..255
+} pc;
+
+shared uint local_bins[256];
+
+void main() {
+    local_bins[gl_LocalInvocationIndex] = 0u;
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 p = 2 * ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(p, textureSize(hdr_image, 0)))) {
+        float lum = dot(texelFetch(hdr_image, p, 0).rgb, vec3(0.2126, 0.7152, 0.0722));
+        uint bin = 0u; // also NaN
+        if (lum > 1e-6) bin = uint(clamp((log2(lum) - pc.min_log2) * pc.inv_log2_range, 0.0, 1.0) * 254.0 + 1.0);
+        atomicAdd(local_bins[bin], 1u);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint count = local_bins[gl_LocalInvocationIndex];
+    if (count > 0u) atomicAdd(histogram.bins[gl_LocalInvocationIndex], count);
+}

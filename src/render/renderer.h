@@ -53,6 +53,9 @@ typedef struct Lighting {
      * diffuse light and reflections from every direction. */
     float environment_intensity;
     float exposure; /* overall brightness multiplier before tone mapping */
+    /* Adapt the exposure to how bright the scene is, as eyes and cameras do;
+     * `exposure` then brightens or darkens on top of that. */
+    bool auto_exposure;
     /* How far from the camera the sun casts shadows; 0 = no shadows. Shorter
      * distances give sharper shadows. */
     float shadow_distance;
@@ -142,6 +145,7 @@ typedef struct Renderer {
     bool show_cascades;      /* debug: tint each shadow cascade */
     bool show_ao;            /* debug: display the ambient occlusion buffer */
     bool fxaa;               /* smooth jagged edges (on by default) */
+    double last_frame_time;  /* window_time() at the last end_frame, 0 = none */
 
     /* Primitives drawn in the lighting pass last frame, and how many were
      * queued: the rest were outside the view. */
@@ -160,6 +164,8 @@ typedef struct Renderer {
     uint32_t draw_count, draw_capacity;
     FrameSkinJob* skin_jobs;
     uint32_t skin_job_count, skin_job_capacity;
+    struct SortedDraw* sorted; /* draw order within a pass */
+    uint32_t sorted_capacity;
     Skinning skinning;
 } Renderer;
 

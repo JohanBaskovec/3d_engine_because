@@ -9,6 +9,8 @@
 /*
  * Everything after lighting, from the HDR image to the swapchain:
  *
+ *   exposure  compute: luminance histogram of the HDR image, then the adapted
+ *             average luminance (luminance_histogram.comp, auto_exposure.comp)
  *   bloom     compute: a chain of ever smaller blurred copies of the HDR image,
  *             summed back up (bloom_down.comp, bloom_up.comp)
  *   tonemap   HDR + bloom -> 8-bit sRGB-encoded image, luma in alpha
@@ -17,7 +19,9 @@
 #define BLOOM_MAX_MIPS 6
 
 typedef struct PostFxSettings {
-    float exposure;
+    float exposure;     /* multiplier; with auto exposure, compensation on top of it */
+    bool auto_exposure; /* adapt to the scene's brightness */
+    float dt;           /* seconds since the last frame, for adaptation */
     float bloom_strength; /* 0 = off */
     bool fxaa;
     bool show_ao; /* debug view */
@@ -35,6 +39,16 @@ typedef struct PostFx {
     VkImageView bloom_mip_views[BLOOM_MAX_MIPS];
     VkDescriptorSet bloom_down_sets[BLOOM_MAX_MIPS]; /* writes mip i */
     VkDescriptorSet bloom_up_sets[BLOOM_MAX_MIPS];   /* mip i += mip i + 1 */
+
+    VkDescriptorSetLayout histogram_set_layout;
+    VkDescriptorSet histogram_set;
+    Pipeline histogram;
+    VkDescriptorSetLayout exposure_set_layout;
+    VkDescriptorSet exposure_set;
+    Pipeline exposure;
+    GpuBuffer histogram_bins;    /* 256 uints, cleared by the exposure pass */
+    GpuBuffer adapted_luminance; /* one float, persists across frames */
+    bool exposure_reset;         /* zero both buffers before the next use */
 
     VkDescriptorSetLayout tonemap_set_layout;
     VkDescriptorSet tonemap_set;

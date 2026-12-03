@@ -2,16 +2,22 @@
 
 // Maps the linear HDR image, plus bloom, to displayable colours. Writes
 // sRGB-encoded colour with its luma in alpha, which is what FXAA (fxaa.frag)
-// works on.
+// works on. With auto exposure, the scene's adapted average luminance
+// (auto_exposure.comp) is pulled part of the way towards a fixed "key": a
+// dark interior gets brighter and a sunny square darker, but each still
+// looks darker or brighter than the other, as it does to our eyes.
 
 layout(set = 0, binding = 0) uniform sampler2D hdr_image;
 layout(set = 0, binding = 1) uniform sampler2D ao_image;
 layout(set = 0, binding = 2) uniform sampler2D bloom_image; // half size, bilinear
+layout(set = 0, binding = 3) readonly buffer Exposure { float adapted_luminance; } auto_exposure;
 layout(push_constant) uniform Push {
-    float exposure;
+    float exposure;       // multiplier (with auto exposure: compensation on top of it)
     uint view;            // 0 = normal, 1 = show ambient occlusion
     float bloom_strength; // 0 = no bloom
     float bloom_scale;    // 1 / number of mips summed into bloom_image
+    float key;            // auto exposure: luminance that needs no correction; 0 = off
+    float adaptation;     // fraction of the difference from the key corrected, in stops
 } pc;
 
 layout(location = 0) out vec4 out_color;
@@ -51,7 +57,9 @@ void main() {
             vec3 bloom = textureLod(bloom_image, uv, 0.0).rgb * pc.bloom_scale;
             color = mix(color, bloom, pc.bloom_strength);
         }
-        color = tone_map_pbr_neutral(color * pc.exposure);
+        float exposure = pc.exposure;
+        if (pc.key > 0.0) exposure *= pow(pc.key / max(auto_exposure.adapted_luminance, 1e-4), pc.adaptation);
+        color = tone_map_pbr_neutral(color * exposure);
     }
     vec3 encoded = linear_to_srgb(clamp(color, 0.0, 1.0));
     out_color = vec4(encoded, dot(encoded, vec3(0.299, 0.587, 0.114)));

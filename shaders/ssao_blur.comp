@@ -1,20 +1,21 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-// Averages the raw ambient occlusion over 4x4 pixels, exactly one tile of
-// ssao.comp's rotation pattern, which removes its noise. Neighbours at a
-// clearly different depth (across an object's edge) are left out, so
-// occlusion doesn't bleed from one surface onto another.
+// Scales the half-resolution raw ambient occlusion up to full resolution
+// and removes its noise: each pixel averages the 4x4 half-resolution texels
+// around it, exactly one tile of ssao.comp's rotation pattern. Texels whose
+// depth clearly differs from this pixel's (across an object's edge) are
+// left out, so occlusion neither bleeds between surfaces nor blurs edges.
 
 #include "scene.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
-layout(set = 1, binding = 2, r32f) uniform readonly image2D ao_in;
-layout(set = 1, binding = 3, r32f) uniform writeonly image2D ao_out;
+layout(set = 1, binding = 2, r32f) uniform readonly image2D ao_in;   // half resolution
+layout(set = 1, binding = 3, r32f) uniform writeonly image2D ao_out; // full resolution
 
-float view_distance(ivec2 p) {
-    float depth = texelFetch(depth_buffer, p, 0).r;
+float view_distance(ivec2 full_res_pixel) {
+    float depth = texelFetch(depth_buffer, full_res_pixel, 0).r;
     return scene.proj[3][2] / (depth + scene.proj[2][2]); // -z, see view_position_from_depth
 }
 
@@ -22,16 +23,28 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(ao_out);
     if (any(greaterThanEqual(p, size))) return;
+    ivec2 half_size = imageSize(ao_in);
 
     float center = view_distance(p);
+    // The 4x4 half-resolution texels nearest this pixel's position.
+    ivec2 base = (p - 1) / 2 - 1;
     float sum = 0.0, weight_sum = 0.0;
-    for (int y = -2; y < 2; ++y) {
-        for (int x = -2; x < 2; ++x) {
-            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
-            float w = max(0.0, 1.0 - abs(view_distance(q) - center) / (0.05 * center));
-            sum += imageLoad(ao_in, q).r * w;
+    float closest = 1e30, closest_ao = 1.0;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            ivec2 h = clamp(base + ivec2(x, y), ivec2(0), half_size - 1);
+            float ao = imageLoad(ao_in, h).r;
+            // The depth ssao.comp worked with for that texel.
+            float diff = abs(view_distance(min(2 * h, size - 1)) - center);
+            float w = max(0.0, 1.0 - diff / (0.05 * center));
+            sum += ao * w;
             weight_sum += w;
+            if (diff < closest) {
+                closest = diff;
+                closest_ao = ao;
+            }
         }
     }
-    imageStore(ao_out, p, vec4(weight_sum > 0.0 ? sum / weight_sum : imageLoad(ao_in, p).r));
+    // A thin feature none of the texels landed on: take the most similar one.
+    imageStore(ao_out, p, vec4(weight_sum > 1e-3 ? sum / weight_sum : closest_ao));
 }

@@ -339,6 +339,7 @@ static void recreate_swapchain(Renderer* r) {
         destroy_pipelines(r);
         create_pipelines(r);
     }
+    LOG_INFO("Swapchain recreated: %ux%u", r->swapchain.extent.width, r->swapchain.extent.height);
 }
 
 void renderer_init(Renderer* r, Window* window, bool enable_validation) {
@@ -380,6 +381,7 @@ void renderer_shutdown(Renderer* r) {
     free(r->queue);
     free(r->draws);
     free(r->skin_jobs);
+    free(r->sorted);
     texture_destroy(ctx, &r->white_texture);
     texture_destroy(ctx, &r->flat_normal_texture);
     for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
@@ -693,8 +695,25 @@ static void record_skinning(Renderer* r, VkCommandBuffer cmd) {
     skinning_end(cmd);
 }
 
+typedef struct SortedDraw {
+    float key;
+    uint32_t index;
+} SortedDraw;
+
+/* Farthest first; ties keep submission order so the result doesn't flicker. */
+static int compare_back_to_front(const void* a, const void* b) {
+    const SortedDraw* x = a;
+    const SortedDraw* y = b;
+    if (x->key != y->key) return x->key < y->key ? 1 : -1;
+    return x->index < y->index ? -1 : (x->index > y->index);
+}
+
 /* Draws this frame's opaque (and alpha-masked) primitives, for the prepass
- * or the lighting pass, or its blended primitives. */
+ * or the lighting pass, or its blended primitives. Blended primitives don't
+ * write depth, so each must be blended over everything behind it: they are
+ * drawn farthest first, by the distance from the camera to their bounds'
+ * centre. (Sorting whole primitives can't untangle ones that overlap each
+ * other in depth; that needs per-pixel methods such as weighted blended OIT.) */
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     const Pipeline* pipeline = pass == DRAW_PREPASS  ? &r->prepass_pipeline
                                : pass == DRAW_OPAQUE ? &r->opaque_pipeline
@@ -704,13 +723,25 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
     const Material* bound_material = NULL;
 
+    /* Gather the visible draws of this pass. */
+    r->sorted = reserve(r->sorted, &r->sorted_capacity, r->draw_count, sizeof(SortedDraw));
+    SortedDraw* sorted = r->sorted;
+    uint32_t count = 0;
+    Vec3 eye = r->frame_camera.position;
     for (uint32_t i = 0; i < r->draw_count; ++i) {
         const FrameDraw* fd = &r->draws[i];
-        const Material* mat = fd->material;
-        if ((mat->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
+        if ((fd->material->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
         if (pass != DRAW_PREPASS) ++r->stats_total;
         if (!box_visible(r->frustum, fd->world_min, fd->world_max)) continue;
         if (pass != DRAW_PREPASS) ++r->stats_drawn;
+        Vec3 to_center = vec3_sub(vec3_scale(vec3_add(fd->world_min, fd->world_max), 0.5f), eye);
+        sorted[count++] = (SortedDraw){.key = vec3_dot(to_center, to_center), .index = i};
+    }
+    if (blended) qsort(sorted, count, sizeof(SortedDraw), compare_back_to_front);
+
+    for (uint32_t n = 0; n < count; ++n) {
+        const FrameDraw* fd = &r->draws[sorted[n].index];
+        const Material* mat = fd->material;
 
         if (!pipeline_bound) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
@@ -920,8 +951,13 @@ void renderer_end_frame(Renderer* r) {
     record_prepass(r, f->cmd);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
     record_lighting_pass(r, f->cmd);
+    double now = window_time();
+    float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;
+    r->last_frame_time = now;
     PostFxSettings post = {
         .exposure = lighting->exposure,
+        .auto_exposure = lighting->auto_exposure,
+        .dt = dt < 0.25f ? dt : 0.25f, /* after a hitch, adapt no faster than at 4 fps */
         .bloom_strength = lighting->bloom_strength,
         .fxaa = r->fxaa,
         .show_ao = r->show_ao,

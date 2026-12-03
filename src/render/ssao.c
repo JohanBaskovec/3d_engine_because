@@ -66,7 +66,9 @@ void ssao_destroy(GpuContext* ctx, Ssao* ssao) {
 void ssao_resize(GpuContext* ctx, Ssao* ssao, VkExtent2D extent, VkImageView depth_view, VkImageView normal_view,
                  VkSampler sampler) {
     destroy_images(ctx, ssao);
-    gpu_image_create(ctx, extent, 1, AO_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &ssao->raw);
+    /* Raw occlusion at half resolution (rounded up), the blurred result at full. */
+    VkExtent2D half = {(extent.width + 1) / 2, (extent.height + 1) / 2};
+    gpu_image_create(ctx, half, 1, AO_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &ssao->raw);
     gpu_image_create(ctx, extent, 1, AO_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &ssao->result);
 
@@ -107,14 +109,13 @@ void ssao_record(Ssao* ssao, VkCommandBuffer cmd, VkDescriptorSet scene_set, boo
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         return;
     }
-    VkExtent2D extent = ssao->raw.extent;
 
     /* Both images are shared by the frames in flight: wait for the previous
      * frame's reads before overwriting them. */
     gpu_image_barrier(cmd, &ssao->raw, 0, 1, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    dispatch(cmd, &ssao->pipeline, scene_set, ssao->set, extent);
+    dispatch(cmd, &ssao->pipeline, scene_set, ssao->set, ssao->raw.extent);
 
     gpu_image_barrier(cmd, &ssao->raw, 0, 1, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -122,7 +123,7 @@ void ssao_record(Ssao* ssao, VkCommandBuffer cmd, VkDescriptorSet scene_set, boo
     gpu_image_barrier(cmd, &ssao->result, 0, 1, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    dispatch(cmd, &ssao->blur_pipeline, scene_set, ssao->set, extent);
+    dispatch(cmd, &ssao->blur_pipeline, scene_set, ssao->set, ssao->result.extent);
 
     gpu_image_barrier(cmd, &ssao->result, 0, 1, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,

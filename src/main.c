@@ -19,6 +19,7 @@ typedef struct Options {
     float camera[5];        /* x, y, z, yaw (degrees), pitch (degrees) */
     const char* env_path;   /* NULL = procedural sky */
     float exposure;
+    bool no_auto_exposure;
     float sun_intensity;    /* < 0 = default (3.5 with the sky, 0 with an HDR) */
     float env_intensity;
     float shadow_distance;  /* < 0 = default (fits the scene) */
@@ -45,7 +46,9 @@ static void print_usage(const char* exe) {
            "                    start the camera here (angles in degrees; yaw 0 looks down -Z)\n"
            "  --env FILE.hdr    light the scene with an equirectangular HDR panorama\n"
            "                    (default: a procedural sky)\n"
-           "  --exposure X      brightness multiplier before tone mapping (default 1)\n"
+           "  --exposure X      brightness multiplier before tone mapping, on top of\n"
+           "                    auto exposure (default 1; above 1 is brighter)\n"
+           "  --no-auto-exposure  don't adapt the exposure to the scene's brightness\n"
            "  --sun-intensity X strength of the directional sun (default 3.5; 0 with --env,\n"
            "                    since the panorama has its own sun)\n"
            "  --env-intensity X strength of the environment light (default 1)\n"
@@ -104,6 +107,8 @@ static Options parse_options(int argc, char** argv) {
             opts.env_path = argv[++i];
         } else if (strcmp(argv[i], "--exposure") == 0 && i + 1 < argc) {
             opts.exposure = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--no-auto-exposure") == 0) {
+            opts.no_auto_exposure = true;
         } else if (strcmp(argv[i], "--sun-intensity") == 0 && i + 1 < argc) {
             opts.sun_intensity = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--env-intensity") == 0 && i + 1 < argc) {
@@ -148,14 +153,16 @@ static Options parse_options(int argc, char** argv) {
 }
 
 /* ---------------------------------------------------------------------------
- * Demo scene: a tiled floor, spinning textured cubes and a grid of spheres
- * showing how metallic and roughness change a material.
+ * Demo scene: a tiled floor, spinning textured cubes, a grid of spheres
+ * showing how metallic and roughness change a material, and tinted glass
+ * panes that overlap each other (blended, so drawn back to front).
  * ------------------------------------------------------------------------- */
 
 typedef struct DemoScene {
     Model floor;
     Model cube;
     Model spheres;
+    Model glass;
 } DemoScene;
 
 #define SPHERE_COLUMNS 7
@@ -213,6 +220,25 @@ static void demo_scene_create(Renderer* r, DemoScene* scene) {
     }
     model_builder_finish(&b, r, &scene->spheres);
     model_builder_free(&b, &r->ctx);
+
+    /* Glass: thin boxes of tinted, glossy, see-through plastic, staggered in
+     * depth so they overlap on screen. One primitive each, so each is sorted. */
+    model_builder_init(&b);
+    const Vec4 tints[] = {{0.9f, 0.15f, 0.1f, 0.45f}, {0.15f, 0.8f, 0.2f, 0.45f}, {0.15f, 0.35f, 0.95f, 0.45f}};
+    for (int i = 0; i < 3; ++i) {
+        MaterialDesc mat = material_desc_default();
+        mat.base_color_factor = tints[i];
+        mat.metallic_factor = 0.0f;
+        mat.roughness_factor = 0.05f;
+        mat.alpha_mode = ALPHA_MODE_BLEND;
+        uint32_t prim = geometry_add_cube(&b, 1.0f, model_builder_add_material(&b, &mat));
+        Mat4 place = mat4_mul(mat4_translate(vec3(-1.3f + 0.9f * (float)i, 0.55f, 2.6f - 0.6f * (float)i)),
+                              mat4_mul(mat4_rotate(vec3(0.0f, 1.0f, 0.0f), 0.35f),
+                                       mat4_scale(vec3(1.2f, 1.1f, 0.04f))));
+        model_builder_add_draw(&b, prim, place);
+    }
+    model_builder_finish(&b, r, &scene->glass);
+    model_builder_free(&b, &r->ctx);
 }
 
 static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
@@ -234,12 +260,14 @@ static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
                                    mat4_scale(vec3(0.6f, 0.6f, 0.6f))));
         renderer_draw_model(r, &scene->cube, m);
     }
+    renderer_draw_model(r, &scene->glass, mat4_identity());
 }
 
 static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
     model_destroy(r, &scene->floor);
     model_destroy(r, &scene->cube);
     model_destroy(r, &scene->spheres);
+    model_destroy(r, &scene->glass);
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {
@@ -330,6 +358,7 @@ int main(int argc, char** argv) {
         .sun_intensity = 3.5f,
         .environment_intensity = opts.env_intensity,
         .exposure = opts.exposure,
+        .auto_exposure = !opts.no_auto_exposure,
         /* Shadows reach about as far as the scene is big (the demo floor is 40 m). */
         .shadow_distance = has_model ? 3.0f * radius : 30.0f,
         /* Ambient occlusion looks for blockers within about a metre in

@@ -17,12 +17,15 @@ Current state:
   diffuse light and roughness-dependent reflections from every direction
 - A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
   alpha-masked materials cast cut-out shadows)
-- Screen-space ambient occlusion (SSAO), which darkens environment light in creases and corners
+- Screen-space ambient occlusion (SSAO) at half resolution, which darkens environment light in
+  creases and corners
 - A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
+- Auto exposure that adapts to the scene's brightness over time, like eyes do
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
-- A built-in demo scene for when no model is given: a tiled floor, spinning cubes, and a grid of
-  spheres showing how metallic and roughness change a material
+- Transparent primitives sorted back to front
+- A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
+  spheres showing how metallic and roughness change a material, and overlapping tinted glass
 
 ## Building
 
@@ -97,7 +100,8 @@ ctest --test-dir build
 | `--frames N`      | Exit after N frames (handy for smoke tests)          |
 | `--camera X,Y,Z,YAW,PITCH` | Start the camera here (degrees; yaw 0 looks down −Z) |
 | `--env FILE.hdr`  | Light the scene with an HDR panorama instead of the procedural sky |
-| `--exposure X`    | Brightness multiplier before tone mapping (default 1) |
+| `--exposure X`    | Brightness multiplier before tone mapping, on top of auto exposure (default 1) |
+| `--no-auto-exposure` | Use a fixed exposure instead of adapting to the scene |
 | `--sun-intensity X` | Directional sun strength (default 3.5, or 0 with `--env`) |
 | `--env-intensity X` | Environment light strength (default 1)           |
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
@@ -147,7 +151,7 @@ src/render/
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
-  postfx            Bloom, tone mapping and FXAA: HDR target -> swapchain
+  postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
   animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
   skinning          GPU skinning and morph targets (compute), per-frame posed vertex buffers
@@ -184,8 +188,12 @@ loader and the procedural shapes both go through the builder.
 `renderer_draw_model(r, model, transform)` draws the model in its rest pose;
 `renderer_draw_model_posed(r, model, pose, transform)` in a pose (see below). Either way, opaque
 and alpha-masked primitives are drawn first,
-then the alpha-blended ones with depth writes turned off. Blended primitives aren't sorted yet,
-so overlapping transparent surfaces can come out in the wrong order.
+then the alpha-blended ones with depth writes turned off. Each blended surface has to be
+blended over whatever is behind it, so blended primitives are drawn farthest first, by the
+distance from the camera to the centre of their bounding box. That's the classic approach and
+it has the classic limit: it sorts whole primitives, so two that cross each other (or one
+concave transparent mesh seen through itself) can't be put in the right order. Fixing that
+takes per-pixel methods such as weighted blended order-independent transparency.
 
 ## Conventions
 
@@ -215,15 +223,17 @@ so overlapping transparent surfaces can come out in the wrong order.
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
-      buffer (`ssao.c`).
+      buffer, at half resolution then blurred back up to full (`ssao.c`).
    4. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
       opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
-      pixel is shaded once), and finally every blended one.
-   5. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
+      pixel is shaded once), and finally every blended one, farthest first.
+   5. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
+      and a second one turns it into the adapted average brightness (`postfx.c`).
+   6. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
       back up (`postfx.c`).
-   6. **Tone mapping**: one full-screen triangle mixes in the bloom and maps the HDR target to
-      an 8-bit image (`tonemap.frag`).
-   7. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
+   7. **Tone mapping**: one full-screen triangle mixes in the bloom, applies the exposure and
+      maps the HDR target to an 8-bit image (`tonemap.frag`).
+   8. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
       (`fxaa.frag`).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence.
@@ -233,7 +243,8 @@ Primitives are frustum-culled in the prepass and the lighting pass: the six plan
 camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
 its world-space bounding box is entirely behind one of them. Whole models are tested first.
 
-The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) are shared by the frames in flight;
+The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) and the auto
+exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
 recreated along with the swapchain when the window is resized.
 
@@ -256,12 +267,13 @@ recreated along with the swapchain when the window is resized.
   ambient occlusion darken only this part, since the sun has real shadows.
 - **Emission** is added on top, and the result is written to the HDR target in linear light.
   Blended surfaces blend there too, before tone mapping.
-- **Tone mapping** (`tonemap.frag`) mixes in the bloom, multiplies by the exposure, applies
+- **Tone mapping** (`tonemap.frag`) mixes in the bloom, multiplies by the exposure (see auto
+  exposure below), applies
   the Khronos PBR Neutral curve and encodes to sRGB into an 8-bit image, which FXAA then
   copies to the sRGB swapchain (see below).
 
 Lighting is set with a `Lighting` struct (sun direction, color and intensity; environment
-intensity; exposure; shadow distance; AO radius and power; bloom strength), which is passed to
+intensity; exposure and auto exposure; shadow distance; AO radius and power; bloom strength), which is passed to
 `renderer_begin_frame`.
 
 Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
@@ -333,14 +345,42 @@ blocked by nearby geometry:
   Each point is projected to the screen. If the depth buffer there shows a surface in front
   of the point, the point is blocked. Blockers much farther than the radius are ignored, so
   silhouettes don't get dark halos.
-- The pattern is rotated differently in each pixel of a 4×4 tile. `ssao_blur.comp` averages
-  exactly one tile, which removes the noise, and leaves out neighbours at a different depth so
-  occlusion doesn't bleed across edges.
+- It runs at half resolution (a quarter of the pixels), using the depth and normal of one
+  full-resolution pixel in each 2×2 block. It's the most expensive pass by far on a software
+  renderer: this took the demo from 6 to 8 fps on lavapipe.
+- The pattern is rotated differently in each pixel of a 4×4 tile. `ssao_blur.comp` runs at
+  full resolution and averages the 4×4 half-resolution texels around each pixel, exactly one
+  tile, which removes the noise. Texels whose depth differs from the pixel's are left out, so
+  occlusion doesn't bleed across edges. That also upsamples the result without blurring the
+  edges: a pixel on a silhouette only takes AO from texels on its own surface. If none match
+  (a thin feature that fell between half-resolution texels), it takes the closest in depth.
 
 The result is raised to the AO power and multiplies the environment lighting. Blended surfaces
 aren't in the prepass, so they get none. `--show-ao` displays the buffer.
 
 ## How post-processing works
+
+**Auto exposure** measures how bright the HDR image is and scales it before tone mapping, so
+a dim interior isn't murky and a sunny square isn't washed out:
+
+- `luminance_histogram.comp` reads every fourth pixel (one in each 2×2 block) and counts its
+  luminance into one of 256 bins spaced in log2, i.e. in photographic stops, from about 0.001
+  to 256. Each workgroup counts in shared memory, then adds its totals to the global
+  histogram with one atomic per bin.
+- `auto_exposure.comp` (one workgroup) takes the mean log2 luminance of the pixels, leaving
+  out the darkest 10% and the brightest 5% so a lamp or a deep shadow doesn't swing it. It
+  then eases the stored "adapted luminance" towards that, exponentially and in stops: in about
+  a third of a second when the scene gets brighter, about twice as slowly when it gets darker.
+  It also clears the histogram for the next frame. On the first frame it jumps straight there.
+- `tonemap.frag` multiplies the image by `(key / adapted)^0.4`. A scene whose average is the
+  key (0.38, the demo scene's, so it looks as it did with a fixed exposure) is left alone.
+  Others are corrected by 40% of their difference in stops, not all of it: Sponza's colonnade
+  is almost four stops darker than the demo and gets 1.5 stops brighter, so it still
+  looks like a shaded interior. `--exposure` adjusts on top of it; `--no-auto-exposure` turns
+  it off.
+
+The adapted luminance lives in a small GPU buffer that persists across frames. No CPU
+readback is involved, so the GPU never has to wait for the CPU.
 
 **Bloom** follows the downsample/upsample scheme from Call of Duty: Advanced Warfare (Jimenez,
 SIGGRAPH 2014), in two compute shaders over a half-resolution image with up to 6 mips:
@@ -421,14 +461,13 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 
 ## Ideas for next steps
 
-- SSAO at half resolution (it's the most expensive pass on software renderers)
 - Light probes for indirect light that SSAO can't see
-- Sorting transparent draws back to front
+- Order-independent transparency (weighted blended OIT) for crossing transparent surfaces
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - Animation blend trees and additive animations (e.g. a walk/run mix driven by speed)
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Multiple lights
 - A scene/entity system
 - Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
-- Lens effects on top of bloom: lens dirt, auto exposure from the scene's average brightness
+- Lens effects on top of bloom: lens dirt, flares; centre-weighted metering for auto exposure
 - Hot-reloading of shaders

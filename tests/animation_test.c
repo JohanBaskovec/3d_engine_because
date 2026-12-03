@@ -166,12 +166,85 @@ static void test_hierarchy_and_skin(void) {
     model_pose_free(&pose);
 }
 
+static void test_weights_and_morph_bounds(void) {
+    /* Four morph targets: four values per key, which must be lerped one by
+     * one (not mistaken for a quaternion). */
+    const float times[2] = {0.0f, 1.0f};
+    const float values[8] = {0, 0, 0, 0, 1, 0.5f, 0, -1};
+    float rest_weights[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    Vec3 tmin[4] = {vec3(0, 0, 0), vec3(0, 0, 0), vec3(0, 0, 0), vec3(0, -2, 0)};
+    Vec3 tmax[4] = {vec3(0, 1, 0), vec3(1, 0, 0), vec3(0, 0, 0), vec3(0, 0, 0)};
+    Primitive prim = {.bounds_min = vec3(-1, -1, -1), .bounds_max = vec3(1, 1, 1), .morph_target_count = 4,
+                      .first_morph_target = 0, .first_skin_vertex = -1};
+    ModelNode node = rest_node(-1);
+    node.first_weight = 0;
+    node.weight_count = 4;
+    ModelDraw draw = {.transform = mat4_identity(), .primitive = 0, .node = 0, .skin = -1};
+    AnimationSampler sampler = {(float*)times, (float*)values, 2, 4, ANIMATION_LINEAR};
+    AnimationChannel channel = {0, ANIMATION_WEIGHTS, 0};
+    Animation anim = {.duration = 1.0f, .samplers = &sampler, .sampler_count = 1, .channels = &channel,
+                      .channel_count = 1};
+    Model model = {.nodes = &node, .node_count = 1, .rest_weights = rest_weights, .weight_count = 4,
+                   .morph_target_min = tmin, .morph_target_max = tmax, .morph_target_count = 4,
+                   .primitives = &prim, .primitive_count = 1, .draws = &draw, .draw_count = 1,
+                   .animations = &anim, .animation_count = 1};
+
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+    check_near("rest weight", pose.weights[1], 0.25f);
+    model_pose_update(&model, &pose, 0, 0.5f);
+    check_near("weight 0 lerped", pose.weights[0], 0.5f);
+    check_near("weight 1 lerped", pose.weights[1], 0.25f);
+    check_near("weight 3 lerped", pose.weights[3], -0.5f);
+    /* Target 0 lifts by up to 0.5 * 1, target 1 pushes +x by 0.25, target 3
+     * (delta -2..0 in y, weight -0.5) can lift by up to 1 more. */
+    check_near("morphed box max y", pose.bounds_max.y, 1.0f + 0.5f + 1.0f);
+    check_near("morphed box max x", pose.bounds_max.x, 1.25f);
+    check_near("morphed box min y", pose.bounds_min.y, -1.0f);
+    model_pose_free(&pose);
+}
+
+static void test_cross_fade(void) {
+    /* Two animations moving node 0 to x = 2 and x = 4: halfway through a
+     * fade it's at 3; the rotation of the second is blended in halfway. */
+    float s = sinf(VM_PI / 4.0f), c = cosf(VM_PI / 4.0f);
+    float times[1] = {0.0f};
+    float to_two[3] = {2, 0, 0}, to_four[3] = {4, 0, 0}, quarter_turn[4] = {0, s, 0, c};
+    AnimationSampler samplers[3] = {{times, to_two, 1, 3, ANIMATION_LINEAR},
+                                    {times, to_four, 1, 3, ANIMATION_LINEAR},
+                                    {times, quarter_turn, 1, 4, ANIMATION_LINEAR}};
+    AnimationChannel a_channels[1] = {{0, ANIMATION_TRANSLATION, 0}};
+    AnimationChannel b_channels[2] = {{0, ANIMATION_TRANSLATION, 0}, {0, ANIMATION_ROTATION, 1}};
+    Animation anims[2] = {{.duration = 1.0f, .samplers = &samplers[0], .sampler_count = 1, .channels = a_channels,
+                           .channel_count = 1},
+                          {.duration = 1.0f, .samplers = &samplers[1], .sampler_count = 2, .channels = b_channels,
+                           .channel_count = 2}};
+    ModelNode node = rest_node(-1);
+    Model model = {.nodes = &node, .node_count = 1, .animations = anims, .animation_count = 2};
+
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+    model_pose_blend(&model, &pose, 0, 0.0f, 1, 0.0f, 0.5f);
+    check_near("fade translation", node_position(&pose, 0).x, 3.0f);
+    /* Half of a 90 degree turn around Y: +X goes to (cos 45, 0, -sin 45). */
+    check_near("fade rotation", MAT4_AT(pose.node_world[0], 2, 0), -sinf(VM_PI / 4.0f));
+    model_pose_blend(&model, &pose, 0, 0.0f, 1, 0.0f, 0.0f);
+    check_near("fade start", node_position(&pose, 0).x, 2.0f);
+    model_pose_blend(&model, &pose, 0, 0.0f, 1, 0.0f, 1.0f);
+    check_near("fade end", node_position(&pose, 0).x, 4.0f);
+    model_pose_blend(&model, &pose, -1, 0.0f, 0, 0.0f, 0.25f); /* from the rest pose */
+    check_near("fade from rest", node_position(&pose, 0).x, 0.5f);
+    model_pose_free(&pose);
+}
+
 int main(void) {
     test_step_and_linear();
     test_clamp_before_first_key();
     test_slerp();
     test_cubic();
     test_hierarchy_and_skin();
+    test_weights_and_morph_bounds();
+    test_cross_fade();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

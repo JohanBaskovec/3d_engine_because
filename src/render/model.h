@@ -26,6 +26,14 @@ typedef struct SkinVertex {
     uint16_t joints[4];
     float weights[4]; /* sum to 1 */
 } SkinVertex;
+
+/* How one morph target moves one vertex (glTF "targets"): added to the
+ * vertex, scaled by the target's weight. Matches skin.comp. */
+typedef struct MorphDelta {
+    float position[3];
+    float normal[3];
+    float tangent[3];
+} MorphDelta;
 extern const VkVertexInputBindingDescription k_vertex_binding;
 extern const VkVertexInputAttributeDescription k_vertex_attributes[VERTEX_ATTRIBUTE_COUNT];
 
@@ -83,6 +91,13 @@ typedef struct Primitive {
     int32_t vertex_offset;
     uint32_t vertex_count;
     int32_t first_skin_vertex; /* into the model's skin buffer; -1 = not skinnable */
+    /* Morph targets: deltas for vertex v, target t at
+     * first_morph_delta + v * morph_target_count + t in the model's morph
+     * buffer, and each target's box of position deltas at
+     * first_morph_target in the builder's/model's target arrays. */
+    uint32_t morph_target_count;
+    uint32_t first_morph_delta;
+    uint32_t first_morph_target;
     uint32_t material;
     Vec3 bounds_min, bounds_max; /* local space */
 } Primitive;
@@ -110,6 +125,10 @@ typedef struct ModelNode {
     Vec4 rotation; /* quaternion */
     Vec3 scale;
     Mat4 rest_local;
+    /* Morph target weights of the node's mesh: weight_count of them, rest
+     * values at first_weight in the model's rest_weights. */
+    uint32_t first_weight;
+    uint32_t weight_count;
 } ModelNode;
 
 /* A set of joints (nodes) that deform skinned meshes. */
@@ -118,7 +137,12 @@ typedef struct Skin {
     uint32_t joint_count;
 } Skin;
 
-typedef enum AnimationPath { ANIMATION_TRANSLATION, ANIMATION_ROTATION, ANIMATION_SCALE } AnimationPath;
+typedef enum AnimationPath {
+    ANIMATION_TRANSLATION,
+    ANIMATION_ROTATION,
+    ANIMATION_SCALE,
+    ANIMATION_WEIGHTS, /* the node's morph target weights */
+} AnimationPath;
 typedef enum AnimationInterpolation {
     ANIMATION_STEP,   /* hold each keyframe until the next */
     ANIMATION_LINEAR, /* lerp (slerp for rotations) */
@@ -131,7 +155,7 @@ typedef struct AnimationSampler {
     float* times;
     float* values;
     uint32_t key_count;
-    uint32_t components; /* 3, or 4 for rotations */
+    uint32_t components; /* 3, 4 for rotations, or the number of morph targets for weights */
     AnimationInterpolation interpolation;
 } AnimationSampler;
 
@@ -180,9 +204,14 @@ typedef struct Model {
     uint32_t joint_count;
     Animation* animations;
     uint32_t animation_count;
+    float* rest_weights; /* morph target weights of every node, see ModelNode */
+    uint32_t weight_count;
+    Vec3 *morph_target_min, *morph_target_max; /* per morph target: box of its position deltas */
+    uint32_t morph_target_count;
+    GpuBuffer morph_buffer; /* MorphDelta, see Primitive */
 
     /* Skinning input: SkinVertex per skinnable vertex, and a descriptor set
-     * with it and the vertex buffer (see skinning.h). */
+     * with it, the morph deltas and the vertex buffer (see skinning.h). */
     GpuBuffer skin_buffer;
     VkDescriptorSet skin_set;
 } Model;
@@ -205,6 +234,10 @@ typedef struct ModelBuilder {
     uint32_t texture_count, texture_capacity;
     SkinVertex* skin_vertices;
     uint32_t skin_vertex_count, skin_vertex_capacity;
+    MorphDelta* morph_deltas;
+    uint32_t morph_delta_count, morph_delta_capacity;
+    Vec3 *morph_target_min, *morph_target_max;
+    uint32_t morph_target_count, morph_target_capacity;
 } ModelBuilder;
 
 void model_builder_init(ModelBuilder* b);
@@ -222,6 +255,10 @@ uint32_t model_builder_add_primitive(ModelBuilder* b, const Vertex* vertices, ui
 uint32_t model_builder_add_skinned_primitive(ModelBuilder* b, const Vertex* vertices, const SkinVertex* skin,
                                              uint32_t vertex_count, const uint32_t* indices, uint32_t index_count,
                                              uint32_t material);
+/* Adds morph targets to a primitive: `target_count` deltas per vertex,
+ * vertex-major (all targets of vertex 0, then of vertex 1...). */
+void model_builder_add_morph_targets(ModelBuilder* b, uint32_t primitive, const MorphDelta* deltas,
+                                     uint32_t target_count);
 void model_builder_add_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform);
 /* A draw that follows an animated node, or is deformed by a skin (-1 for none). */
 void model_builder_add_node_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform, uint32_t node, int32_t skin);

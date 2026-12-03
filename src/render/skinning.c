@@ -5,9 +5,11 @@
 #include "core/log.h"
 #include "render/model.h"
 
+#define SET_BINDINGS 3
+
 static VkDescriptorSetLayout create_layout(GpuContext* ctx) {
-    VkDescriptorSetLayoutBinding bindings[2];
-    for (uint32_t i = 0; i < 2; ++i) {
+    VkDescriptorSetLayoutBinding bindings[SET_BINDINGS];
+    for (uint32_t i = 0; i < SET_BINDINGS; ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = i,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -17,7 +19,7 @@ static VkDescriptorSetLayout create_layout(GpuContext* ctx) {
     }
     VkDescriptorSetLayoutCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2,
+        .bindingCount = SET_BINDINGS,
         .pBindings = bindings,
     };
     VkDescriptorSetLayout layout;
@@ -30,7 +32,8 @@ void skinning_create(GpuContext* ctx, Skinning* out) {
     out->frame_set_layout = create_layout(ctx);
     out->model_set_layout = create_layout(ctx);
 
-    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2 * SKINNING_FRAMES};
+    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                 .descriptorCount = SET_BINDINGS * SKINNING_FRAMES};
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = SKINNING_FRAMES,
@@ -55,6 +58,7 @@ void skinning_create(GpuContext* ctx, Skinning* out) {
 void skinning_destroy(GpuContext* ctx, Skinning* skinning) {
     for (uint32_t f = 0; f < SKINNING_FRAMES; ++f) {
         if (skinning->frames[f].joints.handle) gpu_buffer_destroy(ctx, &skinning->frames[f].joints);
+        if (skinning->frames[f].weights.handle) gpu_buffer_destroy(ctx, &skinning->frames[f].weights);
         if (skinning->frames[f].vertices.handle) gpu_buffer_destroy(ctx, &skinning->frames[f].vertices);
     }
     pipeline_destroy(ctx, &skinning->pipeline);
@@ -69,10 +73,17 @@ static uint32_t grow_to(uint32_t capacity, uint32_t needed) {
     return capacity;
 }
 
-Mat4* skinning_begin(GpuContext* ctx, Skinning* skinning, uint32_t frame, uint32_t joint_count,
-                     uint32_t vertex_count) {
+void skinning_begin(GpuContext* ctx, Skinning* skinning, uint32_t frame, uint32_t joint_count, uint32_t weight_count,
+                    uint32_t vertex_count, Mat4** out_joints, float** out_weights) {
     SkinningFrame* f = &skinning->frames[frame];
     bool changed = false;
+    if (weight_count > f->weight_capacity || !f->weights.handle) {
+        if (f->weights.handle) gpu_buffer_destroy(ctx, &f->weights);
+        f->weight_capacity = grow_to(f->weight_capacity, weight_count);
+        gpu_buffer_create(ctx, sizeof(float) * f->weight_capacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &f->weights);
+        changed = true;
+    }
     if (joint_count > f->joint_capacity || !f->joints.handle) {
         if (f->joints.handle) gpu_buffer_destroy(ctx, &f->joints);
         f->joint_capacity = grow_to(f->joint_capacity, joint_count);
@@ -89,12 +100,13 @@ Mat4* skinning_begin(GpuContext* ctx, Skinning* skinning, uint32_t frame, uint32
         changed = true;
     }
     if (changed) {
-        VkDescriptorBufferInfo infos[2] = {
+        VkDescriptorBufferInfo infos[SET_BINDINGS] = {
             {.buffer = f->joints.handle, .range = VK_WHOLE_SIZE},
             {.buffer = f->vertices.handle, .range = VK_WHOLE_SIZE},
+            {.buffer = f->weights.handle, .range = VK_WHOLE_SIZE},
         };
-        VkWriteDescriptorSet writes[2];
-        for (uint32_t i = 0; i < 2; ++i) {
+        VkWriteDescriptorSet writes[SET_BINDINGS];
+        for (uint32_t i = 0; i < SET_BINDINGS; ++i) {
             writes[i] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = f->set,
@@ -104,9 +116,10 @@ Mat4* skinning_begin(GpuContext* ctx, Skinning* skinning, uint32_t frame, uint32
                 .pBufferInfo = &infos[i],
             };
         }
-        vkUpdateDescriptorSets(ctx->device, 2, writes, 0, NULL);
+        vkUpdateDescriptorSets(ctx->device, SET_BINDINGS, writes, 0, NULL);
     }
-    return f->joints.mapped;
+    *out_joints = f->joints.mapped;
+    *out_weights = f->weights.mapped;
 }
 
 void skinning_dispatch(Skinning* skinning, VkCommandBuffer cmd, uint32_t frame, VkDescriptorSet model_set,

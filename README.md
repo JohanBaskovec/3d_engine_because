@@ -8,8 +8,9 @@ Current state:
   metallic-roughness, normal, occlusion and emissive maps
 - Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
   factors, alpha masking and blending, and double-sided materials
-- glTF animation: keyframed node transforms (step, linear and cubic spline) and skinned
-  characters, deformed on the GPU by a compute shader
+- glTF animation: keyframed node transforms (step, linear and cubic spline), skinned
+  characters and morph targets (blend shapes), deformed on the GPU by a compute shader, with
+  cross-fades when switching animations
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -110,6 +111,7 @@ ctest --test-dir build
 | `--floor`         | Put a floor under the model (about ten times its size) |
 | `--animation N`   | Play the model's animation N (default 0; -1 = rest pose) |
 | `--anim-time T`   | Start the animation T seconds in                     |
+| `--anim-speed X`  | Animation playback speed (default 1; 0 = frozen)     |
 
 The window title shows the frame rate and how many primitives were drawn out of those
 queued (the rest were outside the view).
@@ -123,7 +125,7 @@ queued (the rest were outside the view).
 | Space or E / Ctrl or Q | Move up / down              |
 | Shift                  | Move 4× faster              |
 | Mouse wheel            | Change movement speed (shown in the title bar) |
-| N                      | Next animation (animated models) |
+| N                      | Cross-fade to the next animation (animated models) |
 | Esc                    | Quit                        |
 
 ## Layout
@@ -148,7 +150,7 @@ src/render/
   postfx            Bloom, tone mapping and FXAA: HDR target -> swapchain
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
   animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
-  skinning          GPU skinning (compute), per-frame posed vertex buffers
+  skinning          GPU skinning and morph targets (compute), per-frame posed vertex buffers
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
   renderer          Frame loop, synchronization, samplers, draw calls
@@ -207,8 +209,8 @@ so overlapping transparent surfaces can come out in the wrong order.
    primitives, and write per-frame `SceneData` (camera, lights, cascades, AO settings) into a
    persistently mapped uniform buffer.
 5. Record the passes, each with the barriers that hand its outputs to the next:
-   0. **Skinning**: one compute dispatch per skinned primitive writes its posed vertices
-      (`skin.comp`).
+   0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
+      vertices (`skin.comp`).
    1. **Shadows**: one depth-only render per cascade (`shadows.c`).
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`).
@@ -369,26 +371,37 @@ The result is decoded back to linear, since the sRGB swapchain encodes it again 
 ## How animation works
 
 glTF animation moves nodes. An animation is a set of **channels**, each driving the
-translation, rotation or scale of one node from a **sampler**: keyframe times plus a value per
-key, interpolated in steps, linearly (spherical linear interpolation for rotation quaternions)
-or along a cubic Hermite spline whose tangents are stored with each key.
+translation, rotation, scale or morph target weights of one node from a **sampler**: keyframe
+times plus a value per key, interpolated in steps, linearly (spherical linear interpolation for
+rotation quaternions) or along a cubic Hermite spline whose tangents are stored with each key.
 
 The loader keeps the node hierarchy, sorted so that parents come before children, with each
 node's rest transform. A `ModelPose` holds one instance's state; `model_pose_update` (in
 `animation.c`) evaluates an animation at a time:
 
-1. Start every node from its rest translation, rotation and scale, and let the animation's
-   channels overwrite the parts they drive.
+1. Start every node from its rest translation, rotation, scale and morph weights, and let the
+   animation's channels overwrite the parts they drive. During a **cross-fade** this is done
+   for both animations, and the results are mixed: translations, scales and weights linearly,
+   rotations with slerp. Pressing N fades into the next animation over 0.3 s, while the old
+   one keeps playing underneath.
 2. Walk the nodes in order: world = parent's world × local.
 3. For every joint of every skin: joint matrix = joint node's world × its inverse bind matrix.
    The inverse bind matrix takes a vertex from the mesh's bind pose into the joint's space, so
    the product moves it to where the joint is now.
 
-Nodes that carry meshes simply follow their node's world matrix. **Skinned** meshes are
-deformed instead: each vertex has up to four joints and weights (`JOINTS_0` / `WEIGHTS_0`), and
-moves by the weighted sum of those joints' matrices. That happens on the GPU, in `skin.comp`:
-every frame, one dispatch per skinned primitive reads the original vertices and writes posed
-copies (position, normal and tangent) into a vertex buffer owned by the frame in flight. The
+Nodes that carry meshes simply follow their node's world matrix. Two things can also change
+a mesh's shape:
+
+- **Morph targets** (blend shapes, used for facial expressions and the like) are alternative
+  versions of the mesh, stored as per-vertex offsets of position, normal and tangent. Each
+  target has a weight, set per node and animatable, and every vertex moves by the sum of its
+  offsets times their weights.
+- **Skinning**: each vertex has up to four joints and weights (`JOINTS_0` / `WEIGHTS_0`), and
+  moves by the weighted sum of those joints' matrices.
+
+Both happen on the GPU, in `skin.comp`, morphing first: every frame, one dispatch per
+deformed primitive reads the original vertices and writes posed copies (position, normal and
+tangent) into a vertex buffer owned by the frame in flight. The
 shadow, prepass and lighting passes then draw those copies like any other mesh, so none of
 their shaders or pipelines need a skinned variant, and each vertex is skinned once per frame
 rather than once per pass.
@@ -396,13 +409,15 @@ rather than once per pass.
 Skinned meshes still get culled. At load time, each joint gets the bind-pose box of the vertices
 it moves. A posed vertex is a weighted average of where its joints' matrices put it, so it
 lies inside the union of those boxes, each transformed by its joint's matrix: a box that
-always contains the deformed mesh and stays close to it whatever the pose.
+always contains the deformed mesh and stays close to it whatever the pose. Morphed meshes
+grow their box by each target's box of offsets, times its weight.
 
 `tests/animation_test.c` checks each interpolation mode (including the spline's tangent
-scaling), looping, the hierarchy and the skinned bounds.
+scaling), looping, the hierarchy, morph weights, cross-fades and the skinned and morphed
+bounds.
 
-Not supported yet: morph targets (blend shapes), blending between animations, and more than
-four joints per vertex.
+Not supported yet: texture coordinate and colour morph targets, more than four joints per
+vertex, and blending more than two animations (such as a walk/run blend driven by speed).
 
 ## Ideas for next steps
 
@@ -410,7 +425,7 @@ four joints per vertex.
 - Light probes for indirect light that SSAO can't see
 - Sorting transparent draws back to front
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
-- Morph targets, and blending or cross-fading between animations
+- Animation blend trees and additive animations (e.g. a walk/run mix driven by speed)
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Multiple lights
 - A scene/entity system

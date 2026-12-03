@@ -31,6 +31,7 @@ typedef struct Options {
     bool floor;             /* --floor: put a floor under the model */
     int animation;          /* which of the model's animations plays; -1 = rest pose */
     float anim_time;        /* start this many seconds into it */
+    float anim_speed;       /* playback speed (0 = frozen) */
     bool has_sun;           /* --sun given */
     Vec3 sun_direction;
 } Options;
@@ -61,6 +62,7 @@ static void print_usage(const char* exe) {
            "  --floor           put a floor under the model\n"
            "  --animation N     play the model's animation N (default 0; -1 = rest pose)\n"
            "  --anim-time T     start the animation T seconds in\n"
+           "  --anim-speed X    animation playback speed (default 1; 0 = frozen)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
@@ -82,6 +84,7 @@ static Options parse_options(int argc, char** argv) {
         .ao_radius = -1.0f,
         .ao_power = 2.0f,
         .bloom = 0.04f,
+        .anim_speed = 1.0f,
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validation") == 0) {
@@ -117,6 +120,8 @@ static Options parse_options(int argc, char** argv) {
             opts.floor = true;
         } else if (strcmp(argv[i], "--animation") == 0 && i + 1 < argc) {
             opts.animation = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--anim-speed") == 0 && i + 1 < argc) {
+            opts.anim_speed = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--anim-time") == 0 && i + 1 < argc) {
             opts.anim_time = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
@@ -259,6 +264,8 @@ static void frame_model(FlyCamera* cam, Vec3 lo, Vec3 hi) {
     *cam = framed;
 }
 
+#define CROSS_FADE_SECONDS 0.3f
+
 int main(int argc, char** argv) {
     Options opts = parse_options(argc, argv);
 
@@ -281,10 +288,13 @@ int main(int argc, char** argv) {
 
     /* Animated models get a pose, updated every frame. */
     ModelPose pose = {0};
-    bool posed = has_model && (model.skin_count > 0 || model.animation_count > 0);
+    bool posed = has_model && (model.skin_count > 0 || model.animation_count > 0 || model.weight_count > 0);
     int32_t animation = opts.animation < (int)model.animation_count ? opts.animation : -1;
     float anim_time = opts.anim_time;
     bool next_key_was_down = false;
+    int32_t fade_from = -1;    /* animation being faded out */
+    float fade_from_time = 0.0f;
+    float fade = 1.0f;         /* 0..1 through a cross-fade; 1 = none */
     Vec3 bounds_min = model.bounds_min, bounds_max = model.bounds_max;
     if (posed) {
         model_pose_init(&model, &pose);
@@ -369,14 +379,25 @@ int main(int argc, char** argv) {
         fly_camera_update(&camera, &window, dt);
         bool next_key = window_key_down(&window, GLFW_KEY_N);
         if (posed && next_key && !next_key_was_down && model.animation_count > 0) {
+            /* Cross-fade from the current animation (which keeps playing
+             * meanwhile) into the next one. */
+            fade_from = animation;
+            fade_from_time = anim_time;
+            fade = 0.0f;
             animation = (animation + 1) % (int32_t)model.animation_count;
             anim_time = 0.0f;
             LOG_INFO("Playing animation %d: '%s'", animation, model.animations[animation].name);
         }
         next_key_was_down = next_key;
         if (posed) {
-            model_pose_update(&model, &pose, animation, anim_time);
-            anim_time += dt;
+            if (fade < 1.0f) {
+                model_pose_blend(&model, &pose, fade_from, fade_from_time, animation, anim_time, fade);
+                fade_from_time += dt * opts.anim_speed;
+                fade += dt / CROSS_FADE_SECONDS;
+            } else {
+                model_pose_update(&model, &pose, animation, anim_time);
+            }
+            anim_time += dt * opts.anim_speed;
         }
         Camera view = fly_camera_to_camera(&camera);
 

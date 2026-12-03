@@ -85,6 +85,9 @@ void model_builder_free(ModelBuilder* b, GpuContext* ctx) {
     free(b->materials);
     free(b->textures);
     free(b->skin_vertices);
+    free(b->morph_deltas);
+    free(b->morph_target_min);
+    free(b->morph_target_max);
     memset(b, 0, sizeof(*b));
 }
 
@@ -112,6 +115,9 @@ uint32_t model_builder_add_primitive(ModelBuilder* b, const Vertex* vertices, ui
     p->vertex_offset = (int32_t)b->vertex_count;
     p->vertex_count = vertex_count;
     p->first_skin_vertex = -1;
+    p->morph_target_count = 0;
+    p->first_morph_delta = 0;
+    p->first_morph_target = 0;
     p->material = material;
     p->bounds_min = vec3(FLT_MAX, FLT_MAX, FLT_MAX);
     p->bounds_max = vec3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
@@ -139,6 +145,37 @@ uint32_t model_builder_add_skinned_primitive(ModelBuilder* b, const Vertex* vert
     b->primitives[prim].first_skin_vertex = (int32_t)b->skin_vertex_count;
     b->skin_vertex_count += vertex_count;
     return prim;
+}
+
+void model_builder_add_morph_targets(ModelBuilder* b, uint32_t primitive, const MorphDelta* deltas,
+                                     uint32_t target_count) {
+    Primitive* p = &b->primitives[primitive];
+    uint32_t n = p->vertex_count * target_count;
+    if (n == 0) return;
+    GROW(b->morph_deltas, b->morph_delta_count, b->morph_delta_capacity, n);
+    memcpy(b->morph_deltas + b->morph_delta_count, deltas, sizeof(MorphDelta) * n);
+    p->morph_target_count = target_count;
+    p->first_morph_delta = b->morph_delta_count;
+    b->morph_delta_count += n;
+
+    /* Each target's box of position deltas, for bounding the morphed shape. */
+    uint32_t capacity = b->morph_target_capacity;
+    b->morph_target_min = grow(b->morph_target_min, &capacity, b->morph_target_count + target_count, sizeof(Vec3));
+    capacity = b->morph_target_capacity;
+    b->morph_target_max = grow(b->morph_target_max, &capacity, b->morph_target_count + target_count, sizeof(Vec3));
+    b->morph_target_capacity = capacity;
+    p->first_morph_target = b->morph_target_count;
+    for (uint32_t t = 0; t < target_count; ++t) {
+        Vec3 lo = vec3(FLT_MAX, FLT_MAX, FLT_MAX), hi = vec3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+        for (uint32_t v = 0; v < p->vertex_count; ++v) {
+            const float* d = deltas[v * target_count + t].position;
+            lo = vec3(fminf(lo.x, d[0]), fminf(lo.y, d[1]), fminf(lo.z, d[2]));
+            hi = vec3(fmaxf(hi.x, d[0]), fmaxf(hi.y, d[1]), fmaxf(hi.z, d[2]));
+        }
+        b->morph_target_min[b->morph_target_count + t] = lo;
+        b->morph_target_max[b->morph_target_count + t] = hi;
+    }
+    b->morph_target_count += target_count;
 }
 
 void model_builder_add_node_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform, uint32_t node, int32_t skin) {
@@ -181,12 +218,16 @@ static void create_skin_set(Model* m, Renderer* r) {
         .pSetLayouts = &r->skinning.model_set_layout,
     };
     VK_CHECK(vkAllocateDescriptorSets(r->ctx.device, &alloc, &m->skin_set));
-    VkDescriptorBufferInfo infos[2] = {
-        {.buffer = m->vertex_buffer.handle, .range = VK_WHOLE_SIZE},
-        {.buffer = m->skin_buffer.handle, .range = VK_WHOLE_SIZE},
+    /* A model may have only one of skins and morph targets; the vertex buffer
+     * stands in for the missing one (the shader won't read it). */
+    VkBuffer vertices = m->vertex_buffer.handle;
+    VkDescriptorBufferInfo infos[3] = {
+        {.buffer = vertices, .range = VK_WHOLE_SIZE},
+        {.buffer = m->skin_buffer.handle ? m->skin_buffer.handle : vertices, .range = VK_WHOLE_SIZE},
+        {.buffer = m->morph_buffer.handle ? m->morph_buffer.handle : vertices, .range = VK_WHOLE_SIZE},
     };
-    VkWriteDescriptorSet writes[2];
-    for (uint32_t i = 0; i < 2; ++i) {
+    VkWriteDescriptorSet writes[3];
+    for (uint32_t i = 0; i < 3; ++i) {
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = m->skin_set,
@@ -196,7 +237,7 @@ static void create_skin_set(Model* m, Renderer* r) {
             .pBufferInfo = &infos[i],
         };
     }
-    vkUpdateDescriptorSets(r->ctx.device, 2, writes, 0, NULL);
+    vkUpdateDescriptorSets(r->ctx.device, 3, writes, 0, NULL);
 }
 
 static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
@@ -218,7 +259,7 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
         {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
          .descriptorCount = m->material_count * MATERIAL_TEXTURE_COUNT},
         {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = m->material_count},
-        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -311,22 +352,32 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
         }
     }
 
-    bool skinned = b->skin_vertex_count > 0;
+    /* Skinned or morphed vertices are deformed by a compute shader, which
+     * reads the vertex buffer. */
+    bool deformable = b->skin_vertex_count > 0 || b->morph_delta_count > 0;
     if (b->vertex_count > 0 && b->index_count > 0) {
-        /* Skinnable models' vertices are also read by the skinning compute shader. */
         gpu_buffer_create_device_local(
             ctx, b->vertices, sizeof(Vertex) * b->vertex_count,
-            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (skinned ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0),
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (deformable ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0),
             &out->vertex_buffer);
         gpu_buffer_create_device_local(ctx, b->indices, sizeof(uint32_t) * b->index_count,
                                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &out->index_buffer);
     } else {
-        skinned = false;
+        deformable = false;
     }
-    if (skinned) {
+    if (deformable && b->skin_vertex_count > 0) {
         gpu_buffer_create_device_local(ctx, b->skin_vertices, sizeof(SkinVertex) * b->skin_vertex_count,
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out->skin_buffer);
     }
+    if (deformable && b->morph_delta_count > 0) {
+        gpu_buffer_create_device_local(ctx, b->morph_deltas, sizeof(MorphDelta) * b->morph_delta_count,
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out->morph_buffer);
+    }
+    out->morph_target_min = b->morph_target_min;
+    out->morph_target_max = b->morph_target_max;
+    out->morph_target_count = b->morph_target_count;
+    b->morph_target_min = b->morph_target_max = NULL;
+    b->morph_target_count = b->morph_target_capacity = 0;
 
     /* Hand the arrays over to the model instead of copying them. */
     out->primitives = b->primitives;
@@ -342,7 +393,7 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
     b->primitive_capacity = b->draw_capacity = b->texture_capacity = 0;
 
     create_materials(out, b, r);
-    if (skinned && out->descriptor_pool) create_skin_set(out, r);
+    if (deformable && out->descriptor_pool) create_skin_set(out, r);
     compute_bounds(out);
 }
 
@@ -352,6 +403,7 @@ void model_destroy(Renderer* r, Model* m) {
     if (m->index_buffer.handle) gpu_buffer_destroy(ctx, &m->index_buffer);
     if (m->material_buffer.handle) gpu_buffer_destroy(ctx, &m->material_buffer);
     if (m->skin_buffer.handle) gpu_buffer_destroy(ctx, &m->skin_buffer);
+    if (m->morph_buffer.handle) gpu_buffer_destroy(ctx, &m->morph_buffer);
     if (m->descriptor_pool) vkDestroyDescriptorPool(ctx->device, m->descriptor_pool, NULL);
     for (uint32_t i = 0; i < m->texture_count; ++i) texture_destroy(ctx, &m->textures[i]);
     free(m->textures);
@@ -364,6 +416,9 @@ void model_destroy(Renderer* r, Model* m) {
     free(m->inverse_bind_matrices);
     free(m->joint_bounds_min);
     free(m->joint_bounds_max);
+    free(m->rest_weights);
+    free(m->morph_target_min);
+    free(m->morph_target_max);
     for (uint32_t a = 0; a < m->animation_count; ++a) {
         for (uint32_t s = 0; s < m->animations[a].sampler_count; ++s) {
             free(m->animations[a].samplers[s].times);

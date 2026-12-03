@@ -574,42 +574,66 @@ static bool box_visible(const Vec4 planes[6], Vec3 lo, Vec3 hi) {
 
 typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED } DrawPass;
 
+/* How a draw is deformed by the compute pass, if at all. */
+typedef struct Deform {
+    bool skinned;
+    uint32_t weight_count; /* morph targets to apply */
+    const float* weights;
+} Deform;
+
+static Deform draw_deform(const QueuedDraw* queued, const ModelDraw* draw) {
+    Deform d = {0};
+    const Model* model = queued->model;
+    if (!queued->pose || !model->skin_set) return d;
+    const Primitive* prim = &model->primitives[draw->primitive];
+    d.skinned = draw->skin >= 0 && prim->first_skin_vertex >= 0;
+    d.weight_count = model_draw_weights(model, queued->pose, draw, &d.weights);
+    return d;
+}
+
 /* Turns the queue into this frame's list of primitives: where each one is,
- * which vertices it uses (posed ones for skinned primitives), and its
- * bounds. Fills the frame's joint matrices and lists the skinning jobs. */
+ * which vertices it uses (posed ones for skinned or morphed primitives),
+ * and its bounds. Fills the frame's joint matrices and morph weights, and
+ * lists the deformation jobs. */
 static void resolve_draws(Renderer* r) {
-    /* First count what skinning needs, so its buffers can grow before any is written. */
-    uint32_t joint_total = 0, posed_total = 0, draw_total = 0;
+    /* First count what deformation needs, so its buffers can grow before any is written. */
+    uint32_t joint_total = 0, weight_total = 0, posed_total = 0, draw_total = 0;
     for (uint32_t q = 0; q < r->queue_count; ++q) {
-        const Model* model = r->queue[q].model;
+        const QueuedDraw* queued = &r->queue[q];
+        const Model* model = queued->model;
         draw_total += model->draw_count;
-        if (!r->queue[q].pose || !model->skin_set) continue;
+        if (!queued->pose || !model->skin_set) continue;
         joint_total += model->joint_count;
+        weight_total += model->weight_count;
         for (uint32_t i = 0; i < model->draw_count; ++i) {
-            const Primitive* prim = &model->primitives[model->draws[i].primitive];
-            if (model->draws[i].skin >= 0 && prim->first_skin_vertex >= 0) posed_total += prim->vertex_count;
+            Deform d = draw_deform(queued, &model->draws[i]);
+            if (d.skinned || d.weight_count) posed_total += model->primitives[model->draws[i].primitive].vertex_count;
         }
     }
     r->draws = reserve(r->draws, &r->draw_capacity, draw_total, sizeof(FrameDraw));
     r->skin_jobs = reserve(r->skin_jobs, &r->skin_job_capacity, draw_total, sizeof(FrameSkinJob));
     r->draw_count = r->skin_job_count = 0;
     Mat4* joints = NULL;
+    float* weights = NULL;
     VkBuffer posed_buffer = VK_NULL_HANDLE;
     if (posed_total > 0) {
-        joints = skinning_begin(&r->ctx, &r->skinning, r->frame_index, joint_total, posed_total);
+        skinning_begin(&r->ctx, &r->skinning, r->frame_index, joint_total, weight_total, posed_total, &joints,
+                       &weights);
         posed_buffer = r->skinning.frames[r->frame_index].vertices.handle;
     }
 
-    uint32_t joint_cursor = 0, posed_cursor = 0;
+    uint32_t joint_cursor = 0, weight_cursor = 0, posed_cursor = 0;
     for (uint32_t q = 0; q < r->queue_count; ++q) {
         const QueuedDraw* queued = &r->queue[q];
         const Model* model = queued->model;
         const ModelPose* pose = queued->pose;
-        bool skinning = pose && model->skin_set && joints;
-        uint32_t joint_base = joint_cursor;
-        if (skinning) {
+        bool deforming = pose && model->skin_set && posed_total > 0;
+        uint32_t joint_base = joint_cursor, weight_base = weight_cursor;
+        if (deforming) {
             memcpy(joints + joint_cursor, pose->joint_matrices, sizeof(Mat4) * model->joint_count);
+            memcpy(weights + weight_cursor, pose->weights, sizeof(float) * model->weight_count);
             joint_cursor += model->joint_count;
+            weight_cursor += model->weight_count;
         }
 
         for (uint32_t i = 0; i < model->draw_count; ++i) {
@@ -624,25 +648,34 @@ static void resolve_draws(Renderer* r) {
             fd->local_min = prim->bounds_min;
             fd->local_max = prim->bounds_max;
 
-            if (skinning && draw->skin >= 0 && prim->first_skin_vertex >= 0) {
-                /* Posed in model space by the joints: only the instance transform remains. */
-                const Skin* skin = &model->skins[draw->skin];
+            Deform d = deforming ? draw_deform(queued, draw) : (Deform){0};
+            if (d.skinned || d.weight_count) {
                 r->skin_jobs[r->skin_job_count++] = (FrameSkinJob){
                     .job = {.first_source_vertex = (uint32_t)prim->vertex_offset,
-                            .first_skin_vertex = (uint32_t)prim->first_skin_vertex,
-                            .first_joint = joint_base + skin->first_joint,
+                            .first_skin_vertex = d.skinned ? (uint32_t)prim->first_skin_vertex : 0,
+                            .first_joint = d.skinned ? joint_base + model->skins[draw->skin].first_joint : 0,
                             .first_posed_vertex = posed_cursor,
-                            .vertex_count = prim->vertex_count},
+                            .vertex_count = prim->vertex_count,
+                            .first_morph_delta = prim->first_morph_delta,
+                            .morph_target_count = d.weight_count,
+                            .first_weight = d.weight_count ? weight_base + model->nodes[draw->node].first_weight : 0,
+                            .skinned = d.skinned ? 1u : 0u},
                     .model_set = model->skin_set,
                 };
                 fd->vertex_buffer = posed_buffer;
                 fd->vertex_offset = (int32_t)posed_cursor;
                 posed_cursor += prim->vertex_count;
+            }
+            if (d.skinned) {
+                /* Posed in model space by the joints: only the instance transform remains. */
                 fd->world = queued->transform;
                 fd->local_min = pose->skin_min[draw->skin];
                 fd->local_max = pose->skin_max[draw->skin];
             } else if (pose && draw->node != MODEL_NO_NODE) {
                 fd->world = mat4_mul(queued->transform, pose->node_world[draw->node]);
+                if (d.weight_count) {
+                    model_morphed_bounds(model, prim, d.weights, d.weight_count, &fd->local_min, &fd->local_max);
+                }
             } else {
                 fd->world = mat4_mul(queued->transform, draw->transform);
             }

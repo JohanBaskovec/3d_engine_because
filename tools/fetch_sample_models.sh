@@ -37,7 +37,8 @@ fetch() { # fetch <url> <output>
 echo "Single-file models (.glb):"
 for m in BoxTextured Duck DamagedHelmet Avocado AlphaBlendModeTest \
          MetalRoughSpheres NormalTangentTest NormalTangentMirrorTest EmissiveStrengthTest \
-         CesiumMan Fox BrainStem BoxAnimated RiggedSimple InterpolationTest; do
+         CesiumMan Fox BrainStem BoxAnimated RiggedSimple InterpolationTest \
+         AnimatedMorphCube MorphPrimitivesTest MorphStressTest; do
     fetch "$BASE/$m/glTF-Binary/$m.glb" "$DEST/$m.glb"
 done
 

@@ -37,6 +37,8 @@ typedef struct LoadContext {
     uint32_t joint_count;
     Animation* animations;
     uint32_t animation_count;
+    float* rest_weights; /* morph target weights of every node */
+    uint32_t weight_count;
 } LoadContext;
 
 /* ---------------------------------------------------------------------------
@@ -288,6 +290,36 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
         model_builder_add_primitive(&lc->builder, vertices, vertex_count, indices, index_count, material);
     }
     free(skin);
+
+    /* Morph targets: per target, deltas for positions and for the file's own
+     * normals and tangents (generated ones don't match them). */
+    uint32_t prim_index = lc->builder.primitive_count - 1;
+    if (lc->animated && prim->targets_count > 0) {
+        uint32_t targets = (uint32_t)prim->targets_count;
+        MorphDelta* deltas = calloc((size_t)vertex_count * targets, sizeof(MorphDelta));
+        float* tmp = malloc(sizeof(float) * 3 * vertex_count);
+        if (!deltas || !tmp) FATAL("Out of memory");
+        for (uint32_t t = 0; t < targets; ++t) {
+            const cgltf_morph_target* target = &prim->targets[t];
+            for (cgltf_size a = 0; a < target->attributes_count; ++a) {
+                const cgltf_attribute* attr = &target->attributes[a];
+                size_t offset;
+                if (attr->type == cgltf_attribute_type_position) offset = offsetof(MorphDelta, position);
+                else if (attr->type == cgltf_attribute_type_normal && normal) offset = offsetof(MorphDelta, normal);
+                else if (attr->type == cgltf_attribute_type_tangent && normal && tangent)
+                    offset = offsetof(MorphDelta, tangent);
+                else continue; /* texture coordinate and colour targets aren't supported */
+                if (attr->data->count < vertex_count || cgltf_num_components(attr->data->type) != 3) continue;
+                cgltf_accessor_unpack_floats(attr->data, tmp, 3 * (cgltf_size)vertex_count);
+                for (uint32_t v = 0; v < vertex_count; ++v) {
+                    memcpy((char*)&deltas[v * targets + t] + offset, &tmp[3 * v], sizeof(float) * 3);
+                }
+            }
+        }
+        model_builder_add_morph_targets(&lc->builder, prim_index, deltas, targets);
+        free(deltas);
+        free(tmp);
+    }
     free(vertices);
     free(indices);
     return true;
@@ -323,14 +355,21 @@ static void expand_joint_bounds(LoadContext* lc, const Primitive* prim, const Sk
     const ModelBuilder* b = &lc->builder;
     for (uint32_t i = 0; i < prim->vertex_count; ++i) {
         const float* p = b->vertices[prim->vertex_offset + (int32_t)i].position;
+        /* Where morph targets can take the vertex (assuming weights in 0..1). */
+        Vec3 lo = vec3(p[0], p[1], p[2]), hi = lo;
+        for (uint32_t t = 0; t < prim->morph_target_count; ++t) {
+            const float* d = b->morph_deltas[prim->first_morph_delta + i * prim->morph_target_count + t].position;
+            lo = vec3_add(lo, vec3(fminf(d[0], 0.0f), fminf(d[1], 0.0f), fminf(d[2], 0.0f)));
+            hi = vec3_add(hi, vec3(fmaxf(d[0], 0.0f), fmaxf(d[1], 0.0f), fmaxf(d[2], 0.0f)));
+        }
         const SkinVertex* sv = &b->skin_vertices[prim->first_skin_vertex + (int32_t)i];
         for (int k = 0; k < 4; ++k) {
             if (sv->weights[k] <= 0.0f || sv->joints[k] >= skin->joint_count) continue;
             uint32_t j = skin->first_joint + sv->joints[k];
-            lc->joint_min[j] = vec3(fminf(lc->joint_min[j].x, p[0]), fminf(lc->joint_min[j].y, p[1]),
-                                    fminf(lc->joint_min[j].z, p[2]));
-            lc->joint_max[j] = vec3(fmaxf(lc->joint_max[j].x, p[0]), fmaxf(lc->joint_max[j].y, p[1]),
-                                    fmaxf(lc->joint_max[j].z, p[2]));
+            lc->joint_min[j] = vec3(fminf(lc->joint_min[j].x, lo.x), fminf(lc->joint_min[j].y, lo.y),
+                                    fminf(lc->joint_min[j].z, lo.z));
+            lc->joint_max[j] = vec3(fmaxf(lc->joint_max[j].x, hi.x), fmaxf(lc->joint_max[j].y, hi.y),
+                                    fmaxf(lc->joint_max[j].z, hi.z));
         }
     }
 }
@@ -395,6 +434,17 @@ static void add_hierarchy_node(LoadContext* lc, const cgltf_node* node, int32_t 
                       : vec4(0.0f, 0.0f, 0.0f, 1.0f);
     n->scale = node->has_scale ? vec3(node->scale[0], node->scale[1], node->scale[2]) : vec3(1.0f, 1.0f, 1.0f);
     cgltf_node_transform_local(node, n->rest_local.m);
+
+    /* Morph target weights: the node's own, or else its mesh's, or else 0. */
+    if (node->mesh && node->mesh->primitives_count > 0 && node->mesh->primitives[0].targets_count > 0) {
+        uint32_t count = (uint32_t)node->mesh->primitives[0].targets_count;
+        n->first_weight = lc->weight_count;
+        n->weight_count = count;
+        const cgltf_float* rest = node->weights_count == count         ? node->weights
+                                  : node->mesh->weights_count == count ? node->mesh->weights
+                                                                       : NULL;
+        for (uint32_t w = 0; w < count; ++w) lc->rest_weights[lc->weight_count++] = rest ? rest[w] : 0.0f;
+    }
     for (cgltf_size i = 0; i < node->children_count; ++i) {
         add_hierarchy_node(lc, node->children[i], (int32_t)id, depth + 1);
     }
@@ -403,7 +453,13 @@ static void add_hierarchy_node(LoadContext* lc, const cgltf_node* node, int32_t 
 static void load_hierarchy(LoadContext* lc) {
     const cgltf_data* data = lc->data;
     lc->nodes = calloc(data->nodes_count + 1, sizeof(ModelNode));
-    if (!lc->nodes) FATAL("Out of memory");
+    size_t max_weights = 1;
+    for (cgltf_size i = 0; i < data->nodes_count; ++i) {
+        const cgltf_mesh* mesh = data->nodes[i].mesh;
+        if (mesh && mesh->primitives_count > 0) max_weights += mesh->primitives[0].targets_count;
+    }
+    lc->rest_weights = calloc(max_weights, sizeof(float));
+    if (!lc->nodes || !lc->rest_weights) FATAL("Out of memory");
     for (cgltf_size i = 0; i < data->nodes_count; ++i) {
         if (!data->nodes[i].parent) add_hierarchy_node(lc, &data->nodes[i], -1, 0);
     }
@@ -461,7 +517,8 @@ static void load_animations(LoadContext* lc) {
         snprintf(anim->name, sizeof(anim->name), "%s", src->name ? src->name : "");
         anim->samplers = calloc(src->samplers_count + 1, sizeof(AnimationSampler));
         anim->channels = calloc(src->channels_count + 1, sizeof(AnimationChannel));
-        if (!anim->samplers || !anim->channels) FATAL("Out of memory");
+        cgltf_size* value_counts = calloc(src->samplers_count + 1, sizeof(cgltf_size));
+        if (!anim->samplers || !anim->channels || !value_counts) FATAL("Out of memory");
 
         for (cgltf_size s = 0; s < src->samplers_count; ++s) {
             const cgltf_animation_sampler* in = &src->samplers[s];
@@ -469,12 +526,13 @@ static void load_animations(LoadContext* lc) {
             cgltf_size time_count, value_count;
             out->times = unpack_floats(in->input, &time_count);
             out->values = unpack_floats(in->output, &value_count);
+            value_counts[s] = value_count;
             out->key_count = (uint32_t)time_count;
             out->components = (uint32_t)cgltf_num_components(in->output->type);
             out->interpolation = in->interpolation == cgltf_interpolation_type_step           ? ANIMATION_STEP
                                  : in->interpolation == cgltf_interpolation_type_cubic_spline ? ANIMATION_CUBIC
                                                                                               : ANIMATION_LINEAR;
-            /* Enough values for every key? (Morph target weights have a different layout.) */
+            /* Enough values for every key? (Weights samplers are checked per channel.) */
             size_t per_key = (size_t)out->components * (out->interpolation == ANIMATION_CUBIC ? 3 : 1);
             if (time_count == 0 || value_count < per_key * time_count) out->key_count = 0;
             if (out->key_count > 0 && out->times[out->key_count - 1] > anim->duration) {
@@ -482,7 +540,6 @@ static void load_animations(LoadContext* lc) {
             }
         }
 
-        bool warned = false;
         for (cgltf_size c = 0; c < src->channels_count; ++c) {
             const cgltf_animation_channel* in = &src->channels[c];
             uint32_t node = in->target_node ? lc->node_map[cgltf_node_index(data, in->target_node)] : MODEL_NO_NODE;
@@ -493,10 +550,18 @@ static void load_animations(LoadContext* lc) {
                 case cgltf_animation_path_type_translation: path = ANIMATION_TRANSLATION, components = 3; break;
                 case cgltf_animation_path_type_rotation: path = ANIMATION_ROTATION, components = 4; break;
                 case cgltf_animation_path_type_scale: path = ANIMATION_SCALE, components = 3; break;
-                default:
-                    if (!warned) LOG_WARN("Animation '%s': morph target weights aren't supported", anim->name);
-                    warned = true;
-                    continue;
+                case cgltf_animation_path_type_weights: {
+                    /* One value per morph target per key (three with cubic tangents). */
+                    if (node == MODEL_NO_NODE || sampler >= anim->sampler_count) continue;
+                    AnimationSampler* s = &anim->samplers[sampler];
+                    components = lc->nodes[node].weight_count;
+                    size_t per_key = (size_t)components * (s->interpolation == ANIMATION_CUBIC ? 3 : 1);
+                    if (components == 0 || value_counts[sampler] < per_key * s->key_count) continue;
+                    s->components = components;
+                    path = ANIMATION_WEIGHTS;
+                    break;
+                }
+                default: continue;
             }
             if (node == MODEL_NO_NODE || sampler >= anim->sampler_count || anim->samplers[sampler].key_count == 0 ||
                 anim->samplers[sampler].components != components) {
@@ -504,6 +569,7 @@ static void load_animations(LoadContext* lc) {
             }
             anim->channels[anim->channel_count++] = (AnimationChannel){node, path, sampler};
         }
+        free(value_counts);
     }
 }
 
@@ -520,6 +586,9 @@ static void hand_over_animation(LoadContext* lc, Model* out) {
     out->joint_count = lc->joint_count;
     out->animations = lc->animations;
     out->animation_count = lc->animation_count;
+    out->rest_weights = lc->rest_weights;
+    out->weight_count = lc->weight_count;
+    lc->rest_weights = NULL;
     lc->nodes = NULL;
     lc->skins = NULL;
     lc->joint_nodes = NULL;
@@ -537,6 +606,7 @@ static void free_animation(LoadContext* lc) {
     free(lc->inverse_bind);
     free(lc->joint_min);
     free(lc->joint_max);
+    free(lc->rest_weights);
     for (uint32_t a = 0; a < lc->animation_count; ++a) {
         for (uint32_t s = 0; s < lc->animations[a].sampler_count; ++s) {
             free(lc->animations[a].samplers[s].times);
@@ -608,6 +678,11 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     if (!lc.mesh_first_prim || !lc.mesh_prim_count) FATAL("Out of memory");
 
     lc.animated = data->skins_count > 0 || data->animations_count > 0;
+    for (cgltf_size m = 0; m < data->meshes_count; ++m) {
+        for (cgltf_size p = 0; p < data->meshes[m].primitives_count; ++p) {
+            if (data->meshes[m].primitives[p].targets_count > 0) lc.animated = true; /* morph targets */
+        }
+    }
     if (lc.animated) {
         lc.node_map = malloc(sizeof(uint32_t) * (data->nodes_count + 1));
         if (!lc.node_map) FATAL("Out of memory");
@@ -629,9 +704,9 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
                  "(%.2f s)",
                  path, out->draw_count, out->primitive_count, out->material_count, out->texture_count, vertices,
                  triangles, window_time() - start);
-        if (out->skin_count || out->animation_count) {
-            LOG_INFO("  %u nodes, %u skins (%u joints), %u animations", out->node_count, out->skin_count,
-                     out->joint_count, out->animation_count);
+        if (out->skin_count || out->animation_count || out->weight_count) {
+            LOG_INFO("  %u nodes, %u skins (%u joints), %u morph targets, %u animations", out->node_count,
+                     out->skin_count, out->joint_count, out->morph_target_count, out->animation_count);
             for (uint32_t a = 0; a < out->animation_count; ++a) {
                 LOG_INFO("  animation %u: '%s', %.2f s", a, out->animations[a].name, out->animations[a].duration);
             }

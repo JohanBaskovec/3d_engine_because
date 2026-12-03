@@ -20,9 +20,12 @@ struct Renderer;
  * interpolation) and skinning (JOINTS_0 / WEIGHTS_0, up to 4 joints per
  * vertex) are loaded into the model; see animation.h to play them.
  *
- * Not yet: morph targets, cameras, lights, a second UV set or joint set,
- * KHR_texture_transform, other material extensions, and compressed
- * geometry/textures (Draco, meshopt, KTX2/Basis).
+ * Morph targets (position, normal and tangent deltas) and their weights,
+ * also animatable, are loaded too.
+ *
+ * Not yet: texture coordinate and colour morph targets, cameras, lights, a
+ * second UV set or joint set, KHR_texture_transform, other material
+ * extensions, and compressed geometry/textures (Draco, meshopt, KTX2/Basis).
  *
  * Returns false (and logs why) if the file cannot be loaded.
  */

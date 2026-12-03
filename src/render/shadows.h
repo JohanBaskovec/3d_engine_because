@@ -59,7 +59,4 @@ void shadow_compute_cascades(const struct Camera* camera, float aspect, Vec3 sun
  * outside dynamic rendering. */
 void shadow_record(struct Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters);
 
-/* World-space bounding box of a local box under `m`. */
-void aabb_transform(Mat4 m, Vec3 local_min, Vec3 local_max, Vec3* out_min, Vec3* out_max);
-
 #endif

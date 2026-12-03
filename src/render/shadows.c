@@ -114,25 +114,6 @@ void shadow_map_destroy_pipelines(GpuContext* ctx, ShadowMap* sm) {
  * Cascade fitting
  * ------------------------------------------------------------------------- */
 
-void aabb_transform(Mat4 m, Vec3 local_min, Vec3 local_max, Vec3* out_min, Vec3* out_max) {
-    /* Transform the centre, and grow the half-extents by the absolute
-     * values of the matrix (Arvo's method): exact for the box's corners. */
-    Vec3 c = vec3_scale(vec3_add(local_min, local_max), 0.5f);
-    Vec3 e = vec3_scale(vec3_sub(local_max, local_min), 0.5f);
-    float in_c[3] = {c.x, c.y, c.z}, in_e[3] = {e.x, e.y, e.z};
-    float out_c[3], out_e[3];
-    for (int row = 0; row < 3; ++row) {
-        out_c[row] = MAT4_AT(m, row, 3);
-        out_e[row] = 0.0f;
-        for (int col = 0; col < 3; ++col) {
-            out_c[row] += MAT4_AT(m, row, col) * in_c[col];
-            out_e[row] += fabsf(MAT4_AT(m, row, col)) * in_e[col];
-        }
-    }
-    *out_min = vec3(out_c[0] - out_e[0], out_c[1] - out_e[1], out_c[2] - out_e[2]);
-    *out_max = vec3(out_c[0] + out_e[0], out_c[1] + out_e[1], out_c[2] + out_e[2]);
-}
-
 static Vec3 transform_point(Mat4 m, Vec3 p) {
     Vec4 r = mat4_mul_vec4(m, vec4_from_vec3(p, 1.0f));
     return vec3(r.x, r.y, r.z);
@@ -280,27 +261,27 @@ void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* casca
 
             const Pipeline* bound_pipeline = NULL;
             const Material* bound_material = NULL;
-            for (uint32_t q = 0; q < r->queue_count; ++q) {
-                const Model* model = r->queue[q].model;
-                bool buffers_bound = false;
-                for (uint32_t i = 0; i < model->draw_count; ++i) {
-                    const ModelDraw* draw = &model->draws[i];
-                    const Primitive* prim = &model->primitives[draw->primitive];
-                    const Material* mat = &model->materials[prim->material];
+            VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < r->draw_count; ++i) {
+                const FrameDraw* fd = &r->draws[i];
+                const Material* mat = fd->material;
+                {
                     /* Transparent surfaces don't cast shadows (yet). */
                     if (mat->alpha_mode == ALPHA_MODE_BLEND) continue;
 
-                    Mat4 world = mat4_mul(r->queue[q].transform, draw->transform);
                     Vec3 ls_min, ls_max;
-                    aabb_transform(mat4_mul(cascades->light_view, world), prim->bounds_min, prim->bounds_max,
-                                   &ls_min, &ls_max);
+                    aabb_transform(mat4_mul(cascades->light_view, fd->world), fd->local_min, fd->local_max, &ls_min,
+                                   &ls_max);
                     if (!cascade_sees(cascades, c, ls_min, ls_max)) continue;
 
-                    if (!buffers_bound) {
+                    if (fd->vertex_buffer != bound_vertices) {
                         VkDeviceSize offset = 0;
-                        vkCmdBindVertexBuffers(cmd, 0, 1, &model->vertex_buffer.handle, &offset);
-                        vkCmdBindIndexBuffer(cmd, model->index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
-                        buffers_bound = true;
+                        vkCmdBindVertexBuffers(cmd, 0, 1, &fd->vertex_buffer, &offset);
+                        bound_vertices = fd->vertex_buffer;
+                    }
+                    if (fd->index_buffer != bound_indices) {
+                        vkCmdBindIndexBuffer(cmd, fd->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                        bound_indices = fd->index_buffer;
                     }
                     bool masked = mat->alpha_mode == ALPHA_MODE_MASK;
                     const Pipeline* pipeline = masked ? &sm->masked_pipeline : &sm->opaque_pipeline;
@@ -314,9 +295,10 @@ void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* casca
                                                 &mat->set, 0, NULL);
                         bound_material = mat;
                     }
-                    Mat4 mvp = mat4_mul(cascades->view_proj[c], world);
+                    Mat4 mvp = mat4_mul(cascades->view_proj[c], fd->world);
                     vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mvp), &mvp);
-                    vkCmdDrawIndexed(cmd, prim->index_count, 1, prim->first_index, prim->vertex_offset, 0);
+                    vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index,
+                                     fd->vertex_offset, 0);
                 }
             }
         }

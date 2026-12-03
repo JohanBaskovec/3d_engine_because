@@ -84,6 +84,7 @@ void model_builder_free(ModelBuilder* b, GpuContext* ctx) {
     free(b->draws);
     free(b->materials);
     free(b->textures);
+    free(b->skin_vertices);
     memset(b, 0, sizeof(*b));
 }
 
@@ -109,6 +110,8 @@ uint32_t model_builder_add_primitive(ModelBuilder* b, const Vertex* vertices, ui
     p->first_index = b->index_count;
     p->index_count = index_count;
     p->vertex_offset = (int32_t)b->vertex_count;
+    p->vertex_count = vertex_count;
+    p->first_skin_vertex = -1;
     p->material = material;
     p->bounds_min = vec3(FLT_MAX, FLT_MAX, FLT_MAX);
     p->bounds_max = vec3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
@@ -127,9 +130,24 @@ uint32_t model_builder_add_primitive(ModelBuilder* b, const Vertex* vertices, ui
     return b->primitive_count++;
 }
 
-void model_builder_add_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform) {
+uint32_t model_builder_add_skinned_primitive(ModelBuilder* b, const Vertex* vertices, const SkinVertex* skin,
+                                             uint32_t vertex_count, const uint32_t* indices, uint32_t index_count,
+                                             uint32_t material) {
+    uint32_t prim = model_builder_add_primitive(b, vertices, vertex_count, indices, index_count, material);
+    GROW(b->skin_vertices, b->skin_vertex_count, b->skin_vertex_capacity, vertex_count);
+    memcpy(b->skin_vertices + b->skin_vertex_count, skin, sizeof(SkinVertex) * vertex_count);
+    b->primitives[prim].first_skin_vertex = (int32_t)b->skin_vertex_count;
+    b->skin_vertex_count += vertex_count;
+    return prim;
+}
+
+void model_builder_add_node_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform, uint32_t node, int32_t skin) {
     GROW(b->draws, b->draw_count, b->draw_capacity, 1);
-    b->draws[b->draw_count++] = (ModelDraw){.transform = transform, .primitive = primitive};
+    b->draws[b->draw_count++] = (ModelDraw){.transform = transform, .primitive = primitive, .node = node, .skin = skin};
+}
+
+void model_builder_add_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform) {
+    model_builder_add_node_draw(b, primitive, transform, MODEL_NO_NODE, -1);
 }
 
 /* ---------------------------------------------------------------------------
@@ -153,6 +171,34 @@ static void compute_bounds(Model* m) {
     if (m->draw_count == 0) m->bounds_min = m->bounds_max = vec3(0.0f, 0.0f, 0.0f);
 }
 
+/* The skinning compute shader's inputs: the vertex buffer and the joints and
+ * weights (see skinning.h). Allocated from the model's descriptor pool. */
+static void create_skin_set(Model* m, Renderer* r) {
+    VkDescriptorSetAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = m->descriptor_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &r->skinning.model_set_layout,
+    };
+    VK_CHECK(vkAllocateDescriptorSets(r->ctx.device, &alloc, &m->skin_set));
+    VkDescriptorBufferInfo infos[2] = {
+        {.buffer = m->vertex_buffer.handle, .range = VK_WHOLE_SIZE},
+        {.buffer = m->skin_buffer.handle, .range = VK_WHOLE_SIZE},
+    };
+    VkWriteDescriptorSet writes[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = m->skin_set,
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &infos[i],
+        };
+    }
+    vkUpdateDescriptorSets(r->ctx.device, 2, writes, 0, NULL);
+}
+
 static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
     GpuContext* ctx = &r->ctx;
     m->material_count = b->material_count;
@@ -167,15 +213,17 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       &m->material_buffer);
 
-    VkDescriptorPoolSize sizes[2] = {
+    /* One set per material, plus the skinning set. */
+    VkDescriptorPoolSize sizes[3] = {
         {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
          .descriptorCount = m->material_count * MATERIAL_TEXTURE_COUNT},
         {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = m->material_count},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = m->material_count,
-        .poolSizeCount = 2,
+        .maxSets = m->material_count + 1,
+        .poolSizeCount = 3,
         .pPoolSizes = sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &m->descriptor_pool));
@@ -263,11 +311,21 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
         }
     }
 
+    bool skinned = b->skin_vertex_count > 0;
     if (b->vertex_count > 0 && b->index_count > 0) {
-        gpu_buffer_create_device_local(ctx, b->vertices, sizeof(Vertex) * b->vertex_count,
-                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &out->vertex_buffer);
+        /* Skinnable models' vertices are also read by the skinning compute shader. */
+        gpu_buffer_create_device_local(
+            ctx, b->vertices, sizeof(Vertex) * b->vertex_count,
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (skinned ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0),
+            &out->vertex_buffer);
         gpu_buffer_create_device_local(ctx, b->indices, sizeof(uint32_t) * b->index_count,
                                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &out->index_buffer);
+    } else {
+        skinned = false;
+    }
+    if (skinned) {
+        gpu_buffer_create_device_local(ctx, b->skin_vertices, sizeof(SkinVertex) * b->skin_vertex_count,
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out->skin_buffer);
     }
 
     /* Hand the arrays over to the model instead of copying them. */
@@ -284,6 +342,7 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
     b->primitive_capacity = b->draw_capacity = b->texture_capacity = 0;
 
     create_materials(out, b, r);
+    if (skinned && out->descriptor_pool) create_skin_set(out, r);
     compute_bounds(out);
 }
 
@@ -292,11 +351,27 @@ void model_destroy(Renderer* r, Model* m) {
     if (m->vertex_buffer.handle) gpu_buffer_destroy(ctx, &m->vertex_buffer);
     if (m->index_buffer.handle) gpu_buffer_destroy(ctx, &m->index_buffer);
     if (m->material_buffer.handle) gpu_buffer_destroy(ctx, &m->material_buffer);
+    if (m->skin_buffer.handle) gpu_buffer_destroy(ctx, &m->skin_buffer);
     if (m->descriptor_pool) vkDestroyDescriptorPool(ctx->device, m->descriptor_pool, NULL);
     for (uint32_t i = 0; i < m->texture_count; ++i) texture_destroy(ctx, &m->textures[i]);
     free(m->textures);
     free(m->materials);
     free(m->primitives);
     free(m->draws);
+    free(m->nodes);
+    free(m->skins);
+    free(m->joint_nodes);
+    free(m->inverse_bind_matrices);
+    free(m->joint_bounds_min);
+    free(m->joint_bounds_max);
+    for (uint32_t a = 0; a < m->animation_count; ++a) {
+        for (uint32_t s = 0; s < m->animations[a].sampler_count; ++s) {
+            free(m->animations[a].samplers[s].times);
+            free(m->animations[a].samplers[s].values);
+        }
+        free(m->animations[a].samplers);
+        free(m->animations[a].channels);
+    }
+    free(m->animations);
     memset(m, 0, sizeof(*m));
 }

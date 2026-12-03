@@ -1,0 +1,69 @@
+#version 450
+
+// Skinning: moves each vertex of one primitive by the weighted sum of its
+// joints' matrices, writing a posed copy that the regular mesh pipelines
+// then draw like any other vertex buffer.
+
+layout(local_size_x = 64) in;
+
+// Vertex in the layout of the C `Vertex` struct: 16 floats.
+const uint VERTEX_FLOATS = 16;
+const uint POSITION = 0, NORMAL = 3, UV = 6, COLOR = 8, TANGENT = 12;
+
+struct SkinVertex {
+    uint joints01; // two 16-bit joint numbers each
+    uint joints23;
+    float weights[4];
+};
+
+// Set 0: per frame.
+layout(set = 0, binding = 0) readonly buffer Joints { mat4 joint_matrices[]; };
+layout(set = 0, binding = 1) writeonly buffer Posed { float posed[]; };
+// Set 1: per model.
+layout(set = 1, binding = 0) readonly buffer Source { float source[]; };
+layout(set = 1, binding = 1) readonly buffer Skin { SkinVertex skin[]; };
+
+layout(push_constant) uniform Push {
+    uint first_source_vertex;
+    uint first_skin_vertex;
+    uint first_joint;
+    uint first_posed_vertex;
+    uint vertex_count;
+} pc;
+
+vec3 read3(uint base, uint offset) {
+    return vec3(source[base + offset], source[base + offset + 1], source[base + offset + 2]);
+}
+
+void write3(uint base, uint offset, vec3 v) {
+    posed[base + offset] = v.x;
+    posed[base + offset + 1] = v.y;
+    posed[base + offset + 2] = v.z;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.vertex_count) return;
+
+    SkinVertex sv = skin[pc.first_skin_vertex + i];
+    uint j[4] = uint[](sv.joints01 & 0xFFFFu, sv.joints01 >> 16, sv.joints23 & 0xFFFFu, sv.joints23 >> 16);
+    mat4 m = sv.weights[0] * joint_matrices[pc.first_joint + j[0]] +
+             sv.weights[1] * joint_matrices[pc.first_joint + j[1]] +
+             sv.weights[2] * joint_matrices[pc.first_joint + j[2]] +
+             sv.weights[3] * joint_matrices[pc.first_joint + j[3]];
+
+    uint src = (pc.first_source_vertex + i) * VERTEX_FLOATS;
+    uint dst = (pc.first_posed_vertex + i) * VERTEX_FLOATS;
+    // Joints are rigid in practice (rotation and translation, at most a
+    // uniform scale), so the normal transforms like a direction and only
+    // needs renormalizing.
+    mat3 r = mat3(m);
+    write3(dst, POSITION, (m * vec4(read3(src, POSITION), 1.0)).xyz);
+    vec3 n = r * read3(src, NORMAL);
+    write3(dst, NORMAL, n * inversesqrt(max(dot(n, n), 1e-20)));
+    vec3 t = r * read3(src, TANGENT);
+    write3(dst, TANGENT, t * inversesqrt(max(dot(t, t), 1e-20)));
+    posed[dst + TANGENT + 3] = source[src + TANGENT + 3];
+    for (uint c = 0; c < 2; ++c) posed[dst + UV + c] = source[src + UV + c];
+    for (uint c = 0; c < 4; ++c) posed[dst + COLOR + c] = source[src + COLOR + c];
+}

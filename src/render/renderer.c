@@ -5,6 +5,8 @@
 
 #include "core/log.h"
 
+_Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
+
 typedef struct MeshPushConstants {
     Mat4 model;
     /* Upper 3x3: transforms normals. Element [3][3] holds the sign of the
@@ -350,6 +352,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_nearest_sampler(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     postfx_create(&r->ctx, &r->postfx);
+    skinning_create(&r->ctx, &r->skinning);
     create_targets(r);
     create_pipelines(r);
     texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
@@ -369,11 +372,14 @@ void renderer_shutdown(Renderer* r) {
     destroy_targets(r);
     ssao_destroy(ctx, &r->ssao);
     postfx_destroy(ctx, &r->postfx);
+    skinning_destroy(ctx, &r->skinning);
     vkDestroySampler(ctx->device, r->nearest_sampler, NULL);
     environment_destroy(ctx, &r->environment);
     gpu_image_destroy(ctx, &r->brdf_lut);
     shadow_map_destroy(ctx, &r->shadows);
     free(r->queue);
+    free(r->draws);
+    free(r->skin_jobs);
     texture_destroy(ctx, &r->white_texture);
     texture_destroy(ctx, &r->flat_normal_texture);
     for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
@@ -508,14 +514,25 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
     return true;
 }
 
-void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform) {
+/* Grows a dynamic array to hold at least `needed` elements. */
+static void* reserve(void* data, uint32_t* capacity, uint32_t needed, size_t elem_size) {
+    if (needed <= *capacity) return data;
+    uint32_t new_capacity = *capacity ? *capacity : 64;
+    while (new_capacity < needed) new_capacity *= 2;
+    data = realloc(data, new_capacity * elem_size);
+    if (!data) FATAL("Out of memory");
+    *capacity = new_capacity;
+    return data;
+}
+
+void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform) {
     if (!r->frame_active || model->draw_count == 0 || !model->vertex_buffer.handle) return;
-    if (r->queue_count == r->queue_capacity) {
-        r->queue_capacity = r->queue_capacity ? r->queue_capacity * 2 : 64;
-        r->queue = realloc(r->queue, r->queue_capacity * sizeof(QueuedDraw));
-        if (!r->queue) FATAL("Out of memory");
-    }
-    r->queue[r->queue_count++] = (QueuedDraw){model, transform};
+    r->queue = reserve(r->queue, &r->queue_capacity, r->queue_count + 1, sizeof(QueuedDraw));
+    r->queue[r->queue_count++] = (QueuedDraw){model, pose, transform};
+}
+
+void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform) {
+    renderer_draw_model_posed(r, model, NULL, transform);
 }
 
 static float mat4_determinant3(Mat4 m) {
@@ -557,61 +574,135 @@ static bool box_visible(const Vec4 planes[6], Vec3 lo, Vec3 hi) {
 
 typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED } DrawPass;
 
-/* Draws the queued models' opaque (and alpha-masked) primitives, for the
- * prepass or the lighting pass, or their blended primitives. */
+/* Turns the queue into this frame's list of primitives: where each one is,
+ * which vertices it uses (posed ones for skinned primitives), and its
+ * bounds. Fills the frame's joint matrices and lists the skinning jobs. */
+static void resolve_draws(Renderer* r) {
+    /* First count what skinning needs, so its buffers can grow before any is written. */
+    uint32_t joint_total = 0, posed_total = 0, draw_total = 0;
+    for (uint32_t q = 0; q < r->queue_count; ++q) {
+        const Model* model = r->queue[q].model;
+        draw_total += model->draw_count;
+        if (!r->queue[q].pose || !model->skin_set) continue;
+        joint_total += model->joint_count;
+        for (uint32_t i = 0; i < model->draw_count; ++i) {
+            const Primitive* prim = &model->primitives[model->draws[i].primitive];
+            if (model->draws[i].skin >= 0 && prim->first_skin_vertex >= 0) posed_total += prim->vertex_count;
+        }
+    }
+    r->draws = reserve(r->draws, &r->draw_capacity, draw_total, sizeof(FrameDraw));
+    r->skin_jobs = reserve(r->skin_jobs, &r->skin_job_capacity, draw_total, sizeof(FrameSkinJob));
+    r->draw_count = r->skin_job_count = 0;
+    Mat4* joints = NULL;
+    VkBuffer posed_buffer = VK_NULL_HANDLE;
+    if (posed_total > 0) {
+        joints = skinning_begin(&r->ctx, &r->skinning, r->frame_index, joint_total, posed_total);
+        posed_buffer = r->skinning.frames[r->frame_index].vertices.handle;
+    }
+
+    uint32_t joint_cursor = 0, posed_cursor = 0;
+    for (uint32_t q = 0; q < r->queue_count; ++q) {
+        const QueuedDraw* queued = &r->queue[q];
+        const Model* model = queued->model;
+        const ModelPose* pose = queued->pose;
+        bool skinning = pose && model->skin_set && joints;
+        uint32_t joint_base = joint_cursor;
+        if (skinning) {
+            memcpy(joints + joint_cursor, pose->joint_matrices, sizeof(Mat4) * model->joint_count);
+            joint_cursor += model->joint_count;
+        }
+
+        for (uint32_t i = 0; i < model->draw_count; ++i) {
+            const ModelDraw* draw = &model->draws[i];
+            const Primitive* prim = &model->primitives[draw->primitive];
+            FrameDraw* fd = &r->draws[r->draw_count++];
+            fd->primitive = prim;
+            fd->material = &model->materials[prim->material];
+            fd->vertex_buffer = model->vertex_buffer.handle;
+            fd->index_buffer = model->index_buffer.handle;
+            fd->vertex_offset = prim->vertex_offset;
+            fd->local_min = prim->bounds_min;
+            fd->local_max = prim->bounds_max;
+
+            if (skinning && draw->skin >= 0 && prim->first_skin_vertex >= 0) {
+                /* Posed in model space by the joints: only the instance transform remains. */
+                const Skin* skin = &model->skins[draw->skin];
+                r->skin_jobs[r->skin_job_count++] = (FrameSkinJob){
+                    .job = {.first_source_vertex = (uint32_t)prim->vertex_offset,
+                            .first_skin_vertex = (uint32_t)prim->first_skin_vertex,
+                            .first_joint = joint_base + skin->first_joint,
+                            .first_posed_vertex = posed_cursor,
+                            .vertex_count = prim->vertex_count},
+                    .model_set = model->skin_set,
+                };
+                fd->vertex_buffer = posed_buffer;
+                fd->vertex_offset = (int32_t)posed_cursor;
+                posed_cursor += prim->vertex_count;
+                fd->world = queued->transform;
+                fd->local_min = pose->skin_min[draw->skin];
+                fd->local_max = pose->skin_max[draw->skin];
+            } else if (pose && draw->node != MODEL_NO_NODE) {
+                fd->world = mat4_mul(queued->transform, pose->node_world[draw->node]);
+            } else {
+                fd->world = mat4_mul(queued->transform, draw->transform);
+            }
+            fd->mirrored = mat4_determinant3(fd->world) < 0.0f;
+            aabb_transform(fd->world, fd->local_min, fd->local_max, &fd->world_min, &fd->world_max);
+        }
+    }
+}
+
+static void record_skinning(Renderer* r, VkCommandBuffer cmd) {
+    if (r->skin_job_count == 0) return;
+    for (uint32_t i = 0; i < r->skin_job_count; ++i) {
+        skinning_dispatch(&r->skinning, cmd, r->frame_index, r->skin_jobs[i].model_set, &r->skin_jobs[i].job);
+    }
+    skinning_end(cmd);
+}
+
+/* Draws this frame's opaque (and alpha-masked) primitives, for the prepass
+ * or the lighting pass, or its blended primitives. */
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     const Pipeline* pipeline = pass == DRAW_PREPASS  ? &r->prepass_pipeline
                                : pass == DRAW_OPAQUE ? &r->opaque_pipeline
                                                      : &r->blend_pipeline;
     bool blended = pass == DRAW_BLENDED;
     bool pipeline_bound = false;
+    VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
+    const Material* bound_material = NULL;
 
-    for (uint32_t q = 0; q < r->queue_count; ++q) {
-        const Model* model = r->queue[q].model;
-        Vec3 model_lo, model_hi;
-        aabb_transform(r->queue[q].transform, model->bounds_min, model->bounds_max, &model_lo, &model_hi);
-        bool model_inside = box_visible(r->frustum, model_lo, model_hi);
-        bool buffers_bound = false;
-        uint32_t bound_material = UINT32_MAX;
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        const FrameDraw* fd = &r->draws[i];
+        const Material* mat = fd->material;
+        if ((mat->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
+        if (pass != DRAW_PREPASS) ++r->stats_total;
+        if (!box_visible(r->frustum, fd->world_min, fd->world_max)) continue;
+        if (pass != DRAW_PREPASS) ++r->stats_drawn;
 
-        for (uint32_t i = 0; i < model->draw_count; ++i) {
-            const ModelDraw* draw = &model->draws[i];
-            const Primitive* prim = &model->primitives[draw->primitive];
-            const Material* mat = &model->materials[prim->material];
-            if ((mat->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
-            if (pass != DRAW_PREPASS) ++r->stats_total;
-            if (!model_inside) continue;
-            Mat4 world = mat4_mul(r->queue[q].transform, draw->transform);
-            Vec3 lo, hi;
-            aabb_transform(world, prim->bounds_min, prim->bounds_max, &lo, &hi);
-            if (!box_visible(r->frustum, lo, hi)) continue;
-            if (pass != DRAW_PREPASS) ++r->stats_drawn;
-
-            if (!pipeline_bound) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
-                pipeline_bound = true;
-            }
-            if (!buffers_bound) {
-                VkDeviceSize offset = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &model->vertex_buffer.handle, &offset);
-                vkCmdBindIndexBuffer(cmd, model->index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
-                buffers_bound = true;
-            }
-            if (prim->material != bound_material) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1, &mat->set, 0,
-                                        NULL);
-                vkCmdSetCullMode(cmd, mat->double_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
-                bound_material = prim->material;
-            }
-
-            /* A mirroring transform (negative determinant) flips triangle winding. */
-            bool mirrored = mat4_determinant3(world) < 0.0f;
-            vkCmdSetFrontFace(cmd, mirrored ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
-            MeshPushConstants pc = {.model = world, .normal_matrix = mat4_normal_matrix(world)};
-            MAT4_AT(pc.normal_matrix, 3, 3) = mirrored ? -1.0f : 1.0f;
-            vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-            vkCmdDrawIndexed(cmd, prim->index_count, 1, prim->first_index, prim->vertex_offset, 0);
+        if (!pipeline_bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
+            pipeline_bound = true;
         }
+        if (fd->vertex_buffer != bound_vertices) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &fd->vertex_buffer, &offset);
+            bound_vertices = fd->vertex_buffer;
+        }
+        if (fd->index_buffer != bound_indices) {
+            vkCmdBindIndexBuffer(cmd, fd->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            bound_indices = fd->index_buffer;
+        }
+        if (mat != bound_material) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1, &mat->set, 0, NULL);
+            vkCmdSetCullMode(cmd, mat->double_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+            bound_material = mat;
+        }
+
+        vkCmdSetFrontFace(cmd, fd->mirrored ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+        MeshPushConstants pc = {.model = fd->world, .normal_matrix = mat4_normal_matrix(fd->world)};
+        MAT4_AT(pc.normal_matrix, 3, 3) = fd->mirrored ? -1.0f : 1.0f;
+        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+        vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, fd->vertex_offset, 0);
     }
 }
 
@@ -744,22 +835,19 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
-/* World-space box around everything queued this frame. */
-static bool queued_bounds(const Renderer* r, Vec3* out_min, Vec3* out_max) {
-    bool any = false;
-    for (uint32_t q = 0; q < r->queue_count; ++q) {
-        Vec3 lo, hi;
-        aabb_transform(r->queue[q].transform, r->queue[q].model->bounds_min, r->queue[q].model->bounds_max, &lo, &hi);
-        if (!any) {
+/* World-space box around everything drawn this frame. */
+static bool frame_bounds(const Renderer* r, Vec3* out_min, Vec3* out_max) {
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        Vec3 lo = r->draws[i].world_min, hi = r->draws[i].world_max;
+        if (i == 0) {
             *out_min = lo;
             *out_max = hi;
-            any = true;
         } else {
             *out_min = vec3(fminf(out_min->x, lo.x), fminf(out_min->y, lo.y), fminf(out_min->z, lo.z));
             *out_max = vec3(fmaxf(out_max->x, hi.x), fmaxf(out_max->y, hi.y), fmaxf(out_max->z, hi.z));
         }
     }
-    return any;
+    return r->draw_count > 0;
 }
 
 void renderer_end_frame(Renderer* r) {
@@ -771,9 +859,11 @@ void renderer_end_frame(Renderer* r) {
     VkSemaphore render_finished = r->swapchain.render_finished[r->image_index];
     const Lighting* lighting = &r->frame_lighting;
 
-    /* Fit the shadow cascades to this frame's view and everything queued. */
+    resolve_draws(r);
+
+    /* Fit the shadow cascades to this frame's view and everything drawn. */
     Vec3 scene_min = {0}, scene_max = {0};
-    bool has_bounds = queued_bounds(r, &scene_min, &scene_max);
+    bool has_bounds = frame_bounds(r, &scene_min, &scene_max);
     bool shadows_on = lighting->shadow_distance > 0.0f && lighting->sun_intensity > 0.0f && has_bounds;
     ShadowCascades cascades;
     shadow_compute_cascades(&r->frame_camera, renderer_aspect_ratio(r), lighting->sun_direction,
@@ -792,6 +882,7 @@ void renderer_end_frame(Renderer* r) {
     };
     VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
 
+    record_skinning(r, f->cmd);
     shadow_record(r, f->cmd, &cascades, shadows_on);
     record_prepass(r, f->cmd);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);

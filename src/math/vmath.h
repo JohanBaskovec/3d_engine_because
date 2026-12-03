@@ -178,4 +178,74 @@ static inline Mat4 mat4_normal_matrix(Mat4 m) {
     return r;
 }
 
+/* Axis-aligned box around a box transformed by `m`. */
+static inline void aabb_transform(Mat4 m, Vec3 local_min, Vec3 local_max, Vec3* out_min, Vec3* out_max) {
+    /* Transform the centre, and grow the half-extents by the absolute
+     * values of the matrix (Arvo's method): exact for the box's corners. */
+    Vec3 c = vec3_scale(vec3_add(local_min, local_max), 0.5f);
+    Vec3 e = vec3_scale(vec3_sub(local_max, local_min), 0.5f);
+    float in_c[3] = {c.x, c.y, c.z}, in_e[3] = {e.x, e.y, e.z};
+    float out_c[3], out_e[3];
+    for (int row = 0; row < 3; ++row) {
+        out_c[row] = MAT4_AT(m, row, 3);
+        out_e[row] = 0.0f;
+        for (int col = 0; col < 3; ++col) {
+            out_c[row] += MAT4_AT(m, row, col) * in_c[col];
+            out_e[row] += fabsf(MAT4_AT(m, row, col)) * in_e[col];
+        }
+    }
+    *out_min = vec3(out_c[0] - out_e[0], out_c[1] - out_e[1], out_c[2] - out_e[2]);
+    *out_max = vec3(out_c[0] + out_e[0], out_c[1] + out_e[1], out_c[2] + out_e[2]);
+}
+
+/* ---------------------------------------------------------------------------
+ * Quaternions, stored in a Vec4 as (x, y, z, w) like glTF: a rotation by
+ * angle a around unit axis n is (n * sin(a/2), cos(a/2)).
+ * ------------------------------------------------------------------------- */
+
+static inline float vec4_dot(Vec4 a, Vec4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+
+static inline Vec4 quat_normalize(Vec4 q) {
+    float len = sqrtf(vec4_dot(q, q));
+    if (len <= 0.0f) return (Vec4){0.0f, 0.0f, 0.0f, 1.0f};
+    return (Vec4){q.x / len, q.y / len, q.z / len, q.w / len};
+}
+
+/* Spherical interpolation along the shorter arc (q and -q are the same
+ * rotation). Falls back to normalized lerp when the two are nearly equal. */
+static inline Vec4 quat_slerp(Vec4 a, Vec4 b, float t) {
+    float d = vec4_dot(a, b);
+    if (d < 0.0f) {
+        b = (Vec4){-b.x, -b.y, -b.z, -b.w};
+        d = -d;
+    }
+    float wa = 1.0f - t, wb = t;
+    if (d < 0.9995f) {
+        float angle = acosf(d);
+        float s = sinf(angle);
+        wa = sinf(wa * angle) / s;
+        wb = sinf(wb * angle) / s;
+    }
+    return quat_normalize((Vec4){a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb});
+}
+
+/* translate * rotate * scale, the order glTF composes node transforms in. */
+static inline Mat4 mat4_from_trs(Vec3 t, Vec4 q, Vec3 s) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    Mat4 m = mat4_identity();
+    MAT4_AT(m, 0, 0) = (1.0f - 2.0f * (y * y + z * z)) * s.x;
+    MAT4_AT(m, 1, 0) = (2.0f * (x * y + z * w)) * s.x;
+    MAT4_AT(m, 2, 0) = (2.0f * (x * z - y * w)) * s.x;
+    MAT4_AT(m, 0, 1) = (2.0f * (x * y - z * w)) * s.y;
+    MAT4_AT(m, 1, 1) = (1.0f - 2.0f * (x * x + z * z)) * s.y;
+    MAT4_AT(m, 2, 1) = (2.0f * (y * z + x * w)) * s.y;
+    MAT4_AT(m, 0, 2) = (2.0f * (x * z + y * w)) * s.z;
+    MAT4_AT(m, 1, 2) = (2.0f * (y * z - x * w)) * s.z;
+    MAT4_AT(m, 2, 2) = (1.0f - 2.0f * (x * x + y * y)) * s.z;
+    MAT4_AT(m, 0, 3) = t.x;
+    MAT4_AT(m, 1, 3) = t.y;
+    MAT4_AT(m, 2, 3) = t.z;
+    return m;
+}
+
 #endif

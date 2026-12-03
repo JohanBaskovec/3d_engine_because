@@ -2,12 +2,14 @@
 #define ENGINE_RENDERER_H
 
 #include "math/vmath.h"
+#include "render/animation.h"
 #include "render/environment.h"
 #include "platform/window.h"
 #include "render/gpu_context.h"
 #include "render/model.h"
 #include "render/pipeline.h"
 #include "render/shadows.h"
+#include "render/skinning.h"
 #include "render/postfx.h"
 #include "render/ssao.h"
 #include "render/swapchain.h"
@@ -67,8 +69,29 @@ typedef struct Lighting {
 /* A renderer_draw_model call, recorded at the end of the frame. */
 typedef struct QueuedDraw {
     const Model* model;
+    const ModelPose* pose; /* NULL = rest pose, no skinning */
     Mat4 transform;
 } QueuedDraw;
+
+/* One primitive to draw this frame, resolved from the queue once and shared
+ * by the shadow, prepass and lighting passes. */
+typedef struct FrameDraw {
+    const Primitive* primitive;
+    const Material* material;
+    Mat4 world;                  /* the vertices' space -> world */
+    Vec3 local_min, local_max;   /* bounds in the vertices' space */
+    Vec3 world_min, world_max;   /* bounds in world space */
+    VkBuffer vertex_buffer;      /* the model's, or the posed vertices of a skinned primitive */
+    VkBuffer index_buffer;
+    int32_t vertex_offset;
+    bool mirrored;               /* world has a negative determinant: triangle winding flips */
+} FrameDraw;
+
+/* A skinning dispatch for this frame. */
+typedef struct FrameSkinJob {
+    SkinningJob job;
+    VkDescriptorSet model_set;
+} FrameSkinJob;
 
 typedef struct FrameData {
     VkCommandPool command_pool;
@@ -133,6 +156,11 @@ typedef struct Renderer {
     QueuedDraw* queue;
     uint32_t queue_count;
     uint32_t queue_capacity;
+    FrameDraw* draws;
+    uint32_t draw_count, draw_capacity;
+    FrameSkinJob* skin_jobs;
+    uint32_t skin_job_count, skin_job_capacity;
+    Skinning skinning;
 } Renderer;
 
 void renderer_init(Renderer* r, Window* window, bool enable_validation);
@@ -153,6 +181,9 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
  * and recorded by renderer_end_frame (opaque parts of every model first, then
  * blended ones), so the model must stay alive until then. */
 void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform);
+/* Same, in a pose (see animation.h), which must also stay alive until
+ * renderer_end_frame. Skinned primitives are deformed by it. */
+void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform);
 void renderer_end_frame(Renderer* r);
 
 #endif

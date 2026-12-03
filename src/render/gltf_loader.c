@@ -1,6 +1,9 @@
 #include "render/gltf_loader.h"
 
+#include <float.h>
+#include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +24,19 @@ typedef struct LoadContext {
     bool* image_attempted[2];
     uint32_t* mesh_first_prim;  /* cgltf mesh index -> first builder primitive */
     uint32_t* mesh_prim_count;
+
+    /* Hierarchy and animation, kept only when the file has skins or animations. */
+    bool animated;
+    uint32_t* node_map; /* cgltf node index -> engine node index (MODEL_NO_NODE = not reachable) */
+    ModelNode* nodes;
+    uint32_t node_count;
+    Skin* skins;
+    uint32_t* joint_nodes;
+    Mat4* inverse_bind;
+    Vec3 *joint_min, *joint_max;
+    uint32_t joint_count;
+    Animation* animations;
+    uint32_t animation_count;
 } LoadContext;
 
 /* ---------------------------------------------------------------------------
@@ -200,6 +216,7 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
     }
 
     const cgltf_accessor *position = NULL, *normal = NULL, *tangent = NULL, *texcoord = NULL, *color = NULL;
+    const cgltf_accessor *joints = NULL, *weights = NULL;
     for (cgltf_size i = 0; i < prim->attributes_count; ++i) {
         const cgltf_attribute* a = &prim->attributes[i];
         switch (a->type) {
@@ -208,6 +225,8 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
             case cgltf_attribute_type_tangent: tangent = a->data; break;
             case cgltf_attribute_type_texcoord: if (a->index == 0) texcoord = a->data; break;
             case cgltf_attribute_type_color: if (a->index == 0) color = a->data; break;
+            case cgltf_attribute_type_joints: if (a->index == 0) joints = a->data; break;
+            case cgltf_attribute_type_weights: if (a->index == 0) weights = a->data; break;
             default: break;
         }
     }
@@ -241,9 +260,34 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
     if (!normal) geometry_compute_normals(vertices, vertex_count, indices, index_count);
     if (!normal || !tangent) geometry_compute_tangents(vertices, vertex_count, indices, index_count);
 
+    /* Joints and weights, for skinning (only used if a skinned node draws it). */
+    SkinVertex* skin = NULL;
+    if (lc->animated && joints && weights && joints->count >= vertex_count && weights->count >= vertex_count) {
+        skin = calloc(vertex_count, sizeof(SkinVertex));
+        if (!skin) FATAL("Out of memory");
+        for (uint32_t i = 0; i < vertex_count; ++i) {
+            cgltf_uint j[4] = {0};
+            float w[4] = {0};
+            cgltf_accessor_read_uint(joints, i, j, 4);
+            cgltf_accessor_read_float(weights, i, w, 4); /* handles normalized integer weights */
+            float sum = w[0] + w[1] + w[2] + w[3];
+            for (int k = 0; k < 4; ++k) {
+                skin[i].joints[k] = (uint16_t)(j[k] < UINT16_MAX ? j[k] : 0);
+                /* They should sum to 1 already; exporters often round. */
+                skin[i].weights[k] = sum > 0.0f ? w[k] / sum : (k == 0 ? 1.0f : 0.0f);
+            }
+        }
+    }
+
     /* No material: an out-of-range index makes model_builder_finish add a default one. */
     uint32_t material = prim->material ? (uint32_t)cgltf_material_index(lc->data, prim->material) : UINT32_MAX;
-    model_builder_add_primitive(&lc->builder, vertices, vertex_count, indices, index_count, material);
+    if (skin) {
+        model_builder_add_skinned_primitive(&lc->builder, vertices, skin, vertex_count, indices, index_count,
+                                            material);
+    } else {
+        model_builder_add_primitive(&lc->builder, vertices, vertex_count, indices, index_count, material);
+    }
+    free(skin);
     free(vertices);
     free(indices);
     return true;
@@ -262,14 +306,58 @@ static void load_meshes(LoadContext* lc) {
  * Scene graph
  * ------------------------------------------------------------------------- */
 
+/* False if a vertex names a joint the skin doesn't have (a malformed file):
+ * the shader would read past the skin's joint matrices. */
+static bool joints_in_range(const LoadContext* lc, const Primitive* prim, const Skin* skin) {
+    for (uint32_t i = 0; i < prim->vertex_count; ++i) {
+        const SkinVertex* sv = &lc->builder.skin_vertices[prim->first_skin_vertex + (int32_t)i];
+        for (int k = 0; k < 4; ++k) {
+            if (sv->joints[k] >= skin->joint_count) return false;
+        }
+    }
+    return true;
+}
+
+/* The bind-pose box of the vertices each joint moves (see model_pose_update). */
+static void expand_joint_bounds(LoadContext* lc, const Primitive* prim, const Skin* skin) {
+    const ModelBuilder* b = &lc->builder;
+    for (uint32_t i = 0; i < prim->vertex_count; ++i) {
+        const float* p = b->vertices[prim->vertex_offset + (int32_t)i].position;
+        const SkinVertex* sv = &b->skin_vertices[prim->first_skin_vertex + (int32_t)i];
+        for (int k = 0; k < 4; ++k) {
+            if (sv->weights[k] <= 0.0f || sv->joints[k] >= skin->joint_count) continue;
+            uint32_t j = skin->first_joint + sv->joints[k];
+            lc->joint_min[j] = vec3(fminf(lc->joint_min[j].x, p[0]), fminf(lc->joint_min[j].y, p[1]),
+                                    fminf(lc->joint_min[j].z, p[2]));
+            lc->joint_max[j] = vec3(fmaxf(lc->joint_max[j].x, p[0]), fmaxf(lc->joint_max[j].y, p[1]),
+                                    fmaxf(lc->joint_max[j].z, p[2]));
+        }
+    }
+}
+
 static void add_node(LoadContext* lc, const cgltf_node* node, int depth) {
     if (depth > 256) return; /* guard against cyclic (invalid) hierarchies */
     if (node->mesh) {
         Mat4 world;
         cgltf_node_transform_world(node, world.m); /* column-major, like Mat4 */
         cgltf_size mesh_index = cgltf_mesh_index(lc->data, node->mesh);
+        uint32_t node_index = lc->animated ? lc->node_map[cgltf_node_index(lc->data, node)] : MODEL_NO_NODE;
+        int32_t skin = lc->animated && node->skin ? (int32_t)cgltf_skin_index(lc->data, node->skin) : -1;
         for (uint32_t i = 0; i < lc->mesh_prim_count[mesh_index]; ++i) {
-            model_builder_add_draw(&lc->builder, lc->mesh_first_prim[mesh_index] + i, world);
+            uint32_t p = lc->mesh_first_prim[mesh_index] + i;
+            const Primitive* prim = &lc->builder.primitives[p];
+            bool skinned = skin >= 0 && prim->first_skin_vertex >= 0;
+            if (skinned && !joints_in_range(lc, prim, &lc->skins[skin])) {
+                LOG_WARN("A primitive refers to joints its skin doesn't have; drawing it unskinned");
+                skinned = false;
+            }
+            if (skinned) {
+                /* Skinned: the joints place it; the node's own transform is ignored (glTF spec). */
+                model_builder_add_node_draw(&lc->builder, p, mat4_identity(), node_index, skin);
+                expand_joint_bounds(lc, prim, &lc->skins[skin]);
+            } else {
+                model_builder_add_node_draw(&lc->builder, p, world, node_index, -1);
+            }
         }
     }
     for (cgltf_size i = 0; i < node->children_count; ++i) add_node(lc, node->children[i], depth + 1);
@@ -286,6 +374,178 @@ static void add_scene(LoadContext* lc) {
             if (!data->nodes[i].parent) add_node(lc, &data->nodes[i], 0);
         }
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * Hierarchy, skins and animations
+ * ------------------------------------------------------------------------- */
+
+/* Numbers the nodes so that parents come before their children. */
+static void add_hierarchy_node(LoadContext* lc, const cgltf_node* node, int32_t parent, int depth) {
+    cgltf_size index = cgltf_node_index(lc->data, node);
+    if (depth > 256 || lc->node_map[index] != MODEL_NO_NODE) return;
+    uint32_t id = lc->node_count++;
+    lc->node_map[index] = id;
+    ModelNode* n = &lc->nodes[id];
+    n->parent = parent;
+    n->translation = node->has_translation ? vec3(node->translation[0], node->translation[1], node->translation[2])
+                                           : vec3(0.0f, 0.0f, 0.0f);
+    n->rotation = node->has_rotation
+                      ? vec4(node->rotation[0], node->rotation[1], node->rotation[2], node->rotation[3])
+                      : vec4(0.0f, 0.0f, 0.0f, 1.0f);
+    n->scale = node->has_scale ? vec3(node->scale[0], node->scale[1], node->scale[2]) : vec3(1.0f, 1.0f, 1.0f);
+    cgltf_node_transform_local(node, n->rest_local.m);
+    for (cgltf_size i = 0; i < node->children_count; ++i) {
+        add_hierarchy_node(lc, node->children[i], (int32_t)id, depth + 1);
+    }
+}
+
+static void load_hierarchy(LoadContext* lc) {
+    const cgltf_data* data = lc->data;
+    lc->nodes = calloc(data->nodes_count + 1, sizeof(ModelNode));
+    if (!lc->nodes) FATAL("Out of memory");
+    for (cgltf_size i = 0; i < data->nodes_count; ++i) {
+        if (!data->nodes[i].parent) add_hierarchy_node(lc, &data->nodes[i], -1, 0);
+    }
+}
+
+static void load_skins(LoadContext* lc) {
+    const cgltf_data* data = lc->data;
+    for (cgltf_size s = 0; s < data->skins_count; ++s) lc->joint_count += (uint32_t)data->skins[s].joints_count;
+    uint32_t n = lc->joint_count + 1;
+    lc->skins = calloc(data->skins_count + 1, sizeof(Skin));
+    lc->joint_nodes = calloc(n, sizeof(uint32_t));
+    lc->inverse_bind = malloc(n * sizeof(Mat4));
+    lc->joint_min = malloc(n * sizeof(Vec3));
+    lc->joint_max = malloc(n * sizeof(Vec3));
+    if (!lc->skins || !lc->joint_nodes || !lc->inverse_bind || !lc->joint_min || !lc->joint_max) {
+        FATAL("Out of memory");
+    }
+
+    uint32_t next = 0;
+    for (cgltf_size s = 0; s < data->skins_count; ++s) {
+        const cgltf_skin* skin = &data->skins[s];
+        lc->skins[s] = (Skin){.first_joint = next, .joint_count = (uint32_t)skin->joints_count};
+        for (cgltf_size j = 0; j < skin->joints_count; ++j, ++next) {
+            uint32_t node = lc->node_map[cgltf_node_index(data, skin->joints[j])];
+            lc->joint_nodes[next] = node != MODEL_NO_NODE ? node : 0;
+            lc->inverse_bind[next] = mat4_identity();
+            if (skin->inverse_bind_matrices) {
+                cgltf_accessor_read_float(skin->inverse_bind_matrices, j, lc->inverse_bind[next].m, 16);
+            }
+            /* Empty until a skinned primitive's vertices expand it. */
+            lc->joint_min[next] = vec3(FLT_MAX, FLT_MAX, FLT_MAX);
+            lc->joint_max[next] = vec3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+        }
+    }
+}
+
+/* Reads an accessor's floats into a new array. */
+static float* unpack_floats(const cgltf_accessor* acc, cgltf_size* out_count) {
+    cgltf_size count = acc->count * cgltf_num_components(acc->type);
+    float* values = malloc(sizeof(float) * (count ? count : 1));
+    if (!values) FATAL("Out of memory");
+    cgltf_accessor_unpack_floats(acc, values, count);
+    *out_count = count;
+    return values;
+}
+
+static void load_animations(LoadContext* lc) {
+    const cgltf_data* data = lc->data;
+    lc->animations = calloc(data->animations_count + 1, sizeof(Animation));
+    if (!lc->animations) FATAL("Out of memory");
+
+    for (cgltf_size a = 0; a < data->animations_count; ++a) {
+        const cgltf_animation* src = &data->animations[a];
+        Animation* anim = &lc->animations[lc->animation_count++];
+        snprintf(anim->name, sizeof(anim->name), "%s", src->name ? src->name : "");
+        anim->samplers = calloc(src->samplers_count + 1, sizeof(AnimationSampler));
+        anim->channels = calloc(src->channels_count + 1, sizeof(AnimationChannel));
+        if (!anim->samplers || !anim->channels) FATAL("Out of memory");
+
+        for (cgltf_size s = 0; s < src->samplers_count; ++s) {
+            const cgltf_animation_sampler* in = &src->samplers[s];
+            AnimationSampler* out = &anim->samplers[anim->sampler_count++];
+            cgltf_size time_count, value_count;
+            out->times = unpack_floats(in->input, &time_count);
+            out->values = unpack_floats(in->output, &value_count);
+            out->key_count = (uint32_t)time_count;
+            out->components = (uint32_t)cgltf_num_components(in->output->type);
+            out->interpolation = in->interpolation == cgltf_interpolation_type_step           ? ANIMATION_STEP
+                                 : in->interpolation == cgltf_interpolation_type_cubic_spline ? ANIMATION_CUBIC
+                                                                                              : ANIMATION_LINEAR;
+            /* Enough values for every key? (Morph target weights have a different layout.) */
+            size_t per_key = (size_t)out->components * (out->interpolation == ANIMATION_CUBIC ? 3 : 1);
+            if (time_count == 0 || value_count < per_key * time_count) out->key_count = 0;
+            if (out->key_count > 0 && out->times[out->key_count - 1] > anim->duration) {
+                anim->duration = out->times[out->key_count - 1];
+            }
+        }
+
+        bool warned = false;
+        for (cgltf_size c = 0; c < src->channels_count; ++c) {
+            const cgltf_animation_channel* in = &src->channels[c];
+            uint32_t node = in->target_node ? lc->node_map[cgltf_node_index(data, in->target_node)] : MODEL_NO_NODE;
+            uint32_t sampler = (uint32_t)(in->sampler - src->samplers);
+            AnimationPath path;
+            uint32_t components;
+            switch (in->target_path) {
+                case cgltf_animation_path_type_translation: path = ANIMATION_TRANSLATION, components = 3; break;
+                case cgltf_animation_path_type_rotation: path = ANIMATION_ROTATION, components = 4; break;
+                case cgltf_animation_path_type_scale: path = ANIMATION_SCALE, components = 3; break;
+                default:
+                    if (!warned) LOG_WARN("Animation '%s': morph target weights aren't supported", anim->name);
+                    warned = true;
+                    continue;
+            }
+            if (node == MODEL_NO_NODE || sampler >= anim->sampler_count || anim->samplers[sampler].key_count == 0 ||
+                anim->samplers[sampler].components != components) {
+                continue;
+            }
+            anim->channels[anim->channel_count++] = (AnimationChannel){node, path, sampler};
+        }
+    }
+}
+
+/* Gives the hierarchy, skins and animations to the finished model. */
+static void hand_over_animation(LoadContext* lc, Model* out) {
+    out->nodes = lc->nodes;
+    out->node_count = lc->node_count;
+    out->skins = lc->skins;
+    out->skin_count = (uint32_t)lc->data->skins_count;
+    out->joint_nodes = lc->joint_nodes;
+    out->inverse_bind_matrices = lc->inverse_bind;
+    out->joint_bounds_min = lc->joint_min;
+    out->joint_bounds_max = lc->joint_max;
+    out->joint_count = lc->joint_count;
+    out->animations = lc->animations;
+    out->animation_count = lc->animation_count;
+    lc->nodes = NULL;
+    lc->skins = NULL;
+    lc->joint_nodes = NULL;
+    lc->inverse_bind = NULL;
+    lc->joint_min = lc->joint_max = NULL;
+    lc->animations = NULL;
+    lc->animation_count = 0;
+}
+
+static void free_animation(LoadContext* lc) {
+    free(lc->node_map);
+    free(lc->nodes);
+    free(lc->skins);
+    free(lc->joint_nodes);
+    free(lc->inverse_bind);
+    free(lc->joint_min);
+    free(lc->joint_max);
+    for (uint32_t a = 0; a < lc->animation_count; ++a) {
+        for (uint32_t s = 0; s < lc->animations[a].sampler_count; ++s) {
+            free(lc->animations[a].samplers[s].times);
+            free(lc->animations[a].samplers[s].values);
+        }
+        free(lc->animations[a].samplers);
+        free(lc->animations[a].channels);
+    }
+    free(lc->animations);
 }
 
 /* ---------------------------------------------------------------------------
@@ -347,6 +607,15 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     lc.mesh_prim_count = calloc(data->meshes_count + 1, sizeof(uint32_t));
     if (!lc.mesh_first_prim || !lc.mesh_prim_count) FATAL("Out of memory");
 
+    lc.animated = data->skins_count > 0 || data->animations_count > 0;
+    if (lc.animated) {
+        lc.node_map = malloc(sizeof(uint32_t) * (data->nodes_count + 1));
+        if (!lc.node_map) FATAL("Out of memory");
+        for (cgltf_size i = 0; i < data->nodes_count; ++i) lc.node_map[i] = MODEL_NO_NODE;
+        load_hierarchy(&lc);
+        load_skins(&lc);
+        load_animations(&lc);
+    }
     load_materials(&lc);
     load_meshes(&lc);
     add_scene(&lc);
@@ -355,10 +624,18 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     if (ok) {
         uint32_t vertices = lc.builder.vertex_count, triangles = lc.builder.index_count / 3;
         model_builder_finish(&lc.builder, r, out);
+        if (lc.animated) hand_over_animation(&lc, out);
         LOG_INFO("Loaded '%s': %u draws, %u primitives, %u materials, %u textures, %u vertices, %u triangles "
                  "(%.2f s)",
                  path, out->draw_count, out->primitive_count, out->material_count, out->texture_count, vertices,
                  triangles, window_time() - start);
+        if (out->skin_count || out->animation_count) {
+            LOG_INFO("  %u nodes, %u skins (%u joints), %u animations", out->node_count, out->skin_count,
+                     out->joint_count, out->animation_count);
+            for (uint32_t a = 0; a < out->animation_count; ++a) {
+                LOG_INFO("  animation %u: '%s', %.2f s", a, out->animations[a].name, out->animations[a].duration);
+            }
+        }
     } else {
         LOG_ERROR("'%s' contains nothing to draw", path);
     }
@@ -370,6 +647,7 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     }
     free(lc.mesh_first_prim);
     free(lc.mesh_prim_count);
+    free_animation(&lc);
     cgltf_free(data);
     return ok;
 }

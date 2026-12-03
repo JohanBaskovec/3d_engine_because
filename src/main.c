@@ -28,6 +28,9 @@ typedef struct Options {
     bool show_ao;
     float bloom;
     bool no_fxaa;
+    bool floor;             /* --floor: put a floor under the model */
+    int animation;          /* which of the model's animations plays; -1 = rest pose */
+    float anim_time;        /* start this many seconds into it */
     bool has_sun;           /* --sun given */
     Vec3 sun_direction;
 } Options;
@@ -55,9 +58,13 @@ static void print_usage(const char* exe) {
            "  --show-ao         display the ambient occlusion buffer (debug view)\n"
            "  --bloom X         glow around bright areas (default 0.04; 0 = off)\n"
            "  --no-fxaa         disable anti-aliasing\n"
+           "  --floor           put a floor under the model\n"
+           "  --animation N     play the model's animation N (default 0; -1 = rest pose)\n"
+           "  --anim-time T     start the animation T seconds in\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
-           "          Shift to go faster, mouse wheel to change speed, Esc to quit.\n",
+           "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
+           "          Esc to quit.\n",
            exe);
 }
 
@@ -106,6 +113,12 @@ static Options parse_options(int argc, char** argv) {
             opts.ao_power = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--bloom") == 0 && i + 1 < argc) {
             opts.bloom = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--floor") == 0) {
+            opts.floor = true;
+        } else if (strcmp(argv[i], "--animation") == 0 && i + 1 < argc) {
+            opts.animation = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--anim-time") == 0 && i + 1 < argc) {
+            opts.anim_time = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
         } else if (strcmp(argv[i], "--show-ao") == 0) {
@@ -142,10 +155,9 @@ typedef struct DemoScene {
 
 #define SPHERE_COLUMNS 7
 
-static void demo_scene_create(Renderer* r, DemoScene* scene) {
+/* A 40 m floor of grey checker tiles with bevelled edges from a normal map. */
+static void create_floor(Renderer* r, Model* out) {
     ModelBuilder b;
-
-    /* Floor: grey checker tiles with bevelled edges from a normal map. */
     model_builder_init(&b);
     Texture floor_color, floor_normals;
     texture_create_checker(&r->ctx, 512, 2, 0xFFB0B0B0u, 0xFF808080u, &floor_color);
@@ -157,8 +169,13 @@ static void demo_scene_create(Renderer* r, DemoScene* scene) {
     floor_mat.textures[MATERIAL_TEXTURE_NORMAL].index = (int32_t)model_builder_add_texture(&b, floor_normals);
     uint32_t plane = geometry_add_plane(&b, 40.0f, 20.0f, model_builder_add_material(&b, &floor_mat));
     model_builder_add_draw(&b, plane, mat4_identity());
-    model_builder_finish(&b, r, &scene->floor);
+    model_builder_finish(&b, r, out);
     model_builder_free(&b, &r->ctx);
+}
+
+static void demo_scene_create(Renderer* r, DemoScene* scene) {
+    ModelBuilder b;
+    create_floor(r, &scene->floor);
 
     /* Cubes: orange and white checker, semi-glossy plastic. */
     model_builder_init(&b);
@@ -220,20 +237,20 @@ static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
     model_destroy(r, &scene->spheres);
 }
 
-static float model_radius(const Model* model) {
-    float radius = 0.5f * vec3_length(vec3_sub(model->bounds_max, model->bounds_min));
+static float bounds_radius(Vec3 lo, Vec3 hi) {
+    float radius = 0.5f * vec3_length(vec3_sub(hi, lo));
     return radius > 0.0f ? radius : 1.0f;
 }
 
 /* Places the camera so the whole model is in view, and scales speed and
  * clip planes to its size (models range from millimetres to kilometres). */
-static void frame_model(FlyCamera* cam, const Model* model) {
-    Vec3 center = vec3_scale(vec3_add(model->bounds_min, model->bounds_max), 0.5f);
-    float radius = 0.5f * vec3_length(vec3_sub(model->bounds_max, model->bounds_min));
-    LOG_INFO("Model bounds: (%.2f, %.2f, %.2f) to (%.2f, %.2f, %.2f)", model->bounds_min.x, model->bounds_min.y,
-             model->bounds_min.z, model->bounds_max.x, model->bounds_max.y, model->bounds_max.z);
+static void frame_model(FlyCamera* cam, Vec3 lo, Vec3 hi) {
+    Vec3 center = vec3_scale(vec3_add(lo, hi), 0.5f);
+    float radius = 0.5f * vec3_length(vec3_sub(hi, lo));
+    LOG_INFO("Model bounds: (%.2f, %.2f, %.2f) to (%.2f, %.2f, %.2f)", lo.x, lo.y, lo.z, hi.x, hi.y, hi.z);
     if (radius <= 0.0f) radius = 1.0f;
-    float distance = radius / tanf(cam->fov_y_radians * 0.5f);
+    /* Far enough for the bounding sphere to fit the view vertically. */
+    float distance = radius / sinf(cam->fov_y_radians * 0.5f);
     Vec3 eye = vec3_add(center, vec3_scale(vec3_normalize(vec3(0.0f, 0.3f, 1.0f)), distance));
     FlyCamera framed = fly_camera_create(eye, center);
     framed.move_speed = radius * 0.5f;
@@ -259,9 +276,36 @@ int main(int argc, char** argv) {
     if (opts.model_path) {
         has_model = gltf_load(&renderer, opts.model_path, &model);
         if (!has_model) LOG_WARN("Falling back to the demo scene");
-        else frame_model(&camera, &model);
     }
     if (!has_model) demo_scene_create(&renderer, &demo);
+
+    /* Animated models get a pose, updated every frame. */
+    ModelPose pose = {0};
+    bool posed = has_model && (model.skin_count > 0 || model.animation_count > 0);
+    int32_t animation = opts.animation < (int)model.animation_count ? opts.animation : -1;
+    float anim_time = opts.anim_time;
+    bool next_key_was_down = false;
+    Vec3 bounds_min = model.bounds_min, bounds_max = model.bounds_max;
+    if (posed) {
+        model_pose_init(&model, &pose);
+        /* Frame what the animation shows: skeletons often turn the bind pose around. */
+        model_pose_update(&model, &pose, animation, anim_time);
+        bounds_min = pose.bounds_min;
+        bounds_max = pose.bounds_max;
+    }
+    float radius = bounds_radius(bounds_min, bounds_max);
+    if (has_model) frame_model(&camera, bounds_min, bounds_max);
+
+    /* Optional floor under the model, about ten times its size. */
+    Model floor = {0};
+    bool has_floor = has_model && opts.floor;
+    Mat4 floor_transform = mat4_identity();
+    if (has_floor) {
+        create_floor(&renderer, &floor);
+        Vec3 center = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
+        float s = radius / 4.0f;
+        floor_transform = mat4_mul(mat4_translate(vec3(center.x, bounds_min.y, center.z)), mat4_scale(vec3(s, s, s)));
+    }
     if (opts.has_camera) {
         camera.position = vec3(opts.camera[0], opts.camera[1], opts.camera[2]);
         camera.yaw = vm_radians(opts.camera[3]);
@@ -277,10 +321,10 @@ int main(int argc, char** argv) {
         .environment_intensity = opts.env_intensity,
         .exposure = opts.exposure,
         /* Shadows reach about as far as the scene is big (the demo floor is 40 m). */
-        .shadow_distance = has_model ? 3.0f * model_radius(&model) : 30.0f,
+        .shadow_distance = has_model ? 3.0f * radius : 30.0f,
         /* Ambient occlusion looks for blockers within about a metre in
          * room-sized scenes (Sponza's radius is about 17 m). */
-        .ao_radius = has_model ? 0.06f * model_radius(&model) : 1.0f,
+        .ao_radius = has_model ? 0.06f * radius : 1.0f,
         .ao_power = opts.ao_power,
         .bloom_strength = opts.bloom,
     };
@@ -323,13 +367,26 @@ int main(int argc, char** argv) {
         float t = (float)(now - start_time);
 
         fly_camera_update(&camera, &window, dt);
+        bool next_key = window_key_down(&window, GLFW_KEY_N);
+        if (posed && next_key && !next_key_was_down && model.animation_count > 0) {
+            animation = (animation + 1) % (int32_t)model.animation_count;
+            anim_time = 0.0f;
+            LOG_INFO("Playing animation %d: '%s'", animation, model.animations[animation].name);
+        }
+        next_key_was_down = next_key;
+        if (posed) {
+            model_pose_update(&model, &pose, animation, anim_time);
+            anim_time += dt;
+        }
         Camera view = fly_camera_to_camera(&camera);
 
         if (!renderer_begin_frame(&renderer, &view, &lighting)) {
             window_wait_events(); /* minimised: sleep until something happens */
             continue;
         }
-        if (has_model) renderer_draw_model(&renderer, &model, mat4_identity());
+        if (posed) renderer_draw_model_posed(&renderer, &model, &pose, mat4_identity());
+        else if (has_model) renderer_draw_model(&renderer, &model, mat4_identity());
+        if (has_floor) renderer_draw_model(&renderer, &floor, floor_transform);
         else demo_scene_draw(&renderer, &demo, t);
         renderer_end_frame(&renderer);
 
@@ -347,6 +404,8 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(renderer.ctx.device);
+    if (posed) model_pose_free(&pose);
+    if (has_floor) model_destroy(&renderer, &floor);
     if (has_model) model_destroy(&renderer, &model);
     else demo_scene_destroy(&renderer, &demo);
     renderer_shutdown(&renderer);

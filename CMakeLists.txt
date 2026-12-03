@@ -83,6 +83,8 @@ add_executable(engine
     src/render/shadows.c
     src/render/ssao.c
     src/render/postfx.c
+    src/render/skinning.c
+    src/render/animation.c
     src/render/renderer.c
 )
 add_dependencies(engine shaders)
@@ -99,3 +101,19 @@ if(MSVC)
 else()
     target_compile_options(engine PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wno-unused-parameter)
 endif()
+
+# ---------------------------------------------------------------------------
+# Tests (CPU only): ctest --test-dir build
+enable_testing()
+add_executable(animation_test tests/animation_test.c src/render/animation.c src/core/log.c)
+target_include_directories(animation_test PRIVATE src)
+# Headers only (model.h pulls in Vulkan and GLFW types); nothing is called.
+target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>
+                                                  $<TARGET_PROPERTY:glfw,INTERFACE_INCLUDE_DIRECTORIES>)
+if(UNIX)
+    target_link_libraries(animation_test PRIVATE m)
+endif()
+if(NOT MSVC)
+    target_compile_options(animation_test PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wno-unused-parameter)
+endif()
+add_test(NAME animation COMMAND animation_test)

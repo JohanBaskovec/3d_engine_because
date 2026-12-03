@@ -8,6 +8,8 @@ Current state:
   metallic-roughness, normal, occlusion and emissive maps
 - Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
   factors, alpha masking and blending, and double-sided materials
+- glTF animation: keyframed node transforms (step, linear and cubic spline) and skinned
+  characters, deformed on the GPU by a compute shader
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -59,12 +61,13 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 `assets/models/`, which git ignores):
 
 ```bash
-./tools/fetch_sample_models.sh            # small models, including PBR test models
+./tools/fetch_sample_models.sh            # small models: PBR test models, animated characters
 ./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
 ./tools/fetch_sample_models.sh --hdri     # also HDR environments (~45 MB)
 ./build/engine assets/models/DamagedHelmet.glb
 ./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15
 ./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
+./build/engine --floor assets/models/Fox.glb   # press N to switch between its animations
 ```
 
 The environments come from Khronos'
@@ -77,6 +80,12 @@ and clip planes are scaled to its size.
 
 The default build type is `Debug`, which turns on Vulkan validation layers. For an optimized
 build use `-DCMAKE_BUILD_TYPE=Release`.
+
+Unit tests (CPU only, for now the animation code) run with:
+
+```bash
+ctest --test-dir build
+```
 
 ### Command-line options
 
@@ -98,6 +107,9 @@ build use `-DCMAKE_BUILD_TYPE=Release`.
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
+| `--floor`         | Put a floor under the model (about ten times its size) |
+| `--animation N`   | Play the model's animation N (default 0; -1 = rest pose) |
+| `--anim-time T`   | Start the animation T seconds in                     |
 
 The window title shows the frame rate and how many primitives were drawn out of those
 queued (the rest were outside the view).
@@ -111,6 +123,7 @@ queued (the rest were outside the view).
 | Space or E / Ctrl or Q | Move up / down              |
 | Shift                  | Move 4× faster              |
 | Mouse wheel            | Change movement speed (shown in the title bar) |
+| N                      | Next animation (animated models) |
 | Esc                    | Quit                        |
 
 ## Layout
@@ -119,7 +132,7 @@ queued (the rest were outside the view).
 shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/
 src/main.c          The "game": command line, demo scene or model, main loop
 src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O
-src/math/vmath.h    Header-only vectors and matrices
+src/math/vmath.h    Header-only vectors, matrices and quaternions
 src/platform/       Window, keyboard and mouse input (GLFW)
 src/scene/
   fly_camera        Free-flying camera controller
@@ -133,10 +146,13 @@ src/render/
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
   postfx            Bloom, tone mapping and FXAA: HDR target -> swapchain
-  model             Vertex format, materials, Model and ModelBuilder
+  model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
+  animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
+  skinning          GPU skinning (compute), per-frame posed vertex buffers
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
   renderer          Frame loop, synchronization, samplers, draw calls
+tests/              Unit tests (CTest)
 third_party/        cgltf and stb_image (single-header libraries)
 tools/              Helper scripts
 ```
@@ -148,7 +164,8 @@ Everything the renderer draws is a `Model`:
 - **One vertex buffer and one index buffer** for all of the model's geometry.
 - **Primitives**: ranges of the index buffer, each drawn with one material.
 - **Draws**: a primitive plus a transform. A glTF node that uses a mesh becomes one draw per
-  primitive of that mesh, with the node's world transform baked in.
+  primitive of that mesh, with the node's world transform baked in (and, in animated models,
+  the node it follows, or the skin that deforms it).
 - **Materials**: a descriptor set (set 1) holding five textures (base color,
   metallic-roughness, normal, occlusion, emissive) and a small uniform buffer with the matching
   factors and the alpha cutoff, plus the alpha mode and double-sidedness. A missing texture is
@@ -162,7 +179,9 @@ Models are put together on the CPU with a `ModelBuilder` (`add_texture`, `add_ma
 `add_primitive`, `add_draw`), then uploaded in one go with `model_builder_finish`. The glTF
 loader and the procedural shapes both go through the builder.
 
-`renderer_draw_model(r, model, transform)` draws opaque and alpha-masked primitives first,
+`renderer_draw_model(r, model, transform)` draws the model in its rest pose;
+`renderer_draw_model_posed(r, model, pose, transform)` in a pose (see below). Either way, opaque
+and alpha-masked primitives are drawn first,
 then the alpha-blended ones with depth writes turned off. Blended primitives aren't sorted yet,
 so overlapping transparent surfaces can come out in the wrong order.
 
@@ -182,10 +201,14 @@ so overlapping transparent surfaces can come out in the wrong order.
 2. Acquire a swapchain image. If the swapchain is out of date, recreate it and skip this frame.
 3. `renderer_draw_model` calls only queue the model and its transform: the passes below need
    every model before the first can start.
-4. In `renderer_end_frame`, fit the shadow cascades to the view and the queued models, and
-   write per-frame `SceneData` (camera, lights, cascades, AO settings) into a persistently
-   mapped uniform buffer.
+4. In `renderer_end_frame`, turn the queue into a flat list of primitives to draw, each with
+   its world matrix, bounding box and vertex buffer, which every pass then shares. Copy the
+   posed models' joint matrices to the GPU. Fit the shadow cascades to the view and the drawn
+   primitives, and write per-frame `SceneData` (camera, lights, cascades, AO settings) into a
+   persistently mapped uniform buffer.
 5. Record the passes, each with the barriers that hand its outputs to the next:
+   0. **Skinning**: one compute dispatch per skinned primitive writes its posed vertices
+      (`skin.comp`).
    1. **Shadows**: one depth-only render per cascade (`shadows.c`).
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`).
@@ -343,13 +366,51 @@ colour to an 8-bit image, with its luma in alpha. For each pixel, FXAA:
 The result is decoded back to linear, since the sRGB swapchain encodes it again on write.
 `--no-fxaa` copies the image unchanged.
 
+## How animation works
+
+glTF animation moves nodes. An animation is a set of **channels**, each driving the
+translation, rotation or scale of one node from a **sampler**: keyframe times plus a value per
+key, interpolated in steps, linearly (spherical linear interpolation for rotation quaternions)
+or along a cubic Hermite spline whose tangents are stored with each key.
+
+The loader keeps the node hierarchy, sorted so that parents come before children, with each
+node's rest transform. A `ModelPose` holds one instance's state; `model_pose_update` (in
+`animation.c`) evaluates an animation at a time:
+
+1. Start every node from its rest translation, rotation and scale, and let the animation's
+   channels overwrite the parts they drive.
+2. Walk the nodes in order: world = parent's world × local.
+3. For every joint of every skin: joint matrix = joint node's world × its inverse bind matrix.
+   The inverse bind matrix takes a vertex from the mesh's bind pose into the joint's space, so
+   the product moves it to where the joint is now.
+
+Nodes that carry meshes simply follow their node's world matrix. **Skinned** meshes are
+deformed instead: each vertex has up to four joints and weights (`JOINTS_0` / `WEIGHTS_0`), and
+moves by the weighted sum of those joints' matrices. That happens on the GPU, in `skin.comp`:
+every frame, one dispatch per skinned primitive reads the original vertices and writes posed
+copies (position, normal and tangent) into a vertex buffer owned by the frame in flight. The
+shadow, prepass and lighting passes then draw those copies like any other mesh, so none of
+their shaders or pipelines need a skinned variant, and each vertex is skinned once per frame
+rather than once per pass.
+
+Skinned meshes still get culled. At load time, each joint gets the bind-pose box of the vertices
+it moves. A posed vertex is a weighted average of where its joints' matrices put it, so it
+lies inside the union of those boxes, each transformed by its joint's matrix: a box that
+always contains the deformed mesh and stays close to it whatever the pose.
+
+`tests/animation_test.c` checks each interpolation mode (including the spline's tangent
+scaling), looping, the hierarchy and the skinned bounds.
+
+Not supported yet: morph targets (blend shapes), blending between animations, and more than
+four joints per vertex.
+
 ## Ideas for next steps
 
 - SSAO at half resolution (it's the most expensive pass on software renderers)
 - Light probes for indirect light that SSAO can't see
 - Sorting transparent draws back to front
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
-- glTF animation and skinning
+- Morph targets, and blending or cross-fading between animations
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Multiple lights
 - A scene/entity system

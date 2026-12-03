@@ -18,6 +18,14 @@ typedef struct Vertex {
 } Vertex;
 
 #define VERTEX_ATTRIBUTE_COUNT 5
+
+/* Which joints move a skinned vertex, and how much: the vertex follows the
+ * weighted sum of the joints' transforms. Joint numbers index the skin's
+ * joint list. Matches `SkinVertex` in skin.comp. */
+typedef struct SkinVertex {
+    uint16_t joints[4];
+    float weights[4]; /* sum to 1 */
+} SkinVertex;
 extern const VkVertexInputBindingDescription k_vertex_binding;
 extern const VkVertexInputAttributeDescription k_vertex_attributes[VERTEX_ATTRIBUTE_COUNT];
 
@@ -73,15 +81,74 @@ typedef struct Primitive {
     uint32_t first_index;
     uint32_t index_count;
     int32_t vertex_offset;
+    uint32_t vertex_count;
+    int32_t first_skin_vertex; /* into the model's skin buffer; -1 = not skinnable */
     uint32_t material;
     Vec3 bounds_min, bounds_max; /* local space */
 } Primitive;
 
+#define MODEL_NO_NODE UINT32_MAX
+
 /* One primitive placed in the model by a node transform. */
 typedef struct ModelDraw {
-    Mat4 transform;
+    Mat4 transform;   /* the node's world transform in the rest pose */
     uint32_t primitive;
+    uint32_t node;    /* animated transform comes from this node, or MODEL_NO_NODE */
+    int32_t skin;     /* deformed by this skin (transform then unused), or -1 */
 } ModelDraw;
+
+/* ---------------------------------------------------------------------------
+ * Animation data (see animation.h for playing it back)
+ * ------------------------------------------------------------------------- */
+
+/* A node of the model's hierarchy. Parents always come before their children. */
+typedef struct ModelNode {
+    int32_t parent; /* -1 for roots */
+    /* Rest pose. Animations replace parts of the TRS; nodes given as a plain
+     * matrix (never animated) use rest_local as is. */
+    Vec3 translation;
+    Vec4 rotation; /* quaternion */
+    Vec3 scale;
+    Mat4 rest_local;
+} ModelNode;
+
+/* A set of joints (nodes) that deform skinned meshes. */
+typedef struct Skin {
+    uint32_t first_joint; /* into the model's joint arrays */
+    uint32_t joint_count;
+} Skin;
+
+typedef enum AnimationPath { ANIMATION_TRANSLATION, ANIMATION_ROTATION, ANIMATION_SCALE } AnimationPath;
+typedef enum AnimationInterpolation {
+    ANIMATION_STEP,   /* hold each keyframe until the next */
+    ANIMATION_LINEAR, /* lerp (slerp for rotations) */
+    ANIMATION_CUBIC,  /* cubic Hermite spline with per-key tangents */
+} AnimationInterpolation;
+
+/* Keyframes: times, and `components` floats per key (three times as many
+ * for cubic splines: in-tangent, value, out-tangent). */
+typedef struct AnimationSampler {
+    float* times;
+    float* values;
+    uint32_t key_count;
+    uint32_t components; /* 3, or 4 for rotations */
+    AnimationInterpolation interpolation;
+} AnimationSampler;
+
+typedef struct AnimationChannel {
+    uint32_t node;
+    AnimationPath path;
+    uint32_t sampler;
+} AnimationChannel;
+
+typedef struct Animation {
+    char name[64];
+    float duration; /* seconds */
+    AnimationSampler* samplers;
+    uint32_t sampler_count;
+    AnimationChannel* channels;
+    uint32_t channel_count;
+} Animation;
 
 typedef struct Model {
     GpuBuffer vertex_buffer;
@@ -99,7 +166,25 @@ typedef struct Model {
     GpuBuffer material_buffer; /* MaterialData for every material, one aligned slot each */
     VkDescriptorPool descriptor_pool;
 
-    Vec3 bounds_min, bounds_max; /* model space, over all draws */
+    Vec3 bounds_min, bounds_max; /* model space, over all draws, rest pose */
+
+    /* Hierarchy and animation (all empty for static models). */
+    ModelNode* nodes;
+    uint32_t node_count;
+    Skin* skins;
+    uint32_t skin_count;
+    /* Per joint, over all skins: */
+    uint32_t* joint_nodes;
+    Mat4* inverse_bind_matrices;          /* model space -> the joint's space in the bind pose */
+    Vec3 *joint_bounds_min, *joint_bounds_max; /* bind-pose box of the vertices it moves */
+    uint32_t joint_count;
+    Animation* animations;
+    uint32_t animation_count;
+
+    /* Skinning input: SkinVertex per skinnable vertex, and a descriptor set
+     * with it and the vertex buffer (see skinning.h). */
+    GpuBuffer skin_buffer;
+    VkDescriptorSet skin_set;
 } Model;
 
 /* Accumulates geometry, materials and textures on the CPU, then uploads
@@ -118,6 +203,8 @@ typedef struct ModelBuilder {
     uint32_t material_count, material_capacity;
     Texture* textures;
     uint32_t texture_count, texture_capacity;
+    SkinVertex* skin_vertices;
+    uint32_t skin_vertex_count, skin_vertex_capacity;
 } ModelBuilder;
 
 void model_builder_init(ModelBuilder* b);
@@ -131,7 +218,13 @@ uint32_t model_builder_add_material(ModelBuilder* b, const MaterialDesc* desc);
 /* Indices are relative to the given vertices. Returns the primitive index. */
 uint32_t model_builder_add_primitive(ModelBuilder* b, const Vertex* vertices, uint32_t vertex_count,
                                      const uint32_t* indices, uint32_t index_count, uint32_t material);
+/* Same, with joints and weights for every vertex. */
+uint32_t model_builder_add_skinned_primitive(ModelBuilder* b, const Vertex* vertices, const SkinVertex* skin,
+                                             uint32_t vertex_count, const uint32_t* indices, uint32_t index_count,
+                                             uint32_t material);
 void model_builder_add_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform);
+/* A draw that follows an animated node, or is deformed by a skin (-1 for none). */
+void model_builder_add_node_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform, uint32_t node, int32_t skin);
 
 /* Uploads everything to the GPU. The builder is left empty but must still be freed. */
 void model_builder_finish(ModelBuilder* b, struct Renderer* r, Model* out);

@@ -15,10 +15,13 @@ struct Renderer;
  * are generated when missing), metallic-roughness materials with all five
  * texture maps and their factors, KHR_materials_emissive_strength, alpha
  * modes, double-sided materials and texture wrap modes. The older
- * specular-glossiness workflow is approximated.
+ * specular-glossiness workflow is approximated. Node animations
+ * (translation, rotation, scale; step, linear and cubic spline
+ * interpolation) and skinning (JOINTS_0 / WEIGHTS_0, up to 4 joints per
+ * vertex) are loaded into the model; see animation.h to play them.
  *
- * Not yet: animation, skinning, morph targets, cameras, lights, a second UV
- * set, KHR_texture_transform, other material extensions, and compressed
+ * Not yet: morph targets, cameras, lights, a second UV set or joint set,
+ * KHR_texture_transform, other material extensions, and compressed
  * geometry/textures (Draco, meshopt, KTX2/Basis).
  *
  * Returns false (and logs why) if the file cannot be loaded.

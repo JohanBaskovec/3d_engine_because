@@ -10,7 +10,9 @@ Current state:
   factors, alpha masking and blending, and double-sided materials
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
-- A sun, a sky/ground ambient light, and tone mapping
+- Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
+  diffuse light and roughness-dependent reflections from every direction
+- A directional sun and tone mapping
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, and a grid of
   spheres showing how metallic and roughness change a material
 
@@ -54,9 +56,16 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ```bash
 ./tools/fetch_sample_models.sh            # small models, including PBR test models
 ./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
+./tools/fetch_sample_models.sh --hdri     # also HDR environments (~45 MB)
 ./build/engine assets/models/DamagedHelmet.glb
 ./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8
+./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
 ```
+
+The environments come from Khronos'
+[glTF-Sample-Environments](https://github.com/KhronosGroup/glTF-Sample-Environments). Each has
+its own license, and several allow non-commercial use only. Any equirectangular
+(latitude/longitude) Radiance `.hdr` file works, such as those from Poly Haven.
 
 When a model is loaded, the camera starts out framing the whole thing, and movement speed
 and clip planes are scaled to its size.
@@ -72,6 +81,10 @@ build use `-DCMAKE_BUILD_TYPE=Release`.
 | `--no-validation` | Disable them                                         |
 | `--frames N`      | Exit after N frames (handy for smoke tests)          |
 | `--camera X,Y,Z,YAW,PITCH` | Start the camera here (degrees; yaw 0 looks down −Z) |
+| `--env FILE.hdr`  | Light the scene with an HDR panorama instead of the procedural sky |
+| `--exposure X`    | Brightness multiplier before tone mapping (default 1) |
+| `--sun-intensity X` | Directional sun strength (default 3.5, or 0 with `--env`) |
+| `--env-intensity X` | Environment light strength (default 1)           |
 
 ### Controls
 
@@ -100,6 +113,7 @@ src/render/
   swapchain         Swapchain images and depth buffer, recreated on resize
   pipeline          Graphics pipeline builder (dynamic rendering, no render passes)
   texture           Texture upload, GPU mipmap generation, procedural textures
+  environment       HDR panorama loading, compute-shader baking of the lighting maps
   model             Vertex format, materials, Model and ModelBuilder
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
@@ -149,7 +163,8 @@ so overlapping transparent surfaces can come out in the wrong order.
 2. Acquire a swapchain image. If the swapchain is out of date, recreate it and skip this frame.
 3. Write per-frame `SceneData` (camera, light) into a persistently mapped uniform buffer.
 4. Record commands: barriers to move images into attachment layouts, `vkCmdBeginRendering`,
-   bind the pipeline and descriptor set, then one push constant and indexed draw per mesh.
+   bind set 0 (scene data and environment maps), draw the skybox as one full-screen
+   triangle, then one push constant and indexed draw per primitive.
 5. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence.
 6. Present.
@@ -166,30 +181,57 @@ so overlapping transparent surfaces can come out in the wrong order.
   tilts the normal within that frame.
 - **Sun**: Lambert diffuse plus a Cook-Torrance specular term (GGX distribution,
   height-correlated Smith visibility, Schlick Fresnel).
-- **Ambient**: a sky color from above and a ground color from below, for both diffuse light and
-  reflections, with an analytic approximation of the pre-integrated specular BRDF. This keeps
-  metals from going black. Occlusion maps darken only this ambient part.
+- **Environment** (image-based lighting): diffuse light is looked up in the irradiance map by
+  the surface normal. Reflections are looked up in the prefiltered map along the reflected
+  view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
+  table (the "split sum" approximation). Occlusion maps darken only this part.
 - **Emission** is added on top. The result is multiplied by the exposure and tone mapped with
   the Khronos PBR Neutral curve, then written to the sRGB swapchain.
 
-Lighting is set with a `Lighting` struct (sun direction, color and intensity; sky and ground
-colors; exposure), which is passed to `renderer_begin_frame`.
+Lighting is set with a `Lighting` struct (sun direction, color and intensity; environment
+intensity; exposure), which is passed to `renderer_begin_frame`.
+
+## How image-based lighting works
+
+An environment is a picture of the light arriving from every direction. `environment.c`
+turns one into the maps the shader needs, using compute shaders when it is loaded (well under
+a second, even on a software renderer):
+
+1. **Skybox**: the equirectangular panorama (or `sky_cube.comp`'s procedural sky) is
+   resampled into a 1024² cube map in half-float format, and its mip chain is generated.
+2. **Irradiance** (32², `irradiance.comp`): for each normal direction, the cosine-weighted
+   average of the incoming light over the hemisphere. That's all diffuse lighting needs.
+3. **Prefiltered reflections** (128², 6 mips, `prefilter.comp`): mip *m* is the environment
+   blurred by the GGX lobe of roughness *m*/5, sampled with importance sampling.
+   Reading blurrier source mips for low-probability samples keeps bright spots
+   from turning into speckles.
+4. **BRDF lookup table** (256², `brdf_lut.comp`): the rest of the specular integral, which
+   depends only on the viewing angle and roughness, so it is made once at startup.
+
+Panoramas are 32-bit float `.hdr` files. They are converted to 16-bit floats before upload
+because Vulkan doesn't guarantee filtering for 32-bit float images. The brightest pixel is
+taken to be the sun. With `--env`, the directional sun points there but is off by default,
+because the panorama already contains its light. It will matter once there are shadows.
+
+The procedural sky has no sun disk in it. The skybox shader draws the disk where the
+directional light comes from, so the sun's light isn't counted twice.
 
 Known approximations: blended surfaces are tone mapped one by one before blending (there is no
 HDR render target yet), generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
-used.
+used. Nothing blocks the environment light yet (no shadows or ambient occlusion beyond the
+model's own occlusion maps), so enclosed spaces like Sponza look too bright inside.
 
 ## Ideas for next steps
 
-- Image-based lighting: an HDR environment map for reflections and ambient light, plus a skybox
-- Shadow mapping for the sun
+- Shadow mapping for the sun (with `--env`, from the panorama's brightest direction)
+- Screen-space ambient occlusion, so the environment light doesn't leak indoors
 - An HDR render target with post-processing (bloom, proper blending before tone mapping)
 - Sorting transparent draws back to front
 - Frustum culling (each primitive already stores its bounding box)
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - glTF animation and skinning
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
-- Multiple lights, shadow mapping
+- Multiple lights
 - A scene/entity system
 - MSAA, HDR with tonemapping, post-processing
 - Hot-reloading of shaders

@@ -1,20 +1,12 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 // Physically based shading following the glTF 2.0 metallic-roughness model
 // (glTF spec, Appendix B): a Lambert diffuse lobe plus a GGX / Smith /
-// Schlick-Fresnel specular lobe, lit by one directional "sun" and a simple
-// sky/ground ambient, then tone mapped for display.
+// Schlick-Fresnel specular lobe, lit by an optional directional "sun" and by
+// image-based lighting from the environment, then tone mapped for display.
 
-layout(set = 0, binding = 0) uniform SceneData {
-    mat4 view;
-    mat4 proj;
-    mat4 view_proj;
-    vec4 camera_position; // xyz; w = exposure
-    vec4 sun_direction;   // xyz, towards the sun
-    vec4 sun_color;       // rgb * intensity
-    vec4 sky_color;       // rgb * ambient intensity
-    vec4 ground_color;    // rgb * ambient intensity
-} scene;
+#include "scene.glsl"
 
 // Per-material data (set 1).
 layout(set = 1, binding = 0) uniform sampler2D base_color_texture;         // sRGB
@@ -55,39 +47,6 @@ vec3 shading_normal() {
     vec3 tn = texture(normal_texture, v_uv).xyz * 2.0 - 1.0;
     tn.xy *= material.pbr.z;
     return normalize(mat3(t, b, ng) * tn);
-}
-
-// Ambient light arriving from direction `dir`: blend between ground and sky.
-vec3 ambient_light(vec3 dir) {
-    return mix(scene.ground_color.rgb, scene.sky_color.rgb, clamp(dir.y * 0.5 + 0.5, 0.0, 1.0));
-}
-
-// Analytic fit of the pre-integrated specular BRDF (Karis, "Physically Based
-// Shading on Mobile", 2014). Returns the scale and bias to apply to F0.
-vec2 env_brdf_approx(float roughness, float n_dot_v) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    return vec2(-1.04, 1.04) * a004 + r.zw;
-}
-
-// Khronos PBR Neutral tone mapper: keeps base colours faithful (a white
-// surface under a white light of intensity 1 stays white) and compresses
-// highlights smoothly instead of clipping them.
-vec3 tone_map_pbr_neutral(vec3 color) {
-    const float start_compression = 0.8 - 0.04;
-    const float desaturation = 0.15;
-    float x = min(color.r, min(color.g, color.b));
-    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
-    color -= offset;
-    float peak = max(color.r, max(color.g, color.b));
-    if (peak < start_compression) return color;
-    const float d = 1.0 - start_compression;
-    float new_peak = 1.0 - d * d / (peak + d - start_compression);
-    color *= new_peak / peak;
-    float g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
-    return mix(color, vec3(new_peak), g);
 }
 
 void main() {
@@ -133,16 +92,19 @@ void main() {
     vec3 specular = F * D * Vis;
     vec3 color = (diffuse + specular) * scene.sun_color.rgb * n_dot_l;
 
-    // --- Ambient light from the sky and ground -----------------------------
-    // Rough surfaces reflect a blurrier, more normal-aligned view of their
-    // surroundings, so bend the reflection direction towards the normal.
+    // --- Image-based lighting from the environment ------------------------
+    // Diffuse: the irradiance map holds, per normal direction, the cosine-
+    // weighted average of all incoming light.
+    vec3 irradiance = texture(irradiance_map, n).rgb;
+    // Specular ("split sum"): incoming light pre-blurred for this roughness,
+    // times the BRDF integrated over the hemisphere (a scale and bias on F0).
     vec3 reflected = reflect(-v, n);
-    vec3 specular_dir = normalize(mix(reflected, n, alpha));
-    vec2 env = env_brdf_approx(roughness, n_dot_v);
-    vec3 ambient = diffuse_color * ambient_light(n) + (f0 * env.x + env.y) * ambient_light(specular_dir);
-    // Occlusion only darkens ambient light (direct light would need shadows).
+    vec3 prefiltered = textureLod(prefiltered_map, reflected, roughness * scene.environment.y).rgb;
+    vec2 brdf = texture(brdf_lut, vec2(n_dot_v, roughness)).rg;
+    vec3 ambient = diffuse_color * irradiance + prefiltered * (f0 * brdf.x + brdf.y);
+    // Occlusion only darkens environment light (direct light would need shadows).
     float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, v_uv).r - 1.0);
-    color += ambient * occlusion;
+    color += ambient * occlusion * scene.environment.x;
 
     // --- Emission ----------------------------------------------------------
     color += texture(emissive_texture, v_uv).rgb * material.emissive_factor.rgb;

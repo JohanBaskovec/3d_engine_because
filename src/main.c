@@ -17,6 +17,10 @@ typedef struct Options {
     const char* model_path; /* NULL = built-in demo scene */
     bool has_camera;        /* --camera given */
     float camera[5];        /* x, y, z, yaw (degrees), pitch (degrees) */
+    const char* env_path;   /* NULL = procedural sky */
+    float exposure;
+    float sun_intensity;    /* < 0 = default (3.5 with the sky, 0 with an HDR) */
+    float env_intensity;
 } Options;
 
 static void print_usage(const char* exe) {
@@ -26,6 +30,12 @@ static void print_usage(const char* exe) {
            "  --frames N        exit after N frames (useful for smoke tests)\n"
            "  --camera X,Y,Z,YAW,PITCH\n"
            "                    start the camera here (angles in degrees; yaw 0 looks down -Z)\n"
+           "  --env FILE.hdr    light the scene with an equirectangular HDR panorama\n"
+           "                    (default: a procedural sky)\n"
+           "  --exposure X      brightness multiplier before tone mapping (default 1)\n"
+           "  --sun-intensity X strength of the directional sun (default 3.5; 0 with --env,\n"
+           "                    since the panorama has its own sun)\n"
+           "  --env-intensity X strength of the environment light (default 1)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, Esc to quit.\n",
@@ -39,6 +49,9 @@ static Options parse_options(int argc, char** argv) {
 #else
         .validation = true,
 #endif
+        .exposure = 1.0f,
+        .sun_intensity = -1.0f,
+        .env_intensity = 1.0f,
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validation") == 0) {
@@ -54,6 +67,14 @@ static Options parse_options(int argc, char** argv) {
                 exit(EXIT_FAILURE);
             }
             opts.has_camera = true;
+        } else if (strcmp(argv[i], "--env") == 0 && i + 1 < argc) {
+            opts.env_path = argv[++i];
+        } else if (strcmp(argv[i], "--exposure") == 0 && i + 1 < argc) {
+            opts.exposure = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--sun-intensity") == 0 && i + 1 < argc) {
+            opts.sun_intensity = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--env-intensity") == 0 && i + 1 < argc) {
+            opts.env_intensity = strtof(argv[++i], NULL);
         } else if (argv[i][0] != '-' && !opts.model_path) {
             opts.model_path = argv[i];
         } else {
@@ -198,15 +219,27 @@ int main(int argc, char** argv) {
         camera.pitch = vm_radians(opts.camera[4]);
     }
 
+    /* The renderer starts with a procedural sky whose sun is at this
+     * direction; an HDR panorama replaces it and brings its own sun. */
     Lighting lighting = {
         .sun_direction = vec3(0.4f, 1.0f, 0.6f),
         .sun_color = vec3(1.0f, 0.96f, 0.88f),
-        .sun_intensity = 3.0f,
-        .sky_color = vec3(0.55f, 0.65f, 0.85f),
-        .ground_color = vec3(0.30f, 0.27f, 0.24f),
-        .ambient_intensity = 0.6f,
-        .exposure = 1.0f,
+        .sun_intensity = 3.5f,
+        .environment_intensity = opts.env_intensity,
+        .exposure = opts.exposure,
     };
+    if (opts.env_path && !renderer_load_environment(&renderer, opts.env_path)) {
+        LOG_WARN("Keeping the procedural sky");
+    } else if (opts.env_path) {
+        /* Its brightest spot is (almost always) the sun: keep the directional
+         * light there, but off by default, as the panorama already lights the
+         * scene from that direction. */
+        lighting.sun_direction = renderer.environment.brightest_direction;
+        lighting.sun_intensity = 0.0f;
+        LOG_INFO("Brightest direction: (%.2f, %.2f, %.2f)", lighting.sun_direction.x, lighting.sun_direction.y,
+                 lighting.sun_direction.z);
+    }
+    if (opts.sun_intensity >= 0.0f) lighting.sun_intensity = opts.sun_intensity;
 
     double start_time = window_time();
     double last_time = start_time;

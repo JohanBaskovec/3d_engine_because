@@ -69,20 +69,22 @@ void gpu_buffer_create_device_local(GpuContext* ctx, const void* data, VkDeviceS
     gpu_buffer_destroy(ctx, &staging);
 }
 
-void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
-                      VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
+static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, uint32_t layers, bool cube,
+                         VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
     memset(out, 0, sizeof(*out));
     out->format = format;
     out->extent = extent;
     out->mip_levels = mip_levels;
+    out->layers = layers;
 
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = format,
         .extent = {extent.width, extent.height, 1},
         .mipLevels = mip_levels,
-        .arrayLayers = 1,
+        .arrayLayers = layers,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
@@ -104,11 +106,56 @@ void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, V
     VkImageViewCreateInfo view_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = out->handle,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
         .format = format,
-        .subresourceRange = {.aspectMask = aspect, .levelCount = mip_levels, .layerCount = 1},
+        .subresourceRange = {.aspectMask = aspect, .levelCount = mip_levels, .layerCount = layers},
     };
     VK_CHECK(vkCreateImageView(ctx->device, &view_info, NULL, &out->view));
+}
+
+void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
+                      VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
+    image_create(ctx, extent, mip_levels, 1, false, format, usage, aspect, out);
+}
+
+void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, VkFormat format,
+                           VkImageUsageFlags usage, GpuImage* out) {
+    image_create(ctx, (VkExtent2D){size, size}, mip_levels, 6, true, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, out);
+}
+
+void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, uint32_t base_mip,
+                           uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags2 src_stage,
+                           VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                           VkImageLayout old_layout, VkImageLayout new_layout) {
+    VkImageMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = src_stage,
+        .srcAccessMask = src_access,
+        .dstStageMask = dst_stage,
+        .dstAccessMask = dst_access,
+        .oldLayout = old_layout,
+        .newLayout = new_layout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {.aspectMask = aspect,
+                             .baseMipLevel = base_mip,
+                             .levelCount = mip_count,
+                             .layerCount = layer_count},
+    };
+    VkDependencyInfo dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier,
+    };
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+void gpu_image_barrier(VkCommandBuffer cmd, const GpuImage* image, uint32_t base_mip, uint32_t mip_count,
+                       VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                       VkAccessFlags2 dst_access, VkImageLayout old_layout, VkImageLayout new_layout) {
+    gpu_image_barrier_raw(cmd, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, base_mip, mip_count, image->layers,
+                          src_stage, src_access, dst_stage, dst_access, old_layout, new_layout);
 }
 
 void gpu_image_destroy(GpuContext* ctx, GpuImage* image) {

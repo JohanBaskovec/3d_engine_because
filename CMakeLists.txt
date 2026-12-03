@@ -32,6 +32,9 @@ set(SHADER_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS
     ${SHADER_SRC_DIR}/*.vert ${SHADER_SRC_DIR}/*.frag ${SHADER_SRC_DIR}/*.comp)
 
+# Shared code pulled in with #include (GL_GOOGLE_include_directive).
+file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS ${SHADER_SRC_DIR}/*.glsl)
+
 set(SPIRV_OUTPUTS)
 foreach(SHADER ${SHADER_SOURCES})
     get_filename_component(NAME ${SHADER} NAME)
@@ -45,7 +48,7 @@ foreach(SHADER ${SHADER_SOURCES})
         OUTPUT ${SPIRV}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT_DIR}
         COMMAND ${COMPILE_CMD}
-        DEPENDS ${SHADER}
+        DEPENDS ${SHADER} ${SHADER_INCLUDES}
         COMMENT "Compiling shader ${NAME}"
         VERBATIM)
     list(APPEND SPIRV_OUTPUTS ${SPIRV})
@@ -76,6 +79,7 @@ add_executable(engine
     src/render/model.c
     src/render/geometry.c
     src/render/gltf_loader.c
+    src/render/environment.c
     src/render/renderer.c
 )
 add_dependencies(engine shaders)

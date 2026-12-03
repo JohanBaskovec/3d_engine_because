@@ -1,16 +1,6 @@
 #version 450
-
-// Per-frame data, shared by every draw (set 0, binding 0). See mesh.frag.
-layout(set = 0, binding = 0) uniform SceneData {
-    mat4 view;
-    mat4 proj;
-    mat4 view_proj;
-    vec4 camera_position;
-    vec4 sun_direction;
-    vec4 sun_color;
-    vec4 sky_color;
-    vec4 ground_color;
-} scene;
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
 
 // Per-draw data.
 layout(push_constant) uniform PushConstants {

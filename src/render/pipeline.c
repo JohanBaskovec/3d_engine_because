@@ -84,7 +84,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     bool has_depth = desc->depth_format != VK_FORMAT_UNDEFINED;
     VkPipelineDepthStencilStateCreateInfo depth = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = has_depth,
+        .depthTestEnable = has_depth && desc->depth_test,
         .depthWriteEnable = has_depth && desc->depth_write,
         .depthCompareOp = VK_COMPARE_OP_LESS,
     };
@@ -141,6 +141,38 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     /* Modules are only needed while the pipeline is being built. */
     vkDestroyShaderModule(ctx->device, vert, NULL);
     vkDestroyShaderModule(ctx->device, frag, NULL);
+}
+
+void pipeline_create_compute(GpuContext* ctx, const char* shader_path, VkDescriptorSetLayout set_layout,
+                             uint32_t push_constant_size, Pipeline* out) {
+    memset(out, 0, sizeof(*out));
+    VkPushConstantRange push = {
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        .offset = 0,
+        .size = push_constant_size,
+    };
+    VkPipelineLayoutCreateInfo layout_info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &set_layout,
+        .pushConstantRangeCount = push_constant_size ? 1u : 0u,
+        .pPushConstantRanges = &push,
+    };
+    VK_CHECK(vkCreatePipelineLayout(ctx->device, &layout_info, NULL, &out->layout));
+
+    VkShaderModule module = load_shader_module(ctx, shader_path);
+    VkComputePipelineCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = module,
+            .pName = "main",
+        },
+        .layout = out->layout,
+    };
+    VK_CHECK(vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &info, NULL, &out->handle));
+    vkDestroyShaderModule(ctx->device, module, NULL);
 }
 
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline) {

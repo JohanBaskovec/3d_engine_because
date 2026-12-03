@@ -8,3 +8,4 @@ compile_commands.json
 .vscode/
 .idea/
 assets/models/
+assets/environments/

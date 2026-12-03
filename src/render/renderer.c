@@ -55,6 +55,40 @@ static void create_frames(Renderer* r) {
     }
 }
 
+#define SCENE_ENVIRONMENT_BINDINGS 4
+
+/* Points every frame's set 0 at the current environment maps. Only call
+ * while no frame is in flight. */
+static void write_environment_descriptors(Renderer* r) {
+    VkSampler sampler = renderer_get_sampler(r, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    const GpuImage* images[SCENE_ENVIRONMENT_BINDINGS] = {
+        &r->environment.irradiance,
+        &r->environment.prefiltered,
+        &r->brdf_lut,
+        &r->environment.skybox,
+    };
+    VkDescriptorImageInfo infos[SCENE_ENVIRONMENT_BINDINGS];
+    for (uint32_t i = 0; i < SCENE_ENVIRONMENT_BINDINGS; ++i) {
+        infos[i] = (VkDescriptorImageInfo){
+            .sampler = sampler,
+            .imageView = images[i]->view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+    }
+    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
+        VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->frames[f].scene_set,
+            .dstBinding = 1,
+            .descriptorCount = SCENE_ENVIRONMENT_BINDINGS, /* consecutive bindings 1..4 */
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = infos,
+        };
+        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+    }
+}
+
 static void create_descriptors(Renderer* r) {
     GpuContext* ctx = &r->ctx;
 
@@ -77,29 +111,34 @@ static void create_descriptors(Renderer* r) {
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
 
-    /* Set 0: per-frame scene data. */
-    VkDescriptorSetLayoutBinding binding = {
-        .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        .descriptorCount = 1,
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-    };
+    /* Set 0: per-frame scene data (binding 0) and the environment maps
+     * (bindings 1..4, see scene.glsl). */
+    VkDescriptorSetLayoutBinding bindings[1 + SCENE_ENVIRONMENT_BINDINGS];
+    for (uint32_t i = 0; i < 1 + SCENE_ENVIRONMENT_BINDINGS; ++i) {
+        bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+    }
     VkDescriptorSetLayoutCreateInfo layout_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1,
-        .pBindings = &binding,
+        .bindingCount = 1 + SCENE_ENVIRONMENT_BINDINGS,
+        .pBindings = bindings,
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &r->scene_set_layout));
 
-    VkDescriptorPoolSize pool_size = {
-        .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        .descriptorCount = FRAMES_IN_FLIGHT,
+    VkDescriptorPoolSize pool_sizes[2] = {
+        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = FRAMES_IN_FLIGHT * SCENE_ENVIRONMENT_BINDINGS},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = FRAMES_IN_FLIGHT,
-        .poolSizeCount = 1,
-        .pPoolSizes = &pool_size,
+        .poolSizeCount = 2,
+        .pPoolSizes = pool_sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &r->descriptor_pool));
 
@@ -150,6 +189,7 @@ static void create_pipelines(Renderer* r) {
         .push_constant_range_count = 1,
         .color_format = r->swapchain.format,
         .depth_format = r->swapchain.depth.format,
+        .depth_test = true,
         .depth_write = true,
         .alpha_blend = false,
     };
@@ -160,11 +200,27 @@ static void create_pipelines(Renderer* r) {
     desc.depth_write = false;
     desc.alpha_blend = true;
     pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
+
+    /* The skybox is a full-screen triangle drawn before everything else, so
+     * it needs no depth at all. It keeps the same layout as the mesh
+     * pipelines so set 0 stays bound across the switch. */
+    PipelineDesc sky = {
+        .vertex_shader_path = SHADER_DIR "/skybox.vert.spv",
+        .fragment_shader_path = SHADER_DIR "/skybox.frag.spv",
+        .set_layouts = set_layouts,
+        .set_layout_count = 2,
+        .push_constant_ranges = &push_range,
+        .push_constant_range_count = 1,
+        .color_format = r->swapchain.format,
+        .depth_format = r->swapchain.depth.format,
+    };
+    pipeline_create(&r->ctx, &sky, &r->skybox_pipeline);
 }
 
 static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->opaque_pipeline);
     pipeline_destroy(&r->ctx, &r->blend_pipeline);
+    pipeline_destroy(&r->ctx, &r->skybox_pipeline);
 }
 
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v) {
@@ -216,6 +272,8 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_pipelines(r);
     texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
     texture_create_flat_normal(&r->ctx, &r->flat_normal_texture);
+    environment_create_brdf_lut(r, &r->brdf_lut);
+    renderer_set_sky_environment(r, vec3(0.4f, 1.0f, 0.6f));
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
 }
@@ -225,6 +283,8 @@ void renderer_shutdown(Renderer* r) {
     vkDeviceWaitIdle(ctx->device);
 
     destroy_pipelines(r);
+    environment_destroy(ctx, &r->environment);
+    gpu_image_destroy(ctx, &r->brdf_lut);
     texture_destroy(ctx, &r->white_texture);
     texture_destroy(ctx, &r->flat_normal_texture);
     for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
@@ -244,6 +304,26 @@ void renderer_shutdown(Renderer* r) {
     }
     swapchain_destroy(&r->swapchain, ctx);
     gpu_context_shutdown(ctx);
+}
+
+static void replace_environment(Renderer* r, const Environment* env) {
+    vkDeviceWaitIdle(r->ctx.device);
+    environment_destroy(&r->ctx, &r->environment);
+    r->environment = *env;
+    write_environment_descriptors(r);
+}
+
+void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction) {
+    Environment env;
+    environment_create_sky(r, sun_direction, &env);
+    replace_environment(r, &env);
+}
+
+bool renderer_load_environment(Renderer* r, const char* hdr_path) {
+    Environment env;
+    if (!environment_load_hdr(r, hdr_path, &env)) return false;
+    replace_environment(r, &env);
+    return true;
 }
 
 float renderer_aspect_ratio(const Renderer* r) {
@@ -280,7 +360,7 @@ static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-static SceneData build_scene_data(const Camera* camera, const Lighting* lighting, float aspect) {
+static SceneData build_scene_data(const Renderer* r, const Camera* camera, const Lighting* lighting, float aspect) {
     SceneData s;
     s.view = mat4_look_at(camera->position, camera->target, camera->up);
     s.proj = mat4_perspective(camera->fov_y_radians, aspect, camera->near_z, camera->far_z);
@@ -288,8 +368,8 @@ static SceneData build_scene_data(const Camera* camera, const Lighting* lighting
     s.camera_position = vec4_from_vec3(camera->position, lighting->exposure);
     s.sun_direction = vec4_from_vec3(vec3_normalize(lighting->sun_direction), 0.0f);
     s.sun_color = vec4_from_vec3(vec3_scale(lighting->sun_color, lighting->sun_intensity), 0.0f);
-    s.sky_color = vec4_from_vec3(vec3_scale(lighting->sky_color, lighting->ambient_intensity), 0.0f);
-    s.ground_color = vec4_from_vec3(vec3_scale(lighting->ground_color, lighting->ambient_intensity), 0.0f);
+    s.environment = vec4(lighting->environment_intensity, (float)(r->environment.prefiltered.mip_levels - 1), 0.0f,
+                         0.0f);
     return s;
 }
 
@@ -319,7 +399,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
     /* Only reset the fence once we know we'll submit work that signals it. */
     VK_CHECK(vkResetFences(ctx->device, 1, &f->in_flight));
 
-    SceneData scene = build_scene_data(camera, lighting, renderer_aspect_ratio(r));
+    SceneData scene = build_scene_data(r, camera, lighting, renderer_aspect_ratio(r));
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
 
     VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
@@ -381,10 +461,16 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
     vkCmdSetViewport(f->cmd, 0, 1, &viewport);
     vkCmdSetScissor(f->cmd, 0, 1, &scissor);
 
-    /* Both pipelines have compatible layouts, so set 0 stays bound when switching. */
-    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->opaque_pipeline.handle);
-    vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->opaque_pipeline.layout, 0, 1,
+    /* All graphics pipelines have compatible layouts, so set 0 stays bound
+     * when switching between them. */
+    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->skybox_pipeline.handle);
+    vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->skybox_pipeline.layout, 0, 1,
                             &f->scene_set, 0, NULL);
+    /* The sky goes first and fills the whole screen, so blended surfaces
+     * drawn later have something to blend over. */
+    vkCmdSetCullMode(f->cmd, VK_CULL_MODE_NONE);
+    vkCmdSetFrontFace(f->cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vkCmdDraw(f->cmd, 3, 1, 0, 0);
 
     r->frame_active = true;
     return true;

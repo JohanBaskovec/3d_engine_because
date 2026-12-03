@@ -9,6 +9,15 @@ typedef struct Texture {
     GpuImage image; /* in SHADER_READ_ONLY_OPTIMAL layout, with a full mip chain */
 } Texture;
 
+/* Uploads pixels of any format and, if `mipmaps` is set and the format
+ * supports it, generates a full mip chain on the GPU. */
+void texture_create(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, VkFormat format,
+                    uint32_t bytes_per_pixel, bool mipmaps, Texture* out);
+/* Records blits that fill mips 1..n from mip 0, for all layers. Expects every
+ * mip in TRANSFER_DST_OPTIMAL; leaves them all SHADER_READ_ONLY_OPTIMAL. */
+void texture_record_mip_chain(VkCommandBuffer cmd, const GpuImage* image);
+bool texture_format_can_mipmap(GpuContext* ctx, VkFormat format);
+
 /* Colour textures (albedo, base colour) should be sRGB; data textures
  * (normal maps, roughness, ...) must not be, or the GPU will "decode" them. */
 void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, bool srgb,

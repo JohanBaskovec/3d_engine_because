@@ -2,6 +2,7 @@
 #define ENGINE_RENDERER_H
 
 #include "math/vmath.h"
+#include "render/environment.h"
 #include "platform/window.h"
 #include "render/gpu_context.h"
 #include "render/model.h"
@@ -20,8 +21,7 @@ typedef struct SceneData {
     Vec4 camera_position; /* xyz; w = exposure */
     Vec4 sun_direction;   /* xyz, towards the sun */
     Vec4 sun_color;       /* rgb, premultiplied by intensity */
-    Vec4 sky_color;       /* rgb, premultiplied by ambient intensity */
-    Vec4 ground_color;    /* rgb, premultiplied by ambient intensity */
+    Vec4 environment;     /* x: environment intensity, y: max LOD of the prefiltered map */
 } SceneData;
 
 typedef struct Camera {
@@ -38,13 +38,10 @@ typedef struct Camera {
 typedef struct Lighting {
     Vec3 sun_direction; /* towards the sun */
     Vec3 sun_color;
-    float sun_intensity;
-    /* Ambient light from all around: surfaces facing up see the sky colour,
-     * surfaces facing down see the ground colour. A stand-in for proper
-     * image-based lighting; it also gives metals something to reflect. */
-    Vec3 sky_color;
-    Vec3 ground_color;
-    float ambient_intensity;
+    float sun_intensity; /* 0 = no sun (e.g. the environment map already has one) */
+    /* Light from the environment map (see renderer_load_environment):
+     * diffuse light and reflections from every direction. */
+    float environment_intensity;
     float exposure; /* overall brightness multiplier before tone mapping */
 } Lighting;
 
@@ -76,10 +73,14 @@ typedef struct Renderer {
     VkDescriptorPool descriptor_pool;
     Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
     Pipeline blend_pipeline;  /* alpha-blended materials */
+    Pipeline skybox_pipeline; /* environment behind everything */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
     Texture white_texture;       /* bound for missing colour/data textures */
     Texture flat_normal_texture; /* bound for missing normal maps */
+
+    GpuImage brdf_lut;       /* image-based lighting lookup table, environment independent */
+    Environment environment; /* skybox and the lighting maps baked from it */
 } Renderer;
 
 void renderer_init(Renderer* r, Window* window, bool enable_validation);
@@ -87,6 +88,11 @@ void renderer_shutdown(Renderer* r);
 
 float renderer_aspect_ratio(const Renderer* r);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
+
+/* Replace the environment (skybox + image-based lighting). The renderer
+ * starts with a procedural sky; these swap in another. Not during a frame. */
+void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction);
+bool renderer_load_environment(Renderer* r, const char* hdr_path);
 
 /* Returns false if no frame can be drawn right now (e.g. minimised window);
  * in that case skip drawing and renderer_end_frame. */

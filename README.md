@@ -4,12 +4,15 @@ A small 3D engine written in C11 on top of Vulkan 1.3, built for fun and learnin
 
 Current state:
 
-- Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, base-color textures and
+- Physically based shading (PBR) with the glTF metallic-roughness model: base color,
+  metallic-roughness, normal, occlusion and emissive maps
+- Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
   factors, alpha masking and blending, and double-sided materials
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
-- One directional light with Blinn-Phong shading, plus a depth buffer
-- A built-in demo scene (a checkered floor and spinning textured cubes) for when no model is given
+- A sun, a sky/ground ambient light, and tone mapping
+- A built-in demo scene for when no model is given: a tiled floor, spinning cubes, and a grid of
+  spheres showing how metallic and roughness change a material
 
 ## Building
 
@@ -49,7 +52,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 `assets/models/`, which git ignores):
 
 ```bash
-./tools/fetch_sample_models.sh            # small models
+./tools/fetch_sample_models.sh            # small models, including PBR test models
 ./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
 ./build/engine assets/models/DamagedHelmet.glb
 ./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8
@@ -98,7 +101,7 @@ src/render/
   pipeline          Graphics pipeline builder (dynamic rendering, no render passes)
   texture           Texture upload, GPU mipmap generation, procedural textures
   model             Vertex format, materials, Model and ModelBuilder
-  geometry          Procedural shapes (cube, plane)
+  geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
   renderer          Frame loop, synchronization, samplers, draw calls
 third_party/        cgltf and stb_image (single-header libraries)
@@ -113,8 +116,11 @@ Everything the renderer draws is a `Model`:
 - **Primitives**: ranges of the index buffer, each drawn with one material.
 - **Draws**: a primitive plus a transform. A glTF node that uses a mesh becomes one draw per
   primitive of that mesh, with the node's world transform baked in.
-- **Materials**: a descriptor set (set 1) holding the base-color texture and a small uniform
-  buffer (color factor, alpha cutoff), plus the alpha mode and double-sidedness. Cull mode and
+- **Materials**: a descriptor set (set 1) holding five textures (base color,
+  metallic-roughness, normal, occlusion, emissive) and a small uniform buffer with the matching
+  factors and the alpha cutoff, plus the alpha mode and double-sidedness. A missing texture is
+  replaced by a neutral default (white, or a flat normal map), so the shader never needs
+  special cases. Cull mode and
   front face are dynamic state, so one pipeline handles both single- and double-sided materials,
   and mirrored transforms too.
 - **Textures** owned by the model.
@@ -148,10 +154,36 @@ so overlapping transparent surfaces can come out in the wrong order.
    (there is one of these per swapchain image) and the fence.
 6. Present.
 
+## How shading works
+
+`shaders/mesh.frag` implements the glTF 2.0 metallic-roughness BRDF (glTF spec, Appendix B):
+
+- **Inputs**: base color, metallic and roughness come from textures times factors. Metals
+  have no diffuse color; their base color tints the reflection instead. Non-metals reflect
+  about 4% of light head-on, more at grazing angles.
+- **Normal mapping**: a tangent frame is built from the vertex normal and tangent. Tangents
+  come from the glTF file, or `geometry_compute_tangents` generates them. The normal map then
+  tilts the normal within that frame.
+- **Sun**: Lambert diffuse plus a Cook-Torrance specular term (GGX distribution,
+  height-correlated Smith visibility, Schlick Fresnel).
+- **Ambient**: a sky color from above and a ground color from below, for both diffuse light and
+  reflections, with an analytic approximation of the pre-integrated specular BRDF. This keeps
+  metals from going black. Occlusion maps darken only this ambient part.
+- **Emission** is added on top. The result is multiplied by the exposure and tone mapped with
+  the Khronos PBR Neutral curve, then written to the sRGB swapchain.
+
+Lighting is set with a `Lighting` struct (sun direction, color and intensity; sky and ground
+colors; exposure), which is passed to `renderer_begin_frame`.
+
+Known approximations: blended surfaces are tone mapped one by one before blending (there is no
+HDR render target yet), generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
+used.
+
 ## Ideas for next steps
 
-- PBR shading: normal, metallic-roughness, occlusion and emissive maps (the glTF loader
-  currently reads only base color)
+- Image-based lighting: an HDR environment map for reflections and ambient light, plus a skybox
+- Shadow mapping for the sun
+- An HDR render target with post-processing (bloom, proper blending before tone mapping)
 - Sorting transparent draws back to front
 - Frustum culling (each primitive already stores its bounding box)
 - Loading textures in parallel, or compressed textures (KTX2/Basis)

@@ -6,6 +6,9 @@
 
 typedef struct MeshPushConstants {
     Mat4 model;
+    /* Upper 3x3: transforms normals. Element [3][3] holds the sign of the
+     * model matrix's determinant, which the shader needs to keep tangent
+     * frames right-handed under mirroring transforms. */
     Mat4 normal_matrix;
 } MeshPushConstants;
 
@@ -55,24 +58,21 @@ static void create_frames(Renderer* r) {
 static void create_descriptors(Renderer* r) {
     GpuContext* ctx = &r->ctx;
 
-    /* Set 1: one per material. Binding 0 = base colour texture, binding 1 = MaterialData. */
-    VkDescriptorSetLayoutBinding material_bindings[2] = {
-        {
-            .binding = 0,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    /* Set 1: one per material. Bindings 0..4 = the material's textures (see
+     * MaterialTextureSlot), binding 5 = MaterialData. */
+    VkDescriptorSetLayoutBinding material_bindings[MATERIAL_TEXTURE_COUNT + 1];
+    for (uint32_t i = 0; i <= MATERIAL_TEXTURE_COUNT; ++i) {
+        material_bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = i < MATERIAL_TEXTURE_COUNT ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                         : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-        },
-        {
-            .binding = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-        },
-    };
+        };
+    }
     VkDescriptorSetLayoutCreateInfo material_layout_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2,
+        .bindingCount = MATERIAL_TEXTURE_COUNT + 1,
         .pBindings = material_bindings,
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
@@ -215,6 +215,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_descriptors(r);
     create_pipelines(r);
     texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
+    texture_create_flat_normal(&r->ctx, &r->flat_normal_texture);
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
 }
@@ -225,6 +226,7 @@ void renderer_shutdown(Renderer* r) {
 
     destroy_pipelines(r);
     texture_destroy(ctx, &r->white_texture);
+    texture_destroy(ctx, &r->flat_normal_texture);
     for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
         for (uint32_t v = 0; v < SAMPLER_WRAP_MODES; ++v) {
             if (r->samplers[u][v]) vkDestroySampler(ctx->device, r->samplers[u][v], NULL);
@@ -278,19 +280,20 @@ static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-static SceneData build_scene_data(const Camera* camera, const DirectionalLight* light, float aspect) {
+static SceneData build_scene_data(const Camera* camera, const Lighting* lighting, float aspect) {
     SceneData s;
     s.view = mat4_look_at(camera->position, camera->target, camera->up);
     s.proj = mat4_perspective(camera->fov_y_radians, aspect, camera->near_z, camera->far_z);
     s.view_proj = mat4_mul(s.proj, s.view);
-    s.camera_position = vec4_from_vec3(camera->position, 1.0f);
-    s.light_direction = vec4_from_vec3(vec3_normalize(light->direction), 0.0f);
-    s.light_color = vec4_from_vec3(light->color, light->intensity);
-    s.ambient_color = vec4_from_vec3(light->ambient, 1.0f);
+    s.camera_position = vec4_from_vec3(camera->position, lighting->exposure);
+    s.sun_direction = vec4_from_vec3(vec3_normalize(lighting->sun_direction), 0.0f);
+    s.sun_color = vec4_from_vec3(vec3_scale(lighting->sun_color, lighting->sun_intensity), 0.0f);
+    s.sky_color = vec4_from_vec3(vec3_scale(lighting->sky_color, lighting->ambient_intensity), 0.0f);
+    s.ground_color = vec4_from_vec3(vec3_scale(lighting->ground_color, lighting->ambient_intensity), 0.0f);
     return s;
 }
 
-bool renderer_begin_frame(Renderer* r, const Camera* camera, const DirectionalLight* light) {
+bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lighting) {
     GpuContext* ctx = &r->ctx;
 
     if (r->window->resized) recreate_swapchain(r);
@@ -316,7 +319,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const DirectionalLi
     /* Only reset the fence once we know we'll submit work that signals it. */
     VK_CHECK(vkResetFences(ctx->device, 1, &f->in_flight));
 
-    SceneData scene = build_scene_data(camera, light, renderer_aspect_ratio(r));
+    SceneData scene = build_scene_data(camera, lighting, renderer_aspect_ratio(r));
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
 
     VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
@@ -419,9 +422,10 @@ static void draw_model_pass(Renderer* r, const Model* model, Mat4 transform, boo
 
         Mat4 world = mat4_mul(transform, draw->transform);
         /* A mirroring transform (negative determinant) flips triangle winding. */
-        vkCmdSetFrontFace(cmd, mat4_determinant3(world) < 0.0f ? VK_FRONT_FACE_CLOCKWISE
-                                                               : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+        bool mirrored = mat4_determinant3(world) < 0.0f;
+        vkCmdSetFrontFace(cmd, mirrored ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
         MeshPushConstants pc = {.model = world, .normal_matrix = mat4_normal_matrix(world)};
+        MAT4_AT(pc.normal_matrix, 3, 3) = mirrored ? -1.0f : 1.0f;
         vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
         vkCmdDrawIndexed(cmd, prim->index_count, 1, prim->first_index, prim->vertex_offset, 0);
     }

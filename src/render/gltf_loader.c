@@ -7,6 +7,7 @@
 #include "cgltf/cgltf.h"
 #include "core/file.h"
 #include "core/log.h"
+#include "render/geometry.h"
 #include "render/renderer.h"
 
 typedef struct LoadContext {
@@ -14,8 +15,10 @@ typedef struct LoadContext {
     const char* path;
     cgltf_data* data;
     ModelBuilder builder;
-    int32_t* image_textures;    /* cgltf image index -> builder texture index (-1 = not loaded / failed) */
-    bool* image_attempted;
+    /* cgltf image index -> builder texture index (-1 = not loaded / failed),
+     * separately for sRGB [1] and linear [0] use of the same image. */
+    int32_t* image_textures[2];
+    bool* image_attempted[2];
     uint32_t* mesh_first_prim;  /* cgltf mesh index -> first builder primitive */
     uint32_t* mesh_prim_count;
 } LoadContext;
@@ -41,9 +44,8 @@ static char* resolve_relative_path(const char* base_file, const char* uri) {
     return out;
 }
 
-static bool load_image(LoadContext* lc, const cgltf_image* image, Texture* out) {
+static bool load_image(LoadContext* lc, const cgltf_image* image, bool srgb, Texture* out) {
     GpuContext* ctx = &lc->r->ctx;
-    const bool srgb = true; /* only base colour textures are loaded so far */
 
     /* Embedded in a buffer (typical for .glb). */
     if (image->buffer_view) {
@@ -77,35 +79,6 @@ static bool load_image(LoadContext* lc, const cgltf_image* image, Texture* out) 
     return ok;
 }
 
-/* Returns the builder texture index for a texture view, loading the image on first use. */
-static int32_t texture_for_view(LoadContext* lc, const cgltf_texture_view* view) {
-    if (!view->texture) return -1;
-    const cgltf_texture* tex = view->texture;
-    if (!tex->image) {
-        LOG_WARN("Texture '%s' uses an unsupported image format (KTX2/WebP); ignoring it",
-                 tex->name ? tex->name : "?");
-        return -1;
-    }
-    if (view->texcoord != 0) LOG_WARN("Only TEXCOORD_0 is supported; a texture asks for TEXCOORD_%d", view->texcoord);
-
-    cgltf_size image_index = cgltf_image_index(lc->data, tex->image);
-    if (!lc->image_attempted[image_index]) {
-        lc->image_attempted[image_index] = true;
-        Texture texture;
-        if (load_image(lc, tex->image, &texture)) {
-            lc->image_textures[image_index] = (int32_t)model_builder_add_texture(&lc->builder, texture);
-        } else {
-            LOG_WARN("Could not load image %zu ('%s')", (size_t)image_index,
-                     tex->image->uri ? tex->image->uri : tex->image->name ? tex->image->name : "embedded");
-        }
-    }
-    return lc->image_textures[image_index];
-}
-
-/* ---------------------------------------------------------------------------
- * Materials
- * ------------------------------------------------------------------------- */
-
 static VkSamplerAddressMode to_vk_wrap(cgltf_wrap_mode mode) {
     switch (mode) {
         case cgltf_wrap_mode_clamp_to_edge: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -114,29 +87,82 @@ static VkSamplerAddressMode to_vk_wrap(cgltf_wrap_mode mode) {
     }
 }
 
+/* Resolves a glTF texture reference into a MaterialTexture, loading the image
+ * on first use. Colour textures must be sRGB, data textures linear; the same
+ * image used both ways is loaded twice. */
+static MaterialTexture texture_for_view(LoadContext* lc, const cgltf_texture_view* view, bool srgb) {
+    MaterialTexture mt = {
+        .index = -1,
+        .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    };
+    if (!view->texture) return mt;
+    const cgltf_texture* tex = view->texture;
+    if (!tex->image) {
+        LOG_WARN("Texture '%s' uses an unsupported image format (KTX2/WebP); ignoring it",
+                 tex->name ? tex->name : "?");
+        return mt;
+    }
+    if (view->texcoord != 0) LOG_WARN("Only TEXCOORD_0 is supported; a texture asks for TEXCOORD_%d", view->texcoord);
+    if (tex->sampler) {
+        mt.wrap_u = to_vk_wrap(tex->sampler->wrap_s);
+        mt.wrap_v = to_vk_wrap(tex->sampler->wrap_t);
+    }
+
+    cgltf_size image_index = cgltf_image_index(lc->data, tex->image);
+    int space = srgb ? 1 : 0;
+    if (!lc->image_attempted[space][image_index]) {
+        lc->image_attempted[space][image_index] = true;
+        Texture texture;
+        if (load_image(lc, tex->image, srgb, &texture)) {
+            lc->image_textures[space][image_index] = (int32_t)model_builder_add_texture(&lc->builder, texture);
+        } else {
+            LOG_WARN("Could not load image %zu ('%s')", (size_t)image_index,
+                     tex->image->uri ? tex->image->uri : tex->image->name ? tex->image->name : "embedded");
+        }
+    }
+    mt.index = lc->image_textures[space][image_index];
+    return mt;
+}
+
+/* ---------------------------------------------------------------------------
+ * Materials
+ * ------------------------------------------------------------------------- */
+
 static void load_materials(LoadContext* lc) {
     const cgltf_data* data = lc->data;
     for (cgltf_size i = 0; i < data->materials_count; ++i) {
         const cgltf_material* m = &data->materials[i];
         MaterialDesc desc = material_desc_default();
+        MaterialTexture* tex = desc.textures;
 
-        const cgltf_texture_view* base_view = NULL;
-        const float* factor = NULL;
         if (m->has_pbr_metallic_roughness) {
-            base_view = &m->pbr_metallic_roughness.base_color_texture;
-            factor = m->pbr_metallic_roughness.base_color_factor;
+            const cgltf_pbr_metallic_roughness* pbr = &m->pbr_metallic_roughness;
+            const float* f = pbr->base_color_factor;
+            desc.base_color_factor = vec4(f[0], f[1], f[2], f[3]);
+            desc.metallic_factor = pbr->metallic_factor;
+            desc.roughness_factor = pbr->roughness_factor;
+            tex[MATERIAL_TEXTURE_BASE_COLOR] = texture_for_view(lc, &pbr->base_color_texture, true);
+            tex[MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = texture_for_view(lc, &pbr->metallic_roughness_texture, false);
         } else if (m->has_pbr_specular_glossiness) {
-            base_view = &m->pbr_specular_glossiness.diffuse_texture;
-            factor = m->pbr_specular_glossiness.diffuse_factor;
+            /* Older workflow: approximate it as a non-metal whose roughness
+             * comes from glossiness. (The specular-glossiness texture is ignored.) */
+            const cgltf_pbr_specular_glossiness* sg = &m->pbr_specular_glossiness;
+            const float* f = sg->diffuse_factor;
+            desc.base_color_factor = vec4(f[0], f[1], f[2], f[3]);
+            desc.metallic_factor = 0.0f;
+            desc.roughness_factor = 1.0f - sg->glossiness_factor;
+            tex[MATERIAL_TEXTURE_BASE_COLOR] = texture_for_view(lc, &sg->diffuse_texture, true);
         }
-        if (factor) desc.base_color_factor = vec4(factor[0], factor[1], factor[2], factor[3]);
-        if (base_view) {
-            desc.base_color_texture = texture_for_view(lc, base_view);
-            if (base_view->texture && base_view->texture->sampler) {
-                desc.wrap_u = to_vk_wrap(base_view->texture->sampler->wrap_s);
-                desc.wrap_v = to_vk_wrap(base_view->texture->sampler->wrap_t);
-            }
-        }
+
+        tex[MATERIAL_TEXTURE_NORMAL] = texture_for_view(lc, &m->normal_texture, false);
+        desc.normal_scale = m->normal_texture.scale;
+        tex[MATERIAL_TEXTURE_OCCLUSION] = texture_for_view(lc, &m->occlusion_texture, false);
+        desc.occlusion_strength = m->occlusion_texture.scale; /* cgltf stores strength in `scale` */
+        tex[MATERIAL_TEXTURE_EMISSIVE] = texture_for_view(lc, &m->emissive_texture, true);
+        float emissive_strength = m->has_emissive_strength ? m->emissive_strength.emissive_strength : 1.0f;
+        desc.emissive_factor = vec3_scale(vec3(m->emissive_factor[0], m->emissive_factor[1], m->emissive_factor[2]),
+                                          emissive_strength);
 
         switch (m->alpha_mode) {
             case cgltf_alpha_mode_mask: desc.alpha_mode = ALPHA_MODE_MASK; break;
@@ -152,31 +178,6 @@ static void load_materials(LoadContext* lc) {
 /* ---------------------------------------------------------------------------
  * Meshes
  * ------------------------------------------------------------------------- */
-
-/* Smooth normals: each vertex gets the area-weighted average of the normals
- * of the triangles that use it. */
-static void compute_normals(Vertex* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count) {
-    for (uint32_t i = 0; i < vertex_count; ++i) memset(vertices[i].normal, 0, sizeof(vertices[i].normal));
-    for (uint32_t i = 0; i + 2 < index_count; i += 3) {
-        Vertex* v[3] = {&vertices[indices[i]], &vertices[indices[i + 1]], &vertices[indices[i + 2]]};
-        Vec3 p0 = vec3(v[0]->position[0], v[0]->position[1], v[0]->position[2]);
-        Vec3 p1 = vec3(v[1]->position[0], v[1]->position[1], v[1]->position[2]);
-        Vec3 p2 = vec3(v[2]->position[0], v[2]->position[1], v[2]->position[2]);
-        Vec3 n = vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0)); /* length = 2x area */
-        for (int k = 0; k < 3; ++k) {
-            v[k]->normal[0] += n.x;
-            v[k]->normal[1] += n.y;
-            v[k]->normal[2] += n.z;
-        }
-    }
-    for (uint32_t i = 0; i < vertex_count; ++i) {
-        Vec3 n = vec3_normalize(vec3(vertices[i].normal[0], vertices[i].normal[1], vertices[i].normal[2]));
-        if (vec3_length(n) == 0.0f) n = vec3(0.0f, 1.0f, 0.0f);
-        vertices[i].normal[0] = n.x;
-        vertices[i].normal[1] = n.y;
-        vertices[i].normal[2] = n.z;
-    }
-}
 
 /* Copies `components` floats per vertex from an accessor into a Vertex field. */
 static void read_attribute(const cgltf_accessor* acc, Vertex* vertices, uint32_t vertex_count, size_t field_offset,
@@ -198,12 +199,13 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
         return false;
     }
 
-    const cgltf_accessor *position = NULL, *normal = NULL, *texcoord = NULL, *color = NULL;
+    const cgltf_accessor *position = NULL, *normal = NULL, *tangent = NULL, *texcoord = NULL, *color = NULL;
     for (cgltf_size i = 0; i < prim->attributes_count; ++i) {
         const cgltf_attribute* a = &prim->attributes[i];
         switch (a->type) {
             case cgltf_attribute_type_position: position = a->data; break;
             case cgltf_attribute_type_normal: normal = a->data; break;
+            case cgltf_attribute_type_tangent: tangent = a->data; break;
             case cgltf_attribute_type_texcoord: if (a->index == 0) texcoord = a->data; break;
             case cgltf_attribute_type_color: if (a->index == 0) color = a->data; break;
             default: break;
@@ -225,6 +227,8 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
     if (normal) read_attribute(normal, vertices, vertex_count, offsetof(Vertex, normal), 3);
     if (texcoord) read_attribute(texcoord, vertices, vertex_count, offsetof(Vertex, uv), 2);
     if (color) read_attribute(color, vertices, vertex_count, offsetof(Vertex, color), 4); /* vec3 keeps alpha 1 */
+    /* Tangents only make sense together with the file's own normals. */
+    if (normal && tangent) read_attribute(tangent, vertices, vertex_count, offsetof(Vertex, tangent), 4);
 
     uint32_t index_count = prim->indices ? (uint32_t)prim->indices->count : vertex_count;
     uint32_t* indices = malloc(sizeof(uint32_t) * (index_count ? index_count : 1));
@@ -234,7 +238,8 @@ static bool load_primitive(LoadContext* lc, const cgltf_primitive* prim) {
         if (indices[i] >= vertex_count) indices[i] = 0; /* malformed file: don't read out of bounds */
     }
 
-    if (!normal) compute_normals(vertices, vertex_count, indices, index_count);
+    if (!normal) geometry_compute_normals(vertices, vertex_count, indices, index_count);
+    if (!normal || !tangent) geometry_compute_tangents(vertices, vertex_count, indices, index_count);
 
     /* No material: an out-of-range index makes model_builder_finish add a default one. */
     uint32_t material = prim->material ? (uint32_t)cgltf_material_index(lc->data, prim->material) : UINT32_MAX;
@@ -332,14 +337,15 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
 
     LoadContext lc = {.r = r, .path = path, .data = data};
     model_builder_init(&lc.builder);
-    lc.image_textures = malloc(sizeof(int32_t) * (data->images_count + 1));
-    lc.image_attempted = calloc(data->images_count + 1, sizeof(bool));
+    for (int space = 0; space < 2; ++space) {
+        lc.image_textures[space] = malloc(sizeof(int32_t) * (data->images_count + 1));
+        lc.image_attempted[space] = calloc(data->images_count + 1, sizeof(bool));
+        if (!lc.image_textures[space] || !lc.image_attempted[space]) FATAL("Out of memory");
+        for (cgltf_size i = 0; i < data->images_count; ++i) lc.image_textures[space][i] = -1;
+    }
     lc.mesh_first_prim = calloc(data->meshes_count + 1, sizeof(uint32_t));
     lc.mesh_prim_count = calloc(data->meshes_count + 1, sizeof(uint32_t));
-    if (!lc.image_textures || !lc.image_attempted || !lc.mesh_first_prim || !lc.mesh_prim_count) {
-        FATAL("Out of memory");
-    }
-    for (cgltf_size i = 0; i < data->images_count; ++i) lc.image_textures[i] = -1;
+    if (!lc.mesh_first_prim || !lc.mesh_prim_count) FATAL("Out of memory");
 
     load_materials(&lc);
     load_meshes(&lc);
@@ -358,8 +364,10 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     }
 
     model_builder_free(&lc.builder, &r->ctx);
-    free(lc.image_textures);
-    free(lc.image_attempted);
+    for (int space = 0; space < 2; ++space) {
+        free(lc.image_textures[space]);
+        free(lc.image_attempted[space]);
+    }
     free(lc.mesh_first_prim);
     free(lc.mesh_prim_count);
     cgltf_free(data);

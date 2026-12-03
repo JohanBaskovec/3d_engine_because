@@ -22,5 +22,10 @@ void texture_destroy(GpuContext* ctx, Texture* tex);
 void texture_create_solid(GpuContext* ctx, uint32_t rgba, Texture* out);
 void texture_create_checker(GpuContext* ctx, uint32_t size, uint32_t cells, uint32_t rgba_a, uint32_t rgba_b,
                             Texture* out);
+/* 1x1 normal map pointing straight out of the surface (linear, not sRGB). */
+void texture_create_flat_normal(GpuContext* ctx, Texture* out);
+/* Normal map of a grid of `cells` x `cells` tiles with bevelled edges.
+ * `bevel` is the bevel width as a fraction of a tile. */
+void texture_create_tile_normals(GpuContext* ctx, uint32_t size, uint32_t cells, float bevel, Texture* out);
 
 #endif

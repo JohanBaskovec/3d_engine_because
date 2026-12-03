@@ -65,40 +65,72 @@ static Options parse_options(int argc, char** argv) {
 }
 
 /* ---------------------------------------------------------------------------
- * Demo scene: a checkered floor and some textured cubes
+ * Demo scene: a tiled floor, spinning textured cubes and a grid of spheres
+ * showing how metallic and roughness change a material.
  * ------------------------------------------------------------------------- */
 
 typedef struct DemoScene {
     Model floor;
     Model cube;
+    Model spheres;
 } DemoScene;
+
+#define SPHERE_COLUMNS 7
 
 static void demo_scene_create(Renderer* r, DemoScene* scene) {
     ModelBuilder b;
 
+    /* Floor: grey checker tiles with bevelled edges from a normal map. */
     model_builder_init(&b);
-    Texture floor_tex;
-    texture_create_checker(&r->ctx, 256, 2, 0xFFB0B0B0u, 0xFF707070u, &floor_tex);
+    Texture floor_color, floor_normals;
+    texture_create_checker(&r->ctx, 512, 2, 0xFFB0B0B0u, 0xFF808080u, &floor_color);
+    texture_create_tile_normals(&r->ctx, 512, 2, 0.06f, &floor_normals);
     MaterialDesc floor_mat = material_desc_default();
-    floor_mat.base_color_texture = (int32_t)model_builder_add_texture(&b, floor_tex);
+    floor_mat.metallic_factor = 0.0f;
+    floor_mat.roughness_factor = 0.55f;
+    floor_mat.textures[MATERIAL_TEXTURE_BASE_COLOR].index = (int32_t)model_builder_add_texture(&b, floor_color);
+    floor_mat.textures[MATERIAL_TEXTURE_NORMAL].index = (int32_t)model_builder_add_texture(&b, floor_normals);
     uint32_t plane = geometry_add_plane(&b, 40.0f, 20.0f, model_builder_add_material(&b, &floor_mat));
     model_builder_add_draw(&b, plane, mat4_identity());
     model_builder_finish(&b, r, &scene->floor);
     model_builder_free(&b, &r->ctx);
 
+    /* Cubes: orange and white checker, semi-glossy plastic. */
     model_builder_init(&b);
     Texture cube_tex;
-    texture_create_checker(&r->ctx, 256, 4, 0xFF3A7BE8u, 0xFFF2F2F2u, &cube_tex); /* orange / white */
+    texture_create_checker(&r->ctx, 256, 4, 0xFF3A7BE8u, 0xFFF2F2F2u, &cube_tex);
     MaterialDesc cube_mat = material_desc_default();
-    cube_mat.base_color_texture = (int32_t)model_builder_add_texture(&b, cube_tex);
+    cube_mat.metallic_factor = 0.0f;
+    cube_mat.roughness_factor = 0.4f;
+    cube_mat.textures[MATERIAL_TEXTURE_BASE_COLOR].index = (int32_t)model_builder_add_texture(&b, cube_tex);
     uint32_t cube = geometry_add_cube(&b, 1.0f, model_builder_add_material(&b, &cube_mat));
     model_builder_add_draw(&b, cube, mat4_identity());
     model_builder_finish(&b, r, &scene->cube);
+    model_builder_free(&b, &r->ctx);
+
+    /* Spheres: top row gold metal, bottom row red plastic; roughness goes
+     * from 0 (left) to 1 (right). One primitive per material. */
+    model_builder_init(&b);
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < SPHERE_COLUMNS; ++col) {
+            MaterialDesc mat = material_desc_default();
+            bool metal = row == 0;
+            mat.base_color_factor = metal ? vec4(1.0f, 0.766f, 0.336f, 1.0f) : vec4(0.8f, 0.08f, 0.06f, 1.0f);
+            mat.metallic_factor = metal ? 1.0f : 0.0f;
+            mat.roughness_factor = (float)col / (float)(SPHERE_COLUMNS - 1);
+            uint32_t prim = geometry_add_sphere(&b, 0.45f, 48, 24, model_builder_add_material(&b, &mat));
+            float x = ((float)col - (SPHERE_COLUMNS - 1) * 0.5f) * 1.2f;
+            float y = metal ? 2.4f : 1.2f;
+            model_builder_add_draw(&b, prim, mat4_translate(vec3(x, y, 0.0f)));
+        }
+    }
+    model_builder_finish(&b, r, &scene->spheres);
     model_builder_free(&b, &r->ctx);
 }
 
 static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
     renderer_draw_model(r, &scene->floor, mat4_identity());
+    renderer_draw_model(r, &scene->spheres, mat4_translate(vec3(0.0f, 0.0f, -6.5f)));
 
     /* A big cube in the middle and a ring of smaller ones bobbing around it. */
     Mat4 center = mat4_mul(mat4_translate(vec3(0.0f, 1.2f, 0.0f)),
@@ -120,6 +152,7 @@ static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
 static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
     model_destroy(r, &scene->floor);
     model_destroy(r, &scene->cube);
+    model_destroy(r, &scene->spheres);
 }
 
 /* Places the camera so the whole model is in view, and scales speed and
@@ -165,11 +198,14 @@ int main(int argc, char** argv) {
         camera.pitch = vm_radians(opts.camera[4]);
     }
 
-    DirectionalLight sun = {
-        .direction = vec3(0.4f, 1.0f, 0.6f),
-        .color = vec3(1.0f, 0.97f, 0.9f),
-        .intensity = 1.0f,
-        .ambient = vec3(0.18f, 0.19f, 0.22f),
+    Lighting lighting = {
+        .sun_direction = vec3(0.4f, 1.0f, 0.6f),
+        .sun_color = vec3(1.0f, 0.96f, 0.88f),
+        .sun_intensity = 3.0f,
+        .sky_color = vec3(0.55f, 0.65f, 0.85f),
+        .ground_color = vec3(0.30f, 0.27f, 0.24f),
+        .ambient_intensity = 0.6f,
+        .exposure = 1.0f,
     };
 
     double start_time = window_time();
@@ -190,7 +226,7 @@ int main(int argc, char** argv) {
         fly_camera_update(&camera, &window, dt);
         Camera view = fly_camera_to_camera(&camera);
 
-        if (!renderer_begin_frame(&renderer, &view, &sun)) {
+        if (!renderer_begin_frame(&renderer, &view, &lighting)) {
             window_wait_events(); /* minimised: sleep until something happens */
             continue;
         }

@@ -5,6 +5,7 @@
 
 #include "core/file.h"
 #include "core/log.h"
+#include "math/vmath.h"
 #include "stb/stb_image.h"
 
 static void barrier_mips(VkCommandBuffer cmd, VkImage image, uint32_t base_mip, uint32_t mip_count,
@@ -170,5 +171,46 @@ void texture_create_checker(GpuContext* ctx, uint32_t size, uint32_t cells, uint
         }
     }
     texture_create_rgba8(ctx, pixels, size, size, true, out);
+    free(pixels);
+}
+
+void texture_create_flat_normal(GpuContext* ctx, Texture* out) {
+    /* (128, 128, 255) decodes to (0, 0, 1) in tangent space: "no change". */
+    uint32_t rgba = 0xFFFF8080u;
+    texture_create_rgba8(ctx, &rgba, 1, 1, false, out);
+}
+
+void texture_create_tile_normals(GpuContext* ctx, uint32_t size, uint32_t cells, float bevel, Texture* out) {
+    /* Build a height field (1 on tile tops, sloping to 0 at the grout), then
+     * turn its slopes into normals. */
+    float* height = malloc(sizeof(float) * size * size);
+    uint32_t* pixels = malloc(sizeof(uint32_t) * size * size);
+    if (!height || !pixels) FATAL("Out of memory");
+    float cell = (float)size / (float)cells;
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            float fx = fmodf(((float)x + 0.5f) / cell, 1.0f);
+            float fy = fmodf(((float)y + 0.5f) / cell, 1.0f);
+            float edge = fminf(fminf(fx, 1.0f - fx), fminf(fy, 1.0f - fy)); /* distance to the tile edge */
+            float h = fminf(edge / bevel, 1.0f);
+            height[y * size + x] = h * h * (3.0f - 2.0f * h); /* smoothstep */
+        }
+    }
+    const float strength = 2.0f;
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            /* Central differences, wrapping around so the texture tiles. */
+            float hl = height[y * size + (x + size - 1) % size], hr = height[y * size + (x + 1) % size];
+            float hu = height[((y + size - 1) % size) * size + x], hd = height[((y + 1) % size) * size + x];
+            /* Tangent space: +X right, +Y up in the image (rows go down). */
+            Vec3 n = vec3_normalize(vec3(-(hr - hl) * strength, (hd - hu) * strength, 1.0f));
+            uint32_t r = (uint32_t)((n.x * 0.5f + 0.5f) * 255.0f + 0.5f);
+            uint32_t g = (uint32_t)((n.y * 0.5f + 0.5f) * 255.0f + 0.5f);
+            uint32_t b = (uint32_t)((n.z * 0.5f + 0.5f) * 255.0f + 0.5f);
+            pixels[y * size + x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+        }
+    }
+    texture_create_rgba8(ctx, pixels, size, size, false, out);
+    free(height);
     free(pixels);
 }

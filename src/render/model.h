@@ -12,9 +12,12 @@ typedef struct Vertex {
     float normal[3];
     float uv[2];
     float color[4];
+    /* xyz: direction of increasing u on the surface. w: +1 or -1, the sign of
+     * the bitangent (mirrored UVs flip it): bitangent = cross(normal, tangent) * w. */
+    float tangent[4];
 } Vertex;
 
-#define VERTEX_ATTRIBUTE_COUNT 4
+#define VERTEX_ATTRIBUTE_COUNT 5
 extern const VkVertexInputBindingDescription k_vertex_binding;
 extern const VkVertexInputAttributeDescription k_vertex_attributes[VERTEX_ATTRIBUTE_COUNT];
 
@@ -24,17 +27,38 @@ typedef enum AlphaMode {
     ALPHA_MODE_BLEND,  /* alpha blended, drawn after opaque geometry */
 } AlphaMode;
 
-/* CPU-side material description, used while building a model. */
-typedef struct MaterialDesc {
-    Vec4 base_color_factor;      /* multiplied with the texture and vertex colour */
-    int32_t base_color_texture;  /* index into the builder's textures, or -1 for none */
+/* The textures of a glTF-style metallic-roughness material, in descriptor binding order. */
+typedef enum MaterialTextureSlot {
+    MATERIAL_TEXTURE_BASE_COLOR,         /* sRGB: rgb colour, a = alpha */
+    MATERIAL_TEXTURE_METALLIC_ROUGHNESS, /* linear: g = roughness, b = metallic */
+    MATERIAL_TEXTURE_NORMAL,             /* linear: tangent-space normal */
+    MATERIAL_TEXTURE_OCCLUSION,          /* linear: r = ambient occlusion */
+    MATERIAL_TEXTURE_EMISSIVE,           /* sRGB: emitted colour */
+    MATERIAL_TEXTURE_COUNT
+} MaterialTextureSlot;
+
+typedef struct MaterialTexture {
+    int32_t index; /* into the builder's textures, or -1 for none */
     VkSamplerAddressMode wrap_u;
     VkSamplerAddressMode wrap_v;
+} MaterialTexture;
+
+/* CPU-side material description, used while building a model. Follows the
+ * glTF metallic-roughness model: every factor multiplies its texture. */
+typedef struct MaterialDesc {
+    Vec4 base_color_factor;  /* also multiplied with the vertex colour */
+    float metallic_factor;   /* 0 = dielectric (plastic, wood, stone), 1 = metal */
+    float roughness_factor;  /* 0 = mirror-smooth, 1 = fully matte */
+    Vec3 emissive_factor;    /* light emitted by the surface, can exceed 1 */
+    float normal_scale;      /* strength of the normal map */
+    float occlusion_strength;
+    MaterialTexture textures[MATERIAL_TEXTURE_COUNT];
     AlphaMode alpha_mode;
     float alpha_cutoff;
-    bool double_sided;           /* disables back-face culling */
+    bool double_sided;       /* disables back-face culling */
 } MaterialDesc;
 
+/* glTF defaults: white, fully metallic and fully rough, no textures. */
 MaterialDesc material_desc_default(void);
 
 /* GPU-side material, ready to bind. */

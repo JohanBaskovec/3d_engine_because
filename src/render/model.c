@@ -19,24 +19,41 @@ const VkVertexInputAttributeDescription k_vertex_attributes[VERTEX_ATTRIBUTE_COU
     {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = offsetof(Vertex, normal)},
     {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = offsetof(Vertex, uv)},
     {.location = 3, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = offsetof(Vertex, color)},
+    {.location = 4, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = offsetof(Vertex, tangent)},
 };
 
 /* Matches `MaterialData` in mesh.frag (std140). */
 typedef struct MaterialData {
     Vec4 base_color_factor;
-    Vec4 params; /* x: alpha cutoff (0 disables alpha testing) */
+    Vec4 emissive_factor; /* rgb */
+    Vec4 pbr;             /* x: metallic, y: roughness, z: normal scale, w: occlusion strength */
+    float alpha_cutoff;   /* 0 disables alpha testing */
+    uint32_t flags;       /* MATERIAL_FLAG_* */
+    float pad[2];
 } MaterialData;
 
+#define MATERIAL_FLAG_NORMAL_MAP 1u
+
 MaterialDesc material_desc_default(void) {
-    return (MaterialDesc){
+    MaterialDesc desc = {
         .base_color_factor = {1.0f, 1.0f, 1.0f, 1.0f},
-        .base_color_texture = -1,
-        .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-        .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .metallic_factor = 1.0f,
+        .roughness_factor = 1.0f,
+        .emissive_factor = {0.0f, 0.0f, 0.0f},
+        .normal_scale = 1.0f,
+        .occlusion_strength = 1.0f,
         .alpha_mode = ALPHA_MODE_OPAQUE,
         .alpha_cutoff = 0.5f,
         .double_sided = false,
     };
+    for (int i = 0; i < MATERIAL_TEXTURE_COUNT; ++i) {
+        desc.textures[i] = (MaterialTexture){
+            .index = -1,
+            .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        };
+    }
+    return desc;
 }
 
 /* ---------------------------------------------------------------------------
@@ -150,7 +167,8 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
                       &m->material_buffer);
 
     VkDescriptorPoolSize sizes[2] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = m->material_count},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = m->material_count * MATERIAL_TEXTURE_COUNT},
         {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = m->material_count},
     };
     VkDescriptorPoolCreateInfo pool_info = {
@@ -167,9 +185,14 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
         mat->alpha_mode = desc->alpha_mode;
         mat->double_sided = desc->double_sided;
 
+        bool has_normal_map = desc->textures[MATERIAL_TEXTURE_NORMAL].index >= 0 &&
+                              (uint32_t)desc->textures[MATERIAL_TEXTURE_NORMAL].index < m->texture_count;
         MaterialData data = {
             .base_color_factor = desc->base_color_factor,
-            .params = {desc->alpha_mode == ALPHA_MODE_MASK ? desc->alpha_cutoff : 0.0f, 0.0f, 0.0f, 0.0f},
+            .emissive_factor = vec4_from_vec3(desc->emissive_factor, 0.0f),
+            .pbr = {desc->metallic_factor, desc->roughness_factor, desc->normal_scale, desc->occlusion_strength},
+            .alpha_cutoff = desc->alpha_mode == ALPHA_MODE_MASK ? desc->alpha_cutoff : 0.0f,
+            .flags = has_normal_map ? MATERIAL_FLAG_NORMAL_MAP : 0u,
         };
         memcpy((char*)m->material_buffer.mapped + stride * i, &data, sizeof(data));
 
@@ -181,37 +204,44 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
         };
         VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &mat->set));
 
-        bool has_texture = desc->base_color_texture >= 0 && (uint32_t)desc->base_color_texture < m->texture_count;
-        const Texture* tex = has_texture ? &m->textures[desc->base_color_texture] : &r->white_texture;
-        VkDescriptorImageInfo image_info = {
-            .sampler = renderer_get_sampler(r, desc->wrap_u, desc->wrap_v),
-            .imageView = tex->image.view,
-            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
+        /* Bindings 0..4: one texture per slot. Missing ones get a neutral
+         * default: white (multiplies factors by 1) or a flat normal map. */
+        VkDescriptorImageInfo image_infos[MATERIAL_TEXTURE_COUNT];
+        VkWriteDescriptorSet writes[MATERIAL_TEXTURE_COUNT + 1];
+        for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) {
+            const MaterialTexture* mt = &desc->textures[slot];
+            bool has_texture = mt->index >= 0 && (uint32_t)mt->index < m->texture_count;
+            const Texture* fallback = slot == MATERIAL_TEXTURE_NORMAL ? &r->flat_normal_texture : &r->white_texture;
+            const Texture* tex = has_texture ? &m->textures[mt->index] : fallback;
+            image_infos[slot] = (VkDescriptorImageInfo){
+                .sampler = renderer_get_sampler(r, mt->wrap_u, mt->wrap_v),
+                .imageView = tex->image.view,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            writes[slot] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = mat->set,
+                .dstBinding = slot,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &image_infos[slot],
+            };
+        }
+        /* Binding 5: the material's MaterialData slot. */
         VkDescriptorBufferInfo buffer_info = {
             .buffer = m->material_buffer.handle,
             .offset = stride * i,
             .range = sizeof(MaterialData),
         };
-        VkWriteDescriptorSet writes[2] = {
-            {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = mat->set,
-                .dstBinding = 0,
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .pImageInfo = &image_info,
-            },
-            {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = mat->set,
-                .dstBinding = 1,
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .pBufferInfo = &buffer_info,
-            },
+        writes[MATERIAL_TEXTURE_COUNT] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = mat->set,
+            .dstBinding = MATERIAL_TEXTURE_COUNT,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &buffer_info,
         };
-        vkUpdateDescriptorSets(ctx->device, 2, writes, 0, NULL);
+        vkUpdateDescriptorSets(ctx->device, MATERIAL_TEXTURE_COUNT + 1, writes, 0, NULL);
     }
 }
 

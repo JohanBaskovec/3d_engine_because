@@ -15,7 +15,8 @@ fetch() { # fetch <url> <output>
 }
 
 echo "Single-file models (.glb):"
-for m in BoxTextured Duck DamagedHelmet Avocado AlphaBlendModeTest; do
+for m in BoxTextured Duck DamagedHelmet Avocado AlphaBlendModeTest \
+         MetalRoughSpheres NormalTangentTest NormalTangentMirrorTest EmissiveStrengthTest; do
     fetch "$BASE/$m/glTF-Binary/$m.glb" "$DEST/$m.glb"
 done
 

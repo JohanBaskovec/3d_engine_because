@@ -1,0 +1,26 @@
+#ifndef ENGINE_TEXTURE_H
+#define ENGINE_TEXTURE_H
+
+#include <stddef.h>
+
+#include "render/gpu_resources.h"
+
+typedef struct Texture {
+    GpuImage image; /* in SHADER_READ_ONLY_OPTIMAL layout, with a full mip chain */
+} Texture;
+
+/* Colour textures (albedo, base colour) should be sRGB; data textures
+ * (normal maps, roughness, ...) must not be, or the GPU will "decode" them. */
+void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, bool srgb,
+                          Texture* out);
+/* Decodes PNG / JPEG / TGA / BMP data. Returns false (and logs) on failure. */
+bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, bool srgb, Texture* out);
+bool texture_load_from_file(GpuContext* ctx, const char* path, bool srgb, Texture* out);
+void texture_destroy(GpuContext* ctx, Texture* tex);
+
+/* Procedural textures. Colours are 0xAABBGGRR (little-endian RGBA8). */
+void texture_create_solid(GpuContext* ctx, uint32_t rgba, Texture* out);
+void texture_create_checker(GpuContext* ctx, uint32_t size, uint32_t cells, uint32_t rgba_a, uint32_t rgba_b,
+                            Texture* out);
+
+#endif

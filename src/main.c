@@ -5,19 +5,30 @@
 #include "core/log.h"
 #include "math/vmath.h"
 #include "platform/window.h"
-#include "render/mesh.h"
+#include "render/geometry.h"
+#include "render/gltf_loader.h"
+#include "render/model.h"
 #include "render/renderer.h"
+#include "scene/fly_camera.h"
 
 typedef struct Options {
     bool validation;
-    long max_frames; /* 0 = run until the window closes */
+    long max_frames;        /* 0 = run until the window closes */
+    const char* model_path; /* NULL = built-in demo scene */
+    bool has_camera;        /* --camera given */
+    float camera[5];        /* x, y, z, yaw (degrees), pitch (degrees) */
 } Options;
 
 static void print_usage(const char* exe) {
-    printf("Usage: %s [--validation | --no-validation] [--frames N]\n"
+    printf("Usage: %s [options] [model.gltf | model.glb]\n"
            "  --validation      enable Vulkan validation layers (default in Debug builds)\n"
            "  --no-validation   disable them\n"
-           "  --frames N        exit after N frames (useful for smoke tests)\n",
+           "  --frames N        exit after N frames (useful for smoke tests)\n"
+           "  --camera X,Y,Z,YAW,PITCH\n"
+           "                    start the camera here (angles in degrees; yaw 0 looks down -Z)\n"
+           "\n"
+           "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
+           "          Shift to go faster, mouse wheel to change speed, Esc to quit.\n",
            exe);
 }
 
@@ -28,7 +39,6 @@ static Options parse_options(int argc, char** argv) {
 #else
         .validation = true,
 #endif
-        .max_frames = 0,
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validation") == 0) {
@@ -37,12 +47,96 @@ static Options parse_options(int argc, char** argv) {
             opts.validation = false;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             opts.max_frames = strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
+            float* c = opts.camera;
+            if (sscanf(argv[++i], "%f,%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3], &c[4]) != 5) {
+                fprintf(stderr, "--camera expects X,Y,Z,YAW,PITCH\n");
+                exit(EXIT_FAILURE);
+            }
+            opts.has_camera = true;
+        } else if (argv[i][0] != '-' && !opts.model_path) {
+            opts.model_path = argv[i];
         } else {
             print_usage(argv[0]);
-            exit(strcmp(argv[i], "--help") == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+            exit(strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
         }
     }
     return opts;
+}
+
+/* ---------------------------------------------------------------------------
+ * Demo scene: a checkered floor and some textured cubes
+ * ------------------------------------------------------------------------- */
+
+typedef struct DemoScene {
+    Model floor;
+    Model cube;
+} DemoScene;
+
+static void demo_scene_create(Renderer* r, DemoScene* scene) {
+    ModelBuilder b;
+
+    model_builder_init(&b);
+    Texture floor_tex;
+    texture_create_checker(&r->ctx, 256, 2, 0xFFB0B0B0u, 0xFF707070u, &floor_tex);
+    MaterialDesc floor_mat = material_desc_default();
+    floor_mat.base_color_texture = (int32_t)model_builder_add_texture(&b, floor_tex);
+    uint32_t plane = geometry_add_plane(&b, 40.0f, 20.0f, model_builder_add_material(&b, &floor_mat));
+    model_builder_add_draw(&b, plane, mat4_identity());
+    model_builder_finish(&b, r, &scene->floor);
+    model_builder_free(&b, &r->ctx);
+
+    model_builder_init(&b);
+    Texture cube_tex;
+    texture_create_checker(&r->ctx, 256, 4, 0xFF3A7BE8u, 0xFFF2F2F2u, &cube_tex); /* orange / white */
+    MaterialDesc cube_mat = material_desc_default();
+    cube_mat.base_color_texture = (int32_t)model_builder_add_texture(&b, cube_tex);
+    uint32_t cube = geometry_add_cube(&b, 1.0f, model_builder_add_material(&b, &cube_mat));
+    model_builder_add_draw(&b, cube, mat4_identity());
+    model_builder_finish(&b, r, &scene->cube);
+    model_builder_free(&b, &r->ctx);
+}
+
+static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
+    renderer_draw_model(r, &scene->floor, mat4_identity());
+
+    /* A big cube in the middle and a ring of smaller ones bobbing around it. */
+    Mat4 center = mat4_mul(mat4_translate(vec3(0.0f, 1.2f, 0.0f)),
+                           mat4_mul(mat4_rotate(vec3(0.0f, 1.0f, 0.0f), t * 0.6f),
+                                    mat4_rotate(vec3(1.0f, 0.0f, 0.3f), t * 0.4f)));
+    renderer_draw_model(r, &scene->cube, center);
+
+    const int ring = 8;
+    for (int i = 0; i < ring; ++i) {
+        float a = (float)i / ring * 2.0f * VM_PI + t * 0.2f;
+        float bob = 0.25f * sinf(t * 1.5f + (float)i);
+        Mat4 m = mat4_mul(mat4_translate(vec3(4.0f * cosf(a), 0.6f + bob, 4.0f * sinf(a))),
+                          mat4_mul(mat4_rotate(vec3(0.0f, 1.0f, 0.0f), -a + t),
+                                   mat4_scale(vec3(0.6f, 0.6f, 0.6f))));
+        renderer_draw_model(r, &scene->cube, m);
+    }
+}
+
+static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
+    model_destroy(r, &scene->floor);
+    model_destroy(r, &scene->cube);
+}
+
+/* Places the camera so the whole model is in view, and scales speed and
+ * clip planes to its size (models range from millimetres to kilometres). */
+static void frame_model(FlyCamera* cam, const Model* model) {
+    Vec3 center = vec3_scale(vec3_add(model->bounds_min, model->bounds_max), 0.5f);
+    float radius = 0.5f * vec3_length(vec3_sub(model->bounds_max, model->bounds_min));
+    LOG_INFO("Model bounds: (%.2f, %.2f, %.2f) to (%.2f, %.2f, %.2f)", model->bounds_min.x, model->bounds_min.y,
+             model->bounds_min.z, model->bounds_max.x, model->bounds_max.y, model->bounds_max.z);
+    if (radius <= 0.0f) radius = 1.0f;
+    float distance = radius / tanf(cam->fov_y_radians * 0.5f);
+    Vec3 eye = vec3_add(center, vec3_scale(vec3_normalize(vec3(0.0f, 0.3f, 1.0f)), distance));
+    FlyCamera framed = fly_camera_create(eye, center);
+    framed.move_speed = radius * 0.5f;
+    framed.near_z = radius * 0.001f;
+    framed.far_z = radius * 100.0f;
+    *cam = framed;
 }
 
 int main(int argc, char** argv) {
@@ -54,50 +148,63 @@ int main(int argc, char** argv) {
     Renderer renderer;
     renderer_init(&renderer, &window, opts.validation);
 
-    Mesh cube;
-    mesh_create_cube(&renderer.ctx, &cube);
+    FlyCamera camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
+    DemoScene demo = {0};
+    Model model = {0};
+    bool has_model = false;
 
-    Camera camera = {
-        .position = vec3(0.0f, 1.2f, 3.0f),
-        .target = vec3(0.0f, 0.0f, 0.0f),
-        .up = vec3(0.0f, 1.0f, 0.0f),
-        .fov_y_radians = vm_radians(60.0f),
-        .near_z = 0.1f,
-        .far_z = 100.0f,
-    };
+    if (opts.model_path) {
+        has_model = gltf_load(&renderer, opts.model_path, &model);
+        if (!has_model) LOG_WARN("Falling back to the demo scene");
+        else frame_model(&camera, &model);
+    }
+    if (!has_model) demo_scene_create(&renderer, &demo);
+    if (opts.has_camera) {
+        camera.position = vec3(opts.camera[0], opts.camera[1], opts.camera[2]);
+        camera.yaw = vm_radians(opts.camera[3]);
+        camera.pitch = vm_radians(opts.camera[4]);
+    }
+
     DirectionalLight sun = {
-        .direction = vec3(0.5f, 1.0f, 0.7f),
+        .direction = vec3(0.4f, 1.0f, 0.6f),
         .color = vec3(1.0f, 0.97f, 0.9f),
         .intensity = 1.0f,
-        .ambient = vec3(0.12f, 0.12f, 0.15f),
+        .ambient = vec3(0.18f, 0.19f, 0.22f),
     };
 
     double start_time = window_time();
+    double last_time = start_time;
     double fps_timer = start_time;
     long frame_count = 0, fps_frames = 0;
 
     while (!window_should_close(&window)) {
-        window_poll_events();
+        window_poll_events(&window);
         if (window_key_down(&window, GLFW_KEY_ESCAPE)) break;
 
         double now = window_time();
+        float dt = (float)(now - last_time);
+        if (dt > 0.1f) dt = 0.1f; /* don't teleport after a hitch */
+        last_time = now;
         float t = (float)(now - start_time);
 
-        if (!renderer_begin_frame(&renderer, &camera, &sun)) {
+        fly_camera_update(&camera, &window, dt);
+        Camera view = fly_camera_to_camera(&camera);
+
+        if (!renderer_begin_frame(&renderer, &view, &sun)) {
             window_wait_events(); /* minimised: sleep until something happens */
             continue;
         }
-        Mat4 model = mat4_mul(mat4_rotate(vec3(0.0f, 1.0f, 0.0f), t * 0.8f),
-                              mat4_rotate(vec3(1.0f, 0.0f, 0.3f), t * 0.5f));
-        renderer_draw_mesh(&renderer, &cube, model);
+        if (has_model) renderer_draw_model(&renderer, &model, mat4_identity());
+        else demo_scene_draw(&renderer, &demo, t);
         renderer_end_frame(&renderer);
 
         ++frame_count;
         ++fps_frames;
         if (now - fps_timer >= 1.0) {
-            char title[64];
-            snprintf(title, sizeof(title), "engine | %.0f fps", fps_frames / (now - fps_timer));
-            glfwSetWindowTitle(window.handle, title);
+            char title[128];
+            snprintf(title, sizeof(title), "engine | %.0f fps | speed %.2f", fps_frames / (now - fps_timer),
+                     camera.move_speed);
+            window_set_title(&window, title);
             fps_timer = now;
             fps_frames = 0;
         }
@@ -105,7 +212,8 @@ int main(int argc, char** argv) {
     }
 
     vkDeviceWaitIdle(renderer.ctx.device);
-    mesh_destroy(&renderer.ctx, &cube);
+    if (has_model) model_destroy(&renderer, &model);
+    else demo_scene_destroy(&renderer, &demo);
     renderer_shutdown(&renderer);
     window_shutdown(&window);
     LOG_INFO("Rendered %ld frames", frame_count);

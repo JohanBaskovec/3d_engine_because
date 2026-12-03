@@ -7,3 +7,4 @@ compile_commands.json
 *.ppm
 .vscode/
 .idea/
+assets/models/

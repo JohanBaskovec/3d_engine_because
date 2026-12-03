@@ -238,6 +238,8 @@ static DeviceCandidate pick_physical_device(GpuContext* ctx) {
  * ------------------------------------------------------------------------- */
 
 static void create_device(GpuContext* ctx, const DeviceCandidate* candidate) {
+    VkPhysicalDeviceFeatures supported;
+    vkGetPhysicalDeviceFeatures(ctx->physical_device, &supported);
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_infos[2] = {
         {
@@ -268,7 +270,9 @@ static void create_device(GpuContext* ctx, const DeviceCandidate* candidate) {
     VkPhysicalDeviceFeatures2 features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &f13,
+        .features = {.samplerAnisotropy = supported.samplerAnisotropy},
     };
+    ctx->max_anisotropy = supported.samplerAnisotropy ? ctx->properties.limits.maxSamplerAnisotropy : 0.0f;
 
     VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

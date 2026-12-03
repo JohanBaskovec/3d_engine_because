@@ -1,0 +1,270 @@
+#include "render/model.h"
+
+#include <float.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "core/log.h"
+#include "render/renderer.h"
+
+const VkVertexInputBindingDescription k_vertex_binding = {
+    .binding = 0,
+    .stride = sizeof(Vertex),
+    .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+};
+
+const VkVertexInputAttributeDescription k_vertex_attributes[VERTEX_ATTRIBUTE_COUNT] = {
+    {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = offsetof(Vertex, position)},
+    {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = offsetof(Vertex, normal)},
+    {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = offsetof(Vertex, uv)},
+    {.location = 3, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = offsetof(Vertex, color)},
+};
+
+/* Matches `MaterialData` in mesh.frag (std140). */
+typedef struct MaterialData {
+    Vec4 base_color_factor;
+    Vec4 params; /* x: alpha cutoff (0 disables alpha testing) */
+} MaterialData;
+
+MaterialDesc material_desc_default(void) {
+    return (MaterialDesc){
+        .base_color_factor = {1.0f, 1.0f, 1.0f, 1.0f},
+        .base_color_texture = -1,
+        .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .alpha_mode = ALPHA_MODE_OPAQUE,
+        .alpha_cutoff = 0.5f,
+        .double_sided = false,
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Builder
+ * ------------------------------------------------------------------------- */
+
+/* Grows a dynamic array so it can hold `needed` elements. */
+static void* grow(void* data, uint32_t* capacity, uint32_t needed, size_t elem_size) {
+    if (needed <= *capacity) return data;
+    uint32_t new_capacity = *capacity ? *capacity : 16;
+    while (new_capacity < needed) new_capacity *= 2;
+    void* p = realloc(data, elem_size * new_capacity);
+    if (!p) FATAL("Out of memory");
+    *capacity = new_capacity;
+    return p;
+}
+
+#define GROW(arr, count, cap, extra) ((arr) = grow((arr), &(cap), (count) + (extra), sizeof(*(arr))))
+
+void model_builder_init(ModelBuilder* b) { memset(b, 0, sizeof(*b)); }
+
+void model_builder_free(ModelBuilder* b, GpuContext* ctx) {
+    for (uint32_t i = 0; i < b->texture_count; ++i) texture_destroy(ctx, &b->textures[i]);
+    free(b->vertices);
+    free(b->indices);
+    free(b->primitives);
+    free(b->draws);
+    free(b->materials);
+    free(b->textures);
+    memset(b, 0, sizeof(*b));
+}
+
+uint32_t model_builder_add_texture(ModelBuilder* b, Texture texture) {
+    GROW(b->textures, b->texture_count, b->texture_capacity, 1);
+    b->textures[b->texture_count] = texture;
+    return b->texture_count++;
+}
+
+uint32_t model_builder_add_material(ModelBuilder* b, const MaterialDesc* desc) {
+    GROW(b->materials, b->material_count, b->material_capacity, 1);
+    b->materials[b->material_count] = *desc;
+    return b->material_count++;
+}
+
+uint32_t model_builder_add_primitive(ModelBuilder* b, const Vertex* vertices, uint32_t vertex_count,
+                                     const uint32_t* indices, uint32_t index_count, uint32_t material) {
+    GROW(b->vertices, b->vertex_count, b->vertex_capacity, vertex_count);
+    GROW(b->indices, b->index_count, b->index_capacity, index_count);
+    GROW(b->primitives, b->primitive_count, b->primitive_capacity, 1);
+
+    Primitive* p = &b->primitives[b->primitive_count];
+    p->first_index = b->index_count;
+    p->index_count = index_count;
+    p->vertex_offset = (int32_t)b->vertex_count;
+    p->material = material;
+    p->bounds_min = vec3(FLT_MAX, FLT_MAX, FLT_MAX);
+    p->bounds_max = vec3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        const float* pos = vertices[i].position;
+        p->bounds_min = vec3(fminf(p->bounds_min.x, pos[0]), fminf(p->bounds_min.y, pos[1]),
+                             fminf(p->bounds_min.z, pos[2]));
+        p->bounds_max = vec3(fmaxf(p->bounds_max.x, pos[0]), fmaxf(p->bounds_max.y, pos[1]),
+                             fmaxf(p->bounds_max.z, pos[2]));
+    }
+
+    memcpy(b->vertices + b->vertex_count, vertices, sizeof(Vertex) * vertex_count);
+    memcpy(b->indices + b->index_count, indices, sizeof(uint32_t) * index_count);
+    b->vertex_count += vertex_count;
+    b->index_count += index_count;
+    return b->primitive_count++;
+}
+
+void model_builder_add_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform) {
+    GROW(b->draws, b->draw_count, b->draw_capacity, 1);
+    b->draws[b->draw_count++] = (ModelDraw){.transform = transform, .primitive = primitive};
+}
+
+/* ---------------------------------------------------------------------------
+ * Upload
+ * ------------------------------------------------------------------------- */
+
+static void compute_bounds(Model* m) {
+    m->bounds_min = vec3(FLT_MAX, FLT_MAX, FLT_MAX);
+    m->bounds_max = vec3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+    for (uint32_t d = 0; d < m->draw_count; ++d) {
+        const Primitive* p = &m->primitives[m->draws[d].primitive];
+        /* Transform the 8 corners of the primitive's box into model space. */
+        for (int c = 0; c < 8; ++c) {
+            Vec4 corner = {c & 1 ? p->bounds_max.x : p->bounds_min.x, c & 2 ? p->bounds_max.y : p->bounds_min.y,
+                           c & 4 ? p->bounds_max.z : p->bounds_min.z, 1.0f};
+            Vec4 w = mat4_mul_vec4(m->draws[d].transform, corner);
+            m->bounds_min = vec3(fminf(m->bounds_min.x, w.x), fminf(m->bounds_min.y, w.y), fminf(m->bounds_min.z, w.z));
+            m->bounds_max = vec3(fmaxf(m->bounds_max.x, w.x), fmaxf(m->bounds_max.y, w.y), fmaxf(m->bounds_max.z, w.z));
+        }
+    }
+    if (m->draw_count == 0) m->bounds_min = m->bounds_max = vec3(0.0f, 0.0f, 0.0f);
+}
+
+static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    m->material_count = b->material_count;
+    if (m->material_count == 0) return;
+    m->materials = calloc(m->material_count, sizeof(Material));
+
+    /* All MaterialData live in one buffer; each slot must start at a multiple
+     * of minUniformBufferOffsetAlignment. */
+    VkDeviceSize align = ctx->properties.limits.minUniformBufferOffsetAlignment;
+    VkDeviceSize stride = (sizeof(MaterialData) + align - 1) & ~(align - 1);
+    gpu_buffer_create(ctx, stride * m->material_count, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &m->material_buffer);
+
+    VkDescriptorPoolSize sizes[2] = {
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = m->material_count},
+        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = m->material_count},
+    };
+    VkDescriptorPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = m->material_count,
+        .poolSizeCount = 2,
+        .pPoolSizes = sizes,
+    };
+    VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &m->descriptor_pool));
+
+    for (uint32_t i = 0; i < m->material_count; ++i) {
+        const MaterialDesc* desc = &b->materials[i];
+        Material* mat = &m->materials[i];
+        mat->alpha_mode = desc->alpha_mode;
+        mat->double_sided = desc->double_sided;
+
+        MaterialData data = {
+            .base_color_factor = desc->base_color_factor,
+            .params = {desc->alpha_mode == ALPHA_MODE_MASK ? desc->alpha_cutoff : 0.0f, 0.0f, 0.0f, 0.0f},
+        };
+        memcpy((char*)m->material_buffer.mapped + stride * i, &data, sizeof(data));
+
+        VkDescriptorSetAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = m->descriptor_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &r->material_set_layout,
+        };
+        VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &mat->set));
+
+        bool has_texture = desc->base_color_texture >= 0 && (uint32_t)desc->base_color_texture < m->texture_count;
+        const Texture* tex = has_texture ? &m->textures[desc->base_color_texture] : &r->white_texture;
+        VkDescriptorImageInfo image_info = {
+            .sampler = renderer_get_sampler(r, desc->wrap_u, desc->wrap_v),
+            .imageView = tex->image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkDescriptorBufferInfo buffer_info = {
+            .buffer = m->material_buffer.handle,
+            .offset = stride * i,
+            .range = sizeof(MaterialData),
+        };
+        VkWriteDescriptorSet writes[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = mat->set,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &image_info,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = mat->set,
+                .dstBinding = 1,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .pBufferInfo = &buffer_info,
+            },
+        };
+        vkUpdateDescriptorSets(ctx->device, 2, writes, 0, NULL);
+    }
+}
+
+void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
+    GpuContext* ctx = &r->ctx;
+    memset(out, 0, sizeof(*out));
+
+    /* Every primitive needs a valid material; add a default one if needed. */
+    for (uint32_t i = 0; i < b->primitive_count; ++i) {
+        if (b->primitives[i].material >= b->material_count) {
+            MaterialDesc def = material_desc_default();
+            uint32_t def_index = model_builder_add_material(b, &def);
+            for (uint32_t j = i; j < b->primitive_count; ++j) {
+                if (b->primitives[j].material >= def_index) b->primitives[j].material = def_index;
+            }
+            break;
+        }
+    }
+
+    if (b->vertex_count > 0 && b->index_count > 0) {
+        gpu_buffer_create_device_local(ctx, b->vertices, sizeof(Vertex) * b->vertex_count,
+                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &out->vertex_buffer);
+        gpu_buffer_create_device_local(ctx, b->indices, sizeof(uint32_t) * b->index_count,
+                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &out->index_buffer);
+    }
+
+    /* Hand the arrays over to the model instead of copying them. */
+    out->primitives = b->primitives;
+    out->primitive_count = b->primitive_count;
+    out->draws = b->draws;
+    out->draw_count = b->draw_count;
+    out->textures = b->textures;
+    out->texture_count = b->texture_count;
+    b->primitives = NULL;
+    b->draws = NULL;
+    b->textures = NULL;
+    b->primitive_count = b->draw_count = b->texture_count = 0;
+    b->primitive_capacity = b->draw_capacity = b->texture_capacity = 0;
+
+    create_materials(out, b, r);
+    compute_bounds(out);
+}
+
+void model_destroy(Renderer* r, Model* m) {
+    GpuContext* ctx = &r->ctx;
+    if (m->vertex_buffer.handle) gpu_buffer_destroy(ctx, &m->vertex_buffer);
+    if (m->index_buffer.handle) gpu_buffer_destroy(ctx, &m->index_buffer);
+    if (m->material_buffer.handle) gpu_buffer_destroy(ctx, &m->material_buffer);
+    if (m->descriptor_pool) vkDestroyDescriptorPool(ctx->device, m->descriptor_pool, NULL);
+    for (uint32_t i = 0; i < m->texture_count; ++i) texture_destroy(ctx, &m->textures[i]);
+    free(m->textures);
+    free(m->materials);
+    free(m->primitives);
+    free(m->draws);
+    memset(m, 0, sizeof(*m));
+}

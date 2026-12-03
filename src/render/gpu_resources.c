@@ -69,18 +69,19 @@ void gpu_buffer_create_device_local(GpuContext* ctx, const void* data, VkDeviceS
     gpu_buffer_destroy(ctx, &staging);
 }
 
-void gpu_image_create(GpuContext* ctx, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,
-                      VkImageAspectFlags aspect, GpuImage* out) {
+void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
+                      VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
     memset(out, 0, sizeof(*out));
     out->format = format;
     out->extent = extent;
+    out->mip_levels = mip_levels;
 
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = format,
         .extent = {extent.width, extent.height, 1},
-        .mipLevels = 1,
+        .mipLevels = mip_levels,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -105,7 +106,7 @@ void gpu_image_create(GpuContext* ctx, VkExtent2D extent, VkFormat format, VkIma
         .image = out->handle,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = format,
-        .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1},
+        .subresourceRange = {.aspectMask = aspect, .levelCount = mip_levels, .layerCount = 1},
     };
     VK_CHECK(vkCreateImageView(ctx->device, &view_info, NULL, &out->view));
 }

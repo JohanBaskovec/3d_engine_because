@@ -26,6 +26,7 @@ typedef struct GpuContext {
     VkCommandPool immediate_pool;
 
     bool validation_enabled;
+    float max_anisotropy; /* 0 if anisotropic filtering is unsupported */
 } GpuContext;
 
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);

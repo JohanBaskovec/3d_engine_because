@@ -2,8 +2,14 @@
 
 A small 3D engine written in C11 on top of Vulkan 1.3, built for fun and learning.
 
-Current state: it opens a window and renders a spinning cube lit by one directional light,
-with Blinn-Phong shading and a depth buffer.
+Current state:
+
+- Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, base-color textures and
+  factors, alpha masking and blending, and double-sided materials
+- Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
+- Free-flying camera
+- One directional light with Blinn-Phong shading, plus a depth buffer
+- A built-in demo scene (a checkered floor and spinning textured cubes) for when no model is given
 
 ## Building
 
@@ -36,8 +42,21 @@ Then:
 ```bash
 cmake -S . -B build
 cmake --build build
-./build/engine
+./build/engine                       # demo scene
 ```
+
+To try real models, fetch some from the Khronos sample-asset repository (they are saved to
+`assets/models/`, which git ignores):
+
+```bash
+./tools/fetch_sample_models.sh            # small models
+./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
+./build/engine assets/models/DamagedHelmet.glb
+./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8
+```
+
+When a model is loaded, the camera starts out framing the whole thing, and movement speed
+and clip planes are scaled to its size.
 
 The default build type is `Debug`, which turns on Vulkan validation layers. For an optimized
 build use `-DCMAKE_BUILD_TYPE=Release`.
@@ -49,25 +68,64 @@ build use `-DCMAKE_BUILD_TYPE=Release`.
 | `--validation`    | Enable validation layers (default in Debug builds)   |
 | `--no-validation` | Disable them                                         |
 | `--frames N`      | Exit after N frames (handy for smoke tests)          |
+| `--camera X,Y,Z,YAW,PITCH` | Start the camera here (degrees; yaw 0 looks down −Z) |
 
-Press `Esc` to quit.
+### Controls
+
+| Input                  | Action                      |
+|------------------------|-----------------------------|
+| Hold right mouse       | Look around                 |
+| W / A / S / D          | Move forward / left / back / right |
+| Space or E / Ctrl or Q | Move up / down              |
+| Shift                  | Move 4× faster              |
+| Mouse wheel            | Change movement speed (shown in the title bar) |
+| Esc                    | Quit                        |
 
 ## Layout
 
 ```
 shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/
-src/main.c          The "game": sets up a camera and a light, and spins a cube
+src/main.c          The "game": command line, demo scene or model, main loop
 src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O
 src/math/vmath.h    Header-only vectors and matrices
-src/platform/       Window and input (GLFW)
+src/platform/       Window, keyboard and mouse input (GLFW)
+src/scene/
+  fly_camera        Free-flying camera controller
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
   swapchain         Swapchain images and depth buffer, recreated on resize
   pipeline          Graphics pipeline builder (dynamic rendering, no render passes)
-  mesh              Vertex format, GPU meshes, cube geometry
-  renderer          Frame loop: frames in flight, synchronization, draw calls
+  texture           Texture upload, GPU mipmap generation, procedural textures
+  model             Vertex format, materials, Model and ModelBuilder
+  geometry          Procedural shapes (cube, plane)
+  gltf_loader       glTF 2.0 -> Model, via cgltf
+  renderer          Frame loop, synchronization, samplers, draw calls
+third_party/        cgltf and stb_image (single-header libraries)
+tools/              Helper scripts
 ```
+
+## How models work
+
+Everything the renderer draws is a `Model`:
+
+- **One vertex buffer and one index buffer** for all of the model's geometry.
+- **Primitives**: ranges of the index buffer, each drawn with one material.
+- **Draws**: a primitive plus a transform. A glTF node that uses a mesh becomes one draw per
+  primitive of that mesh, with the node's world transform baked in.
+- **Materials**: a descriptor set (set 1) holding the base-color texture and a small uniform
+  buffer (color factor, alpha cutoff), plus the alpha mode and double-sidedness. Cull mode and
+  front face are dynamic state, so one pipeline handles both single- and double-sided materials,
+  and mirrored transforms too.
+- **Textures** owned by the model.
+
+Models are put together on the CPU with a `ModelBuilder` (`add_texture`, `add_material`,
+`add_primitive`, `add_draw`), then uploaded in one go with `model_builder_finish`. The glTF
+loader and the procedural shapes both go through the builder.
+
+`renderer_draw_model(r, model, transform)` draws opaque and alpha-masked primitives first,
+then the alpha-blended ones with depth writes turned off. Blended primitives aren't sorted yet,
+so overlapping transparent surfaces can come out in the wrong order.
 
 ## Conventions
 
@@ -92,9 +150,12 @@ src/render/
 
 ## Ideas for next steps
 
-- Free-fly camera (WASD + mouse) and a proper input module
-- Textures: image upload, samplers, mipmaps
-- OBJ or glTF model loading
+- PBR shading: normal, metallic-roughness, occlusion and emissive maps (the glTF loader
+  currently reads only base color)
+- Sorting transparent draws back to front
+- Frustum culling (each primitive already stores its bounding box)
+- Loading textures in parallel, or compressed textures (KTX2/Basis)
+- glTF animation and skinning
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Multiple lights, shadow mapping
 - A scene/entity system

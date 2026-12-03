@@ -55,22 +55,33 @@ add_custom_target(shaders DEPENDS ${SPIRV_OUTPUTS})
 # ---------------------------------------------------------------------------
 # Engine executable
 # ---------------------------------------------------------------------------
+# Vendored single-header libraries, built without our warning flags.
+add_library(third_party STATIC third_party/third_party.c)
+target_include_directories(third_party SYSTEM PUBLIC third_party)
+if(UNIX)
+    target_link_libraries(third_party PUBLIC m)
+endif()
+
 add_executable(engine
     src/main.c
     src/core/log.c
     src/core/file.c
     src/platform/window.c
+    src/scene/fly_camera.c
     src/render/gpu_context.c
     src/render/gpu_resources.c
     src/render/swapchain.c
     src/render/pipeline.c
-    src/render/mesh.c
+    src/render/texture.c
+    src/render/model.c
+    src/render/geometry.c
+    src/render/gltf_loader.c
     src/render/renderer.c
 )
 add_dependencies(engine shaders)
 
 target_include_directories(engine PRIVATE src)
-target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw)
+target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw third_party)
 if(UNIX)
     target_link_libraries(engine PRIVATE m)
 endif()

@@ -4,9 +4,10 @@
 #include "math/vmath.h"
 #include "platform/window.h"
 #include "render/gpu_context.h"
-#include "render/mesh.h"
+#include "render/model.h"
 #include "render/pipeline.h"
 #include "render/swapchain.h"
+#include "render/texture.h"
 
 /* How many frames the CPU may record ahead of the GPU. */
 #define FRAMES_IN_FLIGHT 2
@@ -47,6 +48,10 @@ typedef struct FrameData {
     VkDescriptorSet scene_set;
 } FrameData;
 
+/* Samplers are cached per (wrap_u, wrap_v) pair. The first three
+ * VkSamplerAddressMode values (repeat, mirrored repeat, clamp to edge) are 0..2. */
+#define SAMPLER_WRAP_MODES 3
+
 typedef struct Renderer {
     Window* window;
     GpuContext ctx;
@@ -57,20 +62,28 @@ typedef struct Renderer {
     uint32_t image_index;  /* which swapchain image is being rendered to */
     bool frame_active;
 
-    VkDescriptorSetLayout scene_set_layout;
+    VkDescriptorSetLayout scene_set_layout;    /* set 0: per frame */
+    VkDescriptorSetLayout material_set_layout; /* set 1: per material */
     VkDescriptorPool descriptor_pool;
-    Pipeline mesh_pipeline;
+    Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
+    Pipeline blend_pipeline;  /* alpha-blended materials */
+
+    VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
+    Texture white_texture; /* bound when a material has no texture */
 } Renderer;
 
 void renderer_init(Renderer* r, Window* window, bool enable_validation);
 void renderer_shutdown(Renderer* r);
 
 float renderer_aspect_ratio(const Renderer* r);
+VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
 
 /* Returns false if no frame can be drawn right now (e.g. minimised window);
  * in that case skip drawing and renderer_end_frame. */
 bool renderer_begin_frame(Renderer* r, const Camera* camera, const DirectionalLight* light);
-void renderer_draw_mesh(Renderer* r, const Mesh* mesh, Mat4 model);
+/* Draws every primitive of the model, placed by `transform`. Opaque parts are
+ * drawn first, then blended ones. */
+void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform);
 void renderer_end_frame(Renderer* r);
 
 #endif

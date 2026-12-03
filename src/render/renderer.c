@@ -55,6 +55,29 @@ static void create_frames(Renderer* r) {
 static void create_descriptors(Renderer* r) {
     GpuContext* ctx = &r->ctx;
 
+    /* Set 1: one per material. Binding 0 = base colour texture, binding 1 = MaterialData. */
+    VkDescriptorSetLayoutBinding material_bindings[2] = {
+        {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+    };
+    VkDescriptorSetLayoutCreateInfo material_layout_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2,
+        .pBindings = material_bindings,
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
+
+    /* Set 0: per-frame scene data. */
     VkDescriptorSetLayoutBinding binding = {
         .binding = 0,
         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -113,22 +136,57 @@ static void create_pipelines(Renderer* r) {
         .offset = 0,
         .size = sizeof(MeshPushConstants),
     };
+    VkDescriptorSetLayout set_layouts[2] = {r->scene_set_layout, r->material_set_layout};
     PipelineDesc desc = {
         .vertex_shader_path = SHADER_DIR "/mesh.vert.spv",
         .fragment_shader_path = SHADER_DIR "/mesh.frag.spv",
         .vertex_bindings = &k_vertex_binding,
         .vertex_binding_count = 1,
         .vertex_attributes = k_vertex_attributes,
-        .vertex_attribute_count = 3,
-        .set_layouts = &r->scene_set_layout,
-        .set_layout_count = 1,
+        .vertex_attribute_count = VERTEX_ATTRIBUTE_COUNT,
+        .set_layouts = set_layouts,
+        .set_layout_count = 2,
         .push_constant_ranges = &push_range,
         .push_constant_range_count = 1,
         .color_format = r->swapchain.format,
         .depth_format = r->swapchain.depth.format,
-        .cull_mode = VK_CULL_MODE_BACK_BIT,
+        .depth_write = true,
+        .alpha_blend = false,
     };
-    pipeline_create(&r->ctx, &desc, &r->mesh_pipeline);
+    pipeline_create(&r->ctx, &desc, &r->opaque_pipeline);
+
+    /* Transparent surfaces test against depth but don't write it, so things
+     * behind them still get drawn. (We don't sort them back to front yet.) */
+    desc.depth_write = false;
+    desc.alpha_blend = true;
+    pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
+}
+
+static void destroy_pipelines(Renderer* r) {
+    pipeline_destroy(&r->ctx, &r->opaque_pipeline);
+    pipeline_destroy(&r->ctx, &r->blend_pipeline);
+}
+
+VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v) {
+    if ((uint32_t)wrap_u >= SAMPLER_WRAP_MODES) wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if ((uint32_t)wrap_v >= SAMPLER_WRAP_MODES) wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkSampler* slot = &r->samplers[wrap_u][wrap_v];
+    if (!*slot) {
+        VkSamplerCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_LINEAR,
+            .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+            .addressModeU = wrap_u,
+            .addressModeV = wrap_v,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .anisotropyEnable = r->ctx.max_anisotropy > 0.0f,
+            .maxAnisotropy = r->ctx.max_anisotropy > 16.0f ? 16.0f : r->ctx.max_anisotropy,
+            .maxLod = VK_LOD_CLAMP_NONE,
+        };
+        VK_CHECK(vkCreateSampler(r->ctx.device, &info, NULL, slot));
+    }
+    return *slot;
 }
 
 static void recreate_swapchain(Renderer* r) {
@@ -143,7 +201,7 @@ static void recreate_swapchain(Renderer* r) {
     r->window->resized = false;
 
     if (r->swapchain.format != old.format) {
-        pipeline_destroy(&r->ctx, &r->mesh_pipeline);
+        destroy_pipelines(r);
         create_pipelines(r);
     }
 }
@@ -156,6 +214,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_frames(r);
     create_descriptors(r);
     create_pipelines(r);
+    texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
 }
@@ -164,9 +223,16 @@ void renderer_shutdown(Renderer* r) {
     GpuContext* ctx = &r->ctx;
     vkDeviceWaitIdle(ctx->device);
 
-    pipeline_destroy(ctx, &r->mesh_pipeline);
+    destroy_pipelines(r);
+    texture_destroy(ctx, &r->white_texture);
+    for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
+        for (uint32_t v = 0; v < SAMPLER_WRAP_MODES; ++v) {
+            if (r->samplers[u][v]) vkDestroySampler(ctx->device, r->samplers[u][v], NULL);
+        }
+    }
     vkDestroyDescriptorPool(ctx->device, r->descriptor_pool, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, r->scene_set_layout, NULL);
+    vkDestroyDescriptorSetLayout(ctx->device, r->material_set_layout, NULL);
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
         FrameData* f = &r->frames[i];
         gpu_buffer_destroy(ctx, &f->scene_buffer);
@@ -312,25 +378,65 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const DirectionalLi
     vkCmdSetViewport(f->cmd, 0, 1, &viewport);
     vkCmdSetScissor(f->cmd, 0, 1, &scissor);
 
-    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->mesh_pipeline.handle);
-    vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->mesh_pipeline.layout, 0, 1,
+    /* Both pipelines have compatible layouts, so set 0 stays bound when switching. */
+    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->opaque_pipeline.handle);
+    vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->opaque_pipeline.layout, 0, 1,
                             &f->scene_set, 0, NULL);
 
     r->frame_active = true;
     return true;
 }
 
-void renderer_draw_mesh(Renderer* r, const Mesh* mesh, Mat4 model) {
-    if (!r->frame_active) return;
-    FrameData* f = &r->frames[r->frame_index];
+static float mat4_determinant3(Mat4 m) {
+    Vec3 r0 = {MAT4_AT(m, 0, 0), MAT4_AT(m, 0, 1), MAT4_AT(m, 0, 2)};
+    Vec3 r1 = {MAT4_AT(m, 1, 0), MAT4_AT(m, 1, 1), MAT4_AT(m, 1, 2)};
+    Vec3 r2 = {MAT4_AT(m, 2, 0), MAT4_AT(m, 2, 1), MAT4_AT(m, 2, 2)};
+    return vec3_dot(r0, vec3_cross(r1, r2));
+}
 
-    MeshPushConstants pc = {.model = model, .normal_matrix = mat4_normal_matrix(model)};
-    vkCmdPushConstants(f->cmd, r->mesh_pipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+static void draw_model_pass(Renderer* r, const Model* model, Mat4 transform, bool blended) {
+    VkCommandBuffer cmd = r->frames[r->frame_index].cmd;
+    const Pipeline* pipeline = blended ? &r->blend_pipeline : &r->opaque_pipeline;
+    bool pipeline_bound = false;
+    uint32_t bound_material = UINT32_MAX;
+
+    for (uint32_t i = 0; i < model->draw_count; ++i) {
+        const ModelDraw* draw = &model->draws[i];
+        const Primitive* prim = &model->primitives[draw->primitive];
+        const Material* mat = &model->materials[prim->material];
+        if ((mat->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
+
+        if (!pipeline_bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
+            pipeline_bound = true;
+        }
+        if (prim->material != bound_material) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1, &mat->set, 0,
+                                    NULL);
+            vkCmdSetCullMode(cmd, mat->double_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+            bound_material = prim->material;
+        }
+
+        Mat4 world = mat4_mul(transform, draw->transform);
+        /* A mirroring transform (negative determinant) flips triangle winding. */
+        vkCmdSetFrontFace(cmd, mat4_determinant3(world) < 0.0f ? VK_FRONT_FACE_CLOCKWISE
+                                                               : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+        MeshPushConstants pc = {.model = world, .normal_matrix = mat4_normal_matrix(world)};
+        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+        vkCmdDrawIndexed(cmd, prim->index_count, 1, prim->first_index, prim->vertex_offset, 0);
+    }
+}
+
+void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform) {
+    if (!r->frame_active || model->draw_count == 0 || !model->vertex_buffer.handle) return;
+    VkCommandBuffer cmd = r->frames[r->frame_index].cmd;
 
     VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(f->cmd, 0, 1, &mesh->vertex_buffer.handle, &offset);
-    vkCmdBindIndexBuffer(f->cmd, mesh->index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(f->cmd, mesh->index_count, 1, 0, 0, 0);
+    vkCmdBindVertexBuffers(cmd, 0, 1, &model->vertex_buffer.handle, &offset);
+    vkCmdBindIndexBuffer(cmd, model->index_buffer.handle, 0, VK_INDEX_TYPE_UINT32);
+
+    draw_model_pass(r, model, transform, false);
+    draw_model_pass(r, model, transform, true);
 }
 
 void renderer_end_frame(Renderer* r) {

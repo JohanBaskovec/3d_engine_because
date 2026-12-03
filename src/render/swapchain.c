@@ -110,7 +110,7 @@ void swapchain_create(Swapchain* sc, GpuContext* ctx, const Window* window, VkSw
         VK_CHECK(vkCreateSemaphore(ctx->device, &sem_info, NULL, &sc->render_finished[i]));
     }
 
-    gpu_image_create(ctx, sc->extent, choose_depth_format(ctx), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+    gpu_image_create(ctx, sc->extent, 1, choose_depth_format(ctx), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                      VK_IMAGE_ASPECT_DEPTH_BIT, &sc->depth);
 }
 

@@ -16,6 +16,7 @@ typedef struct GpuImage {
     VkImageView view;
     VkFormat format;
     VkExtent2D extent;
+    uint32_t mip_levels;
 } GpuImage;
 
 uint32_t gpu_find_memory_type(const GpuContext* ctx, uint32_t type_bits, VkMemoryPropertyFlags properties);
@@ -29,8 +30,8 @@ void gpu_buffer_destroy(GpuContext* ctx, GpuBuffer* buffer);
 void gpu_buffer_create_device_local(GpuContext* ctx, const void* data, VkDeviceSize size,
                                     VkBufferUsageFlags usage, GpuBuffer* out);
 
-void gpu_image_create(GpuContext* ctx, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,
-                      VkImageAspectFlags aspect, GpuImage* out);
+void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
+                      VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out);
 void gpu_image_destroy(GpuContext* ctx, GpuImage* image);
 
 #endif

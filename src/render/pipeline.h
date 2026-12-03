@@ -24,10 +24,13 @@ typedef struct PipelineDesc {
 
     VkFormat color_format;
     VkFormat depth_format; /* VK_FORMAT_UNDEFINED for no depth */
-    VkCullModeFlags cull_mode;
+    bool depth_write;
+    bool alpha_blend;      /* standard "over" blending: src * a + dst * (1 - a) */
 } PipelineDesc;
 
-/* Viewport and scissor are dynamic state, so a pipeline survives window resizes. */
+/* Dynamic state, set while recording: viewport and scissor (so pipelines
+ * survive window resizes), cull mode and front face (so one pipeline serves
+ * single- and double-sided materials and mirrored transforms). */
 void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out);
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline);
 

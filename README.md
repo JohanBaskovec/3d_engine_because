@@ -12,7 +12,9 @@ Current state:
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
   diffuse light and roughness-dependent reflections from every direction
-- A directional sun and tone mapping
+- A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
+  alpha-masked materials cast cut-out shadows)
+- Tone mapping
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, and a grid of
   spheres showing how metallic and roughness change a material
 
@@ -58,7 +60,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
 ./tools/fetch_sample_models.sh --hdri     # also HDR environments (~45 MB)
 ./build/engine assets/models/DamagedHelmet.glb
-./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8
+./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15
 ./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
 ```
 
@@ -85,6 +87,9 @@ build use `-DCMAKE_BUILD_TYPE=Release`.
 | `--exposure X`    | Brightness multiplier before tone mapping (default 1) |
 | `--sun-intensity X` | Directional sun strength (default 3.5, or 0 with `--env`) |
 | `--env-intensity X` | Environment light strength (default 1)           |
+| `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
+| `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
+| `--show-cascades` | Tint each shadow cascade (debug view)                |
 
 ### Controls
 
@@ -114,6 +119,7 @@ src/render/
   pipeline          Graphics pipeline builder (dynamic rendering, no render passes)
   texture           Texture upload, GPU mipmap generation, procedural textures
   environment       HDR panorama loading, compute-shader baking of the lighting maps
+  shadows           Cascade fitting, shadow map resources and the shadow pass
   model             Vertex format, materials, Model and ModelBuilder
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
@@ -161,13 +167,18 @@ so overlapping transparent surfaces can come out in the wrong order.
 
 1. Wait on the frame's fence, so the GPU is done with this frame's command buffer and uniform buffer.
 2. Acquire a swapchain image. If the swapchain is out of date, recreate it and skip this frame.
-3. Write per-frame `SceneData` (camera, light) into a persistently mapped uniform buffer.
-4. Record commands: barriers to move images into attachment layouts, `vkCmdBeginRendering`,
-   bind set 0 (scene data and environment maps), draw the skybox as one full-screen
-   triangle, then one push constant and indexed draw per primitive.
-5. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
+3. `renderer_draw_model` calls only queue the model and its transform: the shadow pass needs
+   every caster before the main pass can start.
+4. In `renderer_end_frame`, fit the shadow cascades to the view and the queued models, and
+   write per-frame `SceneData` (camera, lights, cascades) into a persistently mapped uniform
+   buffer.
+5. Record commands: the shadow pass (one depth-only render per cascade), then the main pass:
+   barriers to move images into attachment layouts, `vkCmdBeginRendering`, bind set 0 (scene
+   data, environment maps, shadow map), draw the skybox as one full-screen triangle, then every
+   opaque primitive and finally every blended one, each with one push constant and indexed draw.
+6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence.
-6. Present.
+7. Present.
 
 ## How shading works
 
@@ -180,7 +191,7 @@ so overlapping transparent surfaces can come out in the wrong order.
   come from the glTF file, or `geometry_compute_tangents` generates them. The normal map then
   tilts the normal within that frame.
 - **Sun**: Lambert diffuse plus a Cook-Torrance specular term (GGX distribution,
-  height-correlated Smith visibility, Schlick Fresnel).
+  height-correlated Smith visibility, Schlick Fresnel), times the shadow factor.
 - **Environment** (image-based lighting): diffuse light is looked up in the irradiance map by
   the surface normal. Reflections are looked up in the prefiltered map along the reflected
   view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
@@ -189,7 +200,7 @@ so overlapping transparent surfaces can come out in the wrong order.
   the Khronos PBR Neutral curve, then written to the sRGB swapchain.
 
 Lighting is set with a `Lighting` struct (sun direction, color and intensity; environment
-intensity; exposure), which is passed to `renderer_begin_frame`.
+intensity; exposure; shadow distance), which is passed to `renderer_begin_frame`.
 
 ## How image-based lighting works
 
@@ -211,23 +222,48 @@ a second, even on a software renderer):
 Panoramas are 32-bit float `.hdr` files. They are converted to 16-bit floats before upload
 because Vulkan doesn't guarantee filtering for 32-bit float images. The brightest pixel is
 taken to be the sun. With `--env`, the directional sun points there but is off by default,
-because the panorama already contains its light. It will matter once there are shadows.
+because the panorama already contains its light. Add it with `--sun-intensity N` to get
+shadows. The Khronos panoramas have clipped suns that carry almost none of the real sun's
+energy, so extracting the sun from them wouldn't give a usable light.
 
 The procedural sky has no sun disk in it. The skybox shader draws the disk where the
 directional light comes from, so the sun's light isn't counted twice.
 
 Known approximations: blended surfaces are tone mapped one by one before blending (there is no
 HDR render target yet), generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
-used. Nothing blocks the environment light yet (no shadows or ambient occlusion beyond the
-model's own occlusion maps), so enclosed spaces like Sponza look too bright inside.
+used. Shadows only block the sun. Nothing blocks the environment light yet (there's no ambient
+occlusion beyond the model's own occlusion maps), so enclosed spaces like Sponza look too
+bright inside.
+
+## How shadows work
+
+`shadows.c` implements cascaded shadow maps for the sun:
+
+- **Cascades**: the camera's view, up to the shadow distance, is cut into 4 slices (split
+  halfway between even and logarithmic spacing). Each slice gets a 2048² layer of one depth
+  array image, rendered with an orthographic projection looking along the sun. Close
+  shadows get fine detail and distant ones coarser detail.
+- **Stable fitting**: each cascade covers the bounding sphere of its slice, whose size
+  doesn't change as the camera turns, and its position is snapped to whole texels. Without
+  this, shadow edges would shimmer and crawl whenever the camera moves.
+- **Depth range**: each cascade's near plane is pulled back to the edge of the queued models'
+  bounds, so casters between the sun and the slice still land in the map.
+- **Shadow pass**: positions only, no fragment shader, except for alpha-masked materials,
+  which discard their cut-out parts. Primitives whose bounds miss a cascade are culled.
+  Both faces are rendered, with a slope-scaled depth bias. Blended materials cast no shadow.
+- **Lookup** (`mesh.frag`): pick the cascade by view depth, offset the position along the
+  surface normal by about a texel (against "shadow acne"), then take 3×3 hardware-filtered
+  depth comparisons for soft edges. In the last 10% of a cascade the result fades into the
+  next cascade, and past the shadow distance into no shadow, so there are no visible seams.
+
+`--show-cascades` tints the four cascades red, green, blue and yellow.
 
 ## Ideas for next steps
 
-- Shadow mapping for the sun (with `--env`, from the panorama's brightest direction)
 - Screen-space ambient occlusion, so the environment light doesn't leak indoors
+- Frustum culling for the main pass (the shadow pass already culls per cascade)
 - An HDR render target with post-processing (bloom, proper blending before tone mapping)
 - Sorting transparent draws back to front
-- Frustum culling (each primitive already stores its bounding box)
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - glTF animation and skinning
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)

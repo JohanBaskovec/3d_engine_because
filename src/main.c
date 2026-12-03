@@ -21,6 +21,10 @@ typedef struct Options {
     float exposure;
     float sun_intensity;    /* < 0 = default (3.5 with the sky, 0 with an HDR) */
     float env_intensity;
+    float shadow_distance;  /* < 0 = default (fits the scene) */
+    bool show_cascades;
+    bool has_sun;           /* --sun given */
+    Vec3 sun_direction;
 } Options;
 
 static void print_usage(const char* exe) {
@@ -36,6 +40,10 @@ static void print_usage(const char* exe) {
            "  --sun-intensity X strength of the directional sun (default 3.5; 0 with --env,\n"
            "                    since the panorama has its own sun)\n"
            "  --env-intensity X strength of the environment light (default 1)\n"
+           "  --shadow-distance X  how far from the camera the sun casts shadows\n"
+           "                    (default: fitted to the scene; 0 = no shadows)\n"
+           "  --show-cascades   tint each shadow cascade (debug view)\n"
+           "  --sun X,Y,Z       direction towards the sun\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, Esc to quit.\n",
@@ -52,6 +60,7 @@ static Options parse_options(int argc, char** argv) {
         .exposure = 1.0f,
         .sun_intensity = -1.0f,
         .env_intensity = 1.0f,
+        .shadow_distance = -1.0f,
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--validation") == 0) {
@@ -75,6 +84,17 @@ static Options parse_options(int argc, char** argv) {
             opts.sun_intensity = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--env-intensity") == 0 && i + 1 < argc) {
             opts.env_intensity = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--shadow-distance") == 0 && i + 1 < argc) {
+            opts.shadow_distance = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--show-cascades") == 0) {
+            opts.show_cascades = true;
+        } else if (strcmp(argv[i], "--sun") == 0 && i + 1 < argc) {
+            Vec3* d = &opts.sun_direction;
+            if (sscanf(argv[++i], "%f,%f,%f", &d->x, &d->y, &d->z) != 3 || vec3_length(*d) == 0.0f) {
+                fprintf(stderr, "--sun expects X,Y,Z (not all zero)\n");
+                exit(EXIT_FAILURE);
+            }
+            opts.has_sun = true;
         } else if (argv[i][0] != '-' && !opts.model_path) {
             opts.model_path = argv[i];
         } else {
@@ -176,6 +196,11 @@ static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
     model_destroy(r, &scene->spheres);
 }
 
+static float model_radius(const Model* model) {
+    float radius = 0.5f * vec3_length(vec3_sub(model->bounds_max, model->bounds_min));
+    return radius > 0.0f ? radius : 1.0f;
+}
+
 /* Places the camera so the whole model is in view, and scales speed and
  * clip planes to its size (models range from millimetres to kilometres). */
 static void frame_model(FlyCamera* cam, const Model* model) {
@@ -227,7 +252,11 @@ int main(int argc, char** argv) {
         .sun_intensity = 3.5f,
         .environment_intensity = opts.env_intensity,
         .exposure = opts.exposure,
+        /* Shadows reach about as far as the scene is big (the demo floor is 40 m). */
+        .shadow_distance = has_model ? 3.0f * model_radius(&model) : 30.0f,
     };
+    if (opts.shadow_distance >= 0.0f) lighting.shadow_distance = opts.shadow_distance;
+    renderer.show_cascades = opts.show_cascades;
     if (opts.env_path && !renderer_load_environment(&renderer, opts.env_path)) {
         LOG_WARN("Keeping the procedural sky");
     } else if (opts.env_path) {
@@ -238,6 +267,11 @@ int main(int argc, char** argv) {
         lighting.sun_intensity = 0.0f;
         LOG_INFO("Brightest direction: (%.2f, %.2f, %.2f)", lighting.sun_direction.x, lighting.sun_direction.y,
                  lighting.sun_direction.z);
+    }
+    if (opts.has_sun) {
+        lighting.sun_direction = opts.sun_direction;
+        /* The procedural sky's glow follows the sun. */
+        if (!opts.env_path) renderer_set_sky_environment(&renderer, opts.sun_direction);
     }
     if (opts.sun_intensity >= 0.0f) lighting.sun_intensity = opts.sun_intensity;
 

@@ -106,7 +106,7 @@ static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels
     VkImageViewCreateInfo view_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = out->handle,
-        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
         .format = format,
         .subresourceRange = {.aspectMask = aspect, .levelCount = mip_levels, .layerCount = layers},
     };
@@ -116,6 +116,11 @@ static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels
 void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
                       VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
     image_create(ctx, extent, mip_levels, 1, false, format, usage, aspect, out);
+}
+
+void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t layers, VkFormat format,
+                            VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
+    image_create(ctx, extent, 1, layers, false, format, usage, aspect, out);
 }
 
 void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, VkFormat format,

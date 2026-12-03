@@ -128,6 +128,20 @@ static inline Mat4 mat4_perspective(float fovy_radians, float aspect, float near
     return r;
 }
 
+/* Orthographic projection of the view-space box [left, right] x [bottom, top]
+ * x [-near_z, -far_z] (the camera looks down -Z) to Vulkan clip space, with Y
+ * flipped like mat4_perspective so winding stays the same. */
+static inline Mat4 mat4_ortho(float left, float right, float bottom, float top, float near_z, float far_z) {
+    Mat4 r = mat4_identity();
+    MAT4_AT(r, 0, 0) = 2.0f / (right - left);
+    MAT4_AT(r, 0, 3) = -(right + left) / (right - left);
+    MAT4_AT(r, 1, 1) = -2.0f / (top - bottom);
+    MAT4_AT(r, 1, 3) = (top + bottom) / (top - bottom);
+    MAT4_AT(r, 2, 2) = -1.0f / (far_z - near_z);
+    MAT4_AT(r, 2, 3) = -near_z / (far_z - near_z);
+    return r;
+}
+
 /* View matrix for a camera at `eye` looking at `target`. */
 static inline Mat4 mat4_look_at(Vec3 eye, Vec3 target, Vec3 up) {
     Vec3 f = vec3_normalize(vec3_sub(target, eye));

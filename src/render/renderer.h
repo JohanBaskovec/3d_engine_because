@@ -7,6 +7,7 @@
 #include "render/gpu_context.h"
 #include "render/model.h"
 #include "render/pipeline.h"
+#include "render/shadows.h"
 #include "render/swapchain.h"
 #include "render/texture.h"
 
@@ -22,6 +23,10 @@ typedef struct SceneData {
     Vec4 sun_direction;   /* xyz, towards the sun */
     Vec4 sun_color;       /* rgb, premultiplied by intensity */
     Vec4 environment;     /* x: environment intensity, y: max LOD of the prefiltered map */
+    Mat4 cascade_view_proj[SHADOW_CASCADE_COUNT]; /* world -> shadow map, per cascade */
+    Vec4 cascade_splits;     /* view-space distance where each cascade ends */
+    Vec4 cascade_texel_size; /* world-space size of a shadow map texel, per cascade */
+    Vec4 shadow;             /* x: on, y: 1 / map size, z: cascade blend band, w: tint cascades */
 } SceneData;
 
 typedef struct Camera {
@@ -42,8 +47,17 @@ typedef struct Lighting {
     /* Light from the environment map (see renderer_load_environment):
      * diffuse light and reflections from every direction. */
     float environment_intensity;
-    float exposure; /* overall brightness multiplier before tone mapping */
+    float exposure;
+    /* How far from the camera the sun casts shadows; 0 = no shadows. Shorter
+     * distances give sharper shadows. */
+    float shadow_distance; /* overall brightness multiplier before tone mapping */
 } Lighting;
+
+/* A renderer_draw_model call, recorded at the end of the frame. */
+typedef struct QueuedDraw {
+    const Model* model;
+    Mat4 transform;
+} QueuedDraw;
 
 typedef struct FrameData {
     VkCommandPool command_pool;
@@ -81,6 +95,16 @@ typedef struct Renderer {
 
     GpuImage brdf_lut;       /* image-based lighting lookup table, environment independent */
     Environment environment; /* skybox and the lighting maps baked from it */
+    ShadowMap shadows;       /* sun shadow cascades */
+    bool show_cascades;      /* debug: tint each shadow cascade */
+
+    /* The frame being built: begin_frame stores the view, draw_model queues,
+     * end_frame records everything (shadows need all casters up front). */
+    Camera frame_camera;
+    Lighting frame_lighting;
+    QueuedDraw* queue;
+    uint32_t queue_count;
+    uint32_t queue_capacity;
 } Renderer;
 
 void renderer_init(Renderer* r, Window* window, bool enable_validation);
@@ -97,8 +121,9 @@ bool renderer_load_environment(Renderer* r, const char* hdr_path);
 /* Returns false if no frame can be drawn right now (e.g. minimised window);
  * in that case skip drawing and renderer_end_frame. */
 bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lighting);
-/* Draws every primitive of the model, placed by `transform`. Opaque parts are
- * drawn first, then blended ones. */
+/* Draws every primitive of the model, placed by `transform`. Draws are queued
+ * and recorded by renderer_end_frame (opaque parts of every model first, then
+ * blended ones), so the model must stay alive until then. */
 void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform);
 void renderer_end_frame(Renderer* r);
 

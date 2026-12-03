@@ -36,7 +36,8 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     VK_CHECK(vkCreatePipelineLayout(ctx->device, &layout_info, NULL, &out->layout));
 
     VkShaderModule vert = load_shader_module(ctx, desc->vertex_shader_path);
-    VkShaderModule frag = load_shader_module(ctx, desc->fragment_shader_path);
+    VkShaderModule frag = desc->fragment_shader_path ? load_shader_module(ctx, desc->fragment_shader_path)
+                                                     : VK_NULL_HANDLE;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -76,12 +77,16 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .cullMode = VK_CULL_MODE_BACK_BIT,
         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .lineWidth = 1.0f,
+        .depthBiasEnable = desc->depth_bias_constant != 0.0f || desc->depth_bias_slope != 0.0f,
+        .depthBiasConstantFactor = desc->depth_bias_constant,
+        .depthBiasSlopeFactor = desc->depth_bias_slope,
     };
     VkPipelineMultisampleStateCreateInfo multisample = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
     };
     bool has_depth = desc->depth_format != VK_FORMAT_UNDEFINED;
+    bool has_color = desc->color_format != VK_FORMAT_UNDEFINED;
     VkPipelineDepthStencilStateCreateInfo depth = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = has_depth && desc->depth_test,
@@ -101,7 +106,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     };
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1,
+        .attachmentCount = has_color ? 1u : 0u,
         .pAttachments = &blend_attachment,
     };
     /* Cull mode and front face are core dynamic state since Vulkan 1.3. */
@@ -116,7 +121,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     /* Dynamic rendering: attachment formats replace a VkRenderPass. */
     VkPipelineRenderingCreateInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount = 1,
+        .colorAttachmentCount = has_color ? 1u : 0u,
         .pColorAttachmentFormats = &desc->color_format,
         .depthAttachmentFormat = desc->depth_format,
     };
@@ -124,7 +129,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     VkGraphicsPipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &rendering,
-        .stageCount = 2,
+        .stageCount = frag ? 2u : 1u,
         .pStages = stages,
         .pVertexInputState = &vertex_input,
         .pInputAssemblyState = &input_assembly,
@@ -140,7 +145,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
 
     /* Modules are only needed while the pipeline is being built. */
     vkDestroyShaderModule(ctx->device, vert, NULL);
-    vkDestroyShaderModule(ctx->device, frag, NULL);
+    if (frag) vkDestroyShaderModule(ctx->device, frag, NULL);
 }
 
 void pipeline_create_compute(GpuContext* ctx, const char* shader_path, VkDescriptorSetLayout set_layout,

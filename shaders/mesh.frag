@@ -33,6 +33,53 @@ layout(location = 4) in vec4 v_tangent;
 
 layout(location = 0) out vec4 out_color;
 
+// --- Sun shadows -------------------------------------------------------------
+
+// Fraction of cascade `c`'s shadow map that sees `world_pos` lit. Each tap is
+// a hardware 2x2 depth comparison with bilinear weights; 3x3 taps one texel
+// apart make a smooth 4x4-texel filter.
+float sample_cascade(int c, vec3 world_pos) {
+    vec4 p = scene.cascade_view_proj[c] * vec4(world_pos, 1.0); // orthographic: w = 1
+    vec2 uv = p.xy * 0.5 + 0.5;
+    float depth = min(p.z, 1.0);
+    float texel = scene.shadow.y;
+    float lit = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            lit += texture(shadow_map, vec4(uv + vec2(x, y) * texel, float(c), depth));
+        }
+    }
+    return lit / 9.0;
+}
+
+// How much sunlight reaches `world_pos` (1 = all). `ng` is the geometric
+// normal: looking the shadow up slightly off the surface, by about a texel,
+// avoids "shadow acne" from the surface shadowing itself.
+float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
+    cascade = -1;
+    if (scene.shadow.x == 0.0) return 1.0;
+    float view_depth = -(scene.view * vec4(world_pos, 1.0)).z;
+    int c = 0;
+    while (c < 4 && view_depth > scene.cascade_splits[c]) ++c;
+    if (c == 4) return 1.0; // beyond the shadow distance
+    cascade = c;
+
+    const float normal_offset = 1.5; // in texels
+    float lit = sample_cascade(c, world_pos + ng * scene.cascade_texel_size[c] * normal_offset);
+
+    // Near the far end of a cascade, fade into the next one (or, for the
+    // last, into no shadow) so the change in resolution doesn't show as a seam.
+    float begin = c == 0 ? 0.0 : scene.cascade_splits[c - 1];
+    float t = (view_depth - begin) / (scene.cascade_splits[c] - begin);
+    float band_start = 1.0 - scene.shadow.z;
+    if (t > band_start) {
+        float next = c < 3 ? sample_cascade(c + 1, world_pos + ng * scene.cascade_texel_size[c + 1] * normal_offset)
+                           : 1.0;
+        lit = mix(lit, next, smoothstep(band_start, 1.0, t));
+    }
+    return lit;
+}
+
 // Shading normal: the interpolated vertex normal, perturbed by the normal map.
 vec3 shading_normal() {
     vec3 ng = normalize(v_normal);
@@ -90,7 +137,10 @@ void main() {
 
     vec3 diffuse = (1.0 - F) * diffuse_color / PI;
     vec3 specular = F * D * Vis;
-    vec3 color = (diffuse + specular) * scene.sun_color.rgb * n_dot_l;
+    vec3 ng = normalize(v_normal) * (gl_FrontFacing ? 1.0 : -1.0);
+    int cascade = -1;
+    float shadow = n_dot_l > 0.0 ? sun_shadow(v_world_position, ng, cascade) : 1.0;
+    vec3 color = (diffuse + specular) * scene.sun_color.rgb * n_dot_l * shadow;
 
     // --- Image-based lighting from the environment ------------------------
     // Diffuse: the irradiance map holds, per normal direction, the cosine-
@@ -110,5 +160,11 @@ void main() {
     color += texture(emissive_texture, v_uv).rgb * material.emissive_factor.rgb;
 
     color = tone_map_pbr_neutral(color * scene.camera_position.w);
+
+    // Debug view: tint each cascade (red, green, blue, yellow).
+    if (scene.shadow.w != 0.0 && n_dot_l > 0.0 && cascade >= 0) {
+        const vec3 tints[4] = vec3[4](vec3(1.0, 0.4, 0.4), vec3(0.4, 1.0, 0.4), vec3(0.4, 0.4, 1.0), vec3(1.0, 1.0, 0.4));
+        color *= tints[cascade];
+    }
     out_color = vec4(color, base.a);
 }

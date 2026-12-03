@@ -80,6 +80,7 @@ add_executable(engine
     src/render/geometry.c
     src/render/gltf_loader.c
     src/render/environment.c
+    src/render/shadows.c
     src/render/renderer.c
 )
 add_dependencies(engine shaders)

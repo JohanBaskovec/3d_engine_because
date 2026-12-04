@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/array.h"
 #include "core/log.h"
 #include "render/renderer.h"
 
@@ -270,7 +271,7 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = m->material_count + 1,
-        .poolSizeCount = 3,
+        .poolSizeCount = (uint32_t)ARRAY_COUNT(sizes),
         .pPoolSizes = sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &m->descriptor_pool));

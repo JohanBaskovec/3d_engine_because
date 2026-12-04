@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/array.h"
 #include "core/log.h"
 #include "render/render_pass.h"
 
@@ -156,7 +157,7 @@ static void create_descriptors(Renderer* r) {
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = FRAMES_IN_FLIGHT,
-        .poolSizeCount = 2,
+        .poolSizeCount = (uint32_t)ARRAY_COUNT(pool_sizes),
         .pPoolSizes = pool_sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &r->descriptor_pool));

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/array.h"
 #include "core/log.h"
 #include "render/render_pass.h"
 
@@ -140,7 +141,7 @@ void postfx_create(GpuContext* ctx, PostFx* out) {
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 2 * BLOOM_MAX_MIPS + 4,
-        .poolSizeCount = 3,
+        .poolSizeCount = (uint32_t)ARRAY_COUNT(sizes),
         .pPoolSizes = sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &out->pool));

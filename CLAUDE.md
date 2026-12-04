@@ -61,7 +61,10 @@ works, slowly: the demo runs at about 8 fps.
 - **Shared GPU structs**: `SceneData` (std140, vec4 and mat4 members only) and `GpuLight`
   (std430) exist in both C (`renderer.h`) and GLSL (`scene.glsl`). Change both together.
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`
-  in `renderer.c`, `postfx_create`, the model's material pool).
+  in `renderer.c`, `postfx_create`, the model's material pool). Desktop drivers and the
+  validation layers don't enforce pool sizes, but phone drivers do
+  (`VK_ERROR_OUT_OF_POOL_MEMORY`), so count by hand: each type's total over every set allocated.
+  Counts that go with an array use `ARRAY_COUNT` (`core/array.h`), never a typed number.
 - **Frames in flight (2)**: per-frame resources are duplicated and guarded by `_Static_assert`s.
   Screen-sized targets and the auto exposure buffers are shared between frames, so each pass's
   first barrier must wait for the previous frame's reads of them.

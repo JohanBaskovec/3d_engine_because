@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/array.h"
 #include "core/file.h"
 #include "core/log.h"
 #include "render/pipeline.h"
@@ -63,7 +64,7 @@ static void baker_begin(Baker* b, Renderer* r) {
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = BAKER_MAX_VIEWS,
-        .poolSizeCount = 2,
+        .poolSizeCount = (uint32_t)ARRAY_COUNT(sizes),
         .pPoolSizes = sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(b->ctx->device, &pool_info, NULL, &b->pool));

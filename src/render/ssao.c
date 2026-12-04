@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "core/array.h"
 #include "core/log.h"
 
 #define AO_FORMAT VK_FORMAT_R32_SFLOAT /* a guaranteed storage-image format */
@@ -32,7 +33,7 @@ void ssao_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Ssao* 
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1,
-        .poolSizeCount = 2,
+        .poolSizeCount = (uint32_t)ARRAY_COUNT(sizes),
         .pPoolSizes = sizes,
     };
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &out->pool));

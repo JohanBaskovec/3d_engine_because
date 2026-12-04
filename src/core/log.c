@@ -163,7 +163,18 @@ const char* vk_result_string(VkResult result) {
         CASE(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR);
         CASE(VK_SUBOPTIMAL_KHR);
         CASE(VK_ERROR_OUT_OF_DATE_KHR);
+        CASE(VK_ERROR_FRAGMENTED_POOL);
+        CASE(VK_ERROR_OUT_OF_POOL_MEMORY); /* Vulkan 1.1 */
+        CASE(VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        CASE(VK_ERROR_INCOMPATIBLE_DISPLAY_KHR);
+        CASE(VK_ERROR_VALIDATION_FAILED_EXT);
+        CASE(VK_ERROR_UNKNOWN);
 #undef CASE
-        default: return "VK_ERROR_<unknown>";
+        default: {
+            /* Not one we know: at least give its number, to look up. */
+            static char unknown[32];
+            snprintf(unknown, sizeof(unknown), "VkResult %d", (int)result);
+            return unknown;
+        }
     }
 }

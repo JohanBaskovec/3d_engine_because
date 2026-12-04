@@ -16,13 +16,16 @@ static VkAttachmentDescription attachment_description(const AttachmentDesc* desc
     };
 }
 
-VkRenderPass render_pass_create(GpuContext* ctx, const AttachmentDesc* color, const AttachmentDesc* depth) {
-    VkAttachmentDescription attachments[2];
+VkRenderPass render_pass_create_multi(GpuContext* ctx, const AttachmentDesc* colors, uint32_t color_count,
+                                      const AttachmentDesc* depth) {
+    if (color_count > RENDER_PASS_MAX_COLORS) FATAL("Too many colour attachments: %u", color_count);
+    VkAttachmentDescription attachments[RENDER_PASS_MAX_COLORS + 1];
+    VkAttachmentReference color_refs[RENDER_PASS_MAX_COLORS];
+    VkAttachmentReference depth_ref = {0};
     uint32_t count = 0;
-    VkAttachmentReference color_ref = {0}, depth_ref = {0};
-    if (color) {
-        color_ref = (VkAttachmentReference){count, color->layout};
-        attachments[count++] = attachment_description(color);
+    for (uint32_t i = 0; i < color_count; ++i) {
+        color_refs[i] = (VkAttachmentReference){count, colors[i].layout};
+        attachments[count++] = attachment_description(&colors[i]);
     }
     if (depth) {
         depth_ref = (VkAttachmentReference){count, depth->layout};
@@ -31,8 +34,8 @@ VkRenderPass render_pass_create(GpuContext* ctx, const AttachmentDesc* color, co
 
     VkSubpassDescription subpass = {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = color ? 1u : 0u,
-        .pColorAttachments = color ? &color_ref : NULL,
+        .colorAttachmentCount = color_count,
+        .pColorAttachments = color_count ? color_refs : NULL,
         .pDepthStencilAttachment = depth ? &depth_ref : NULL,
     };
     VkRenderPassCreateInfo info = {
@@ -47,12 +50,12 @@ VkRenderPass render_pass_create(GpuContext* ctx, const AttachmentDesc* color, co
     return pass;
 }
 
-VkFramebuffer framebuffer_create(GpuContext* ctx, VkRenderPass pass, VkImageView color, VkImageView depth,
-                                 VkExtent2D extent) {
-    VkImageView views[2];
-    uint32_t count = 0;
-    if (color) views[count++] = color;
-    if (depth) views[count++] = depth;
+VkRenderPass render_pass_create(GpuContext* ctx, const AttachmentDesc* color, const AttachmentDesc* depth) {
+    return render_pass_create_multi(ctx, color, color ? 1u : 0u, depth);
+}
+
+VkFramebuffer framebuffer_create_multi(GpuContext* ctx, VkRenderPass pass, const VkImageView* views, uint32_t count,
+                                       VkExtent2D extent) {
     VkFramebufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
         .renderPass = pass,
@@ -65,6 +68,15 @@ VkFramebuffer framebuffer_create(GpuContext* ctx, VkRenderPass pass, VkImageView
     VkFramebuffer framebuffer;
     VK_CHECK(vkCreateFramebuffer(ctx->device, &info, NULL, &framebuffer));
     return framebuffer;
+}
+
+VkFramebuffer framebuffer_create(GpuContext* ctx, VkRenderPass pass, VkImageView color, VkImageView depth,
+                                 VkExtent2D extent) {
+    VkImageView views[2];
+    uint32_t count = 0;
+    if (color) views[count++] = color;
+    if (depth) views[count++] = depth;
+    return framebuffer_create_multi(ctx, pass, views, count, extent);
 }
 
 void render_pass_begin(VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer framebuffer, VkExtent2D extent,

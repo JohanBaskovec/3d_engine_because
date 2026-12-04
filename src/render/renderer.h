@@ -12,6 +12,7 @@
 #include "render/shadows.h"
 #include "render/skinning.h"
 #include "render/postfx.h"
+#include "render/oit.h"
 #include "render/ssao.h"
 #include "render/swapchain.h"
 #include "render/texture.h"
@@ -37,6 +38,7 @@ typedef struct SceneData {
     Vec4 pre_rotation;       /* xy: cos, sin of the screen rotation drawn into the image (see swapchain.h) */
     Mat4 local_shadow_view_proj[LOCAL_SHADOW_LAYERS]; /* world -> each local shadow layer (see shadows.h) */
     Vec4 local_shadow;       /* x: 1 / layer size */
+    Vec4 oit;                /* x: 1 / how far the scene reaches from the camera (OIT weights) */
 } SceneData;
 
 /* Matches `Light` in scene.glsl (std430). */
@@ -158,7 +160,8 @@ typedef struct Renderer {
     VkDescriptorSetLayout material_set_layout; /* set 1: per material */
     VkDescriptorPool descriptor_pool;
     Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
-    Pipeline blend_pipeline;  /* alpha-blended materials */
+    Pipeline blend_pipeline;  /* alpha-blended materials, sorted and blended in the lighting pass */
+    Pipeline oit_pipeline;    /* alpha-blended materials, into the OIT targets instead */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
     /* What those draw into (see render_pass.h). The passes are made with the
@@ -181,6 +184,7 @@ typedef struct Renderer {
     VkSampler nearest_sampler;
     VkSampler environment_sampler; /* trilinear, clamped, no anisotropy (see create_nearest_sampler) */
     Ssao ssao;
+    Oit oit;       /* weighted blended order-independent transparency */
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
@@ -193,6 +197,7 @@ typedef struct Renderer {
     bool show_cascades;      /* debug: tint each shadow cascade */
     bool show_ao;            /* debug: display the ambient occlusion buffer */
     bool fxaa;               /* smooth jagged edges (on by default) */
+    bool use_oit;            /* blended materials by weighted blended OIT, else sorted (on by default) */
     double last_frame_time;  /* window_time() at the last end_frame, 0 = none */
 
     /* Primitives drawn in the lighting pass last frame, and how many were

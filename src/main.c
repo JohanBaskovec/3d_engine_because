@@ -33,6 +33,8 @@ static void print_usage(const char* exe) {
            "  --show-ao         display the ambient occlusion buffer (debug view)\n"
            "  --bloom X         glow around bright areas (default 0.04; 0 = off)\n"
            "  --no-fxaa         disable anti-aliasing\n"
+           "  --no-oit          sort transparent surfaces instead of order-independent\n"
+           "                    transparency\n"
            "  --quality Q       low, medium or high (default high; P cycles them)\n"
            "  --render-scale X  render at X times the window's resolution, 0.25 to 1\n"
            "                    (default: the quality preset's); the picture is scaled\n"
@@ -114,6 +116,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.additive_node = argv[++i];
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
+        } else if (strcmp(argv[i], "--no-oit") == 0) {
+            opts.no_oit = true;
         } else if (strcmp(argv[i], "--no-light-shadows") == 0) {
             opts.no_light_shadows = true;
         } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {

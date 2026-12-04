@@ -33,12 +33,12 @@ AppOptions app_default_options(void) {
 }
 
 /* Low suits a phone: a quarter of the pixels, two small shadow cascades, and
- * none of the screen-space extras or light shadows. High is everything at
- * full resolution. */
+ * none of the screen-space extras, light shadows or OIT's extra targets.
+ * High is everything at full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false},
-    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true},
-    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true},
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false},
+    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true},
+    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -62,6 +62,7 @@ static void apply_quality(App* app, Quality quality) {
     renderer_set_shadow_quality(renderer, preset->shadow_cascades, preset->shadow_map_size);
     renderer_set_light_shadow_size(renderer, app->opts.no_light_shadows ? 0 : preset->light_shadow_size);
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
+    renderer->use_oit = preset->oit && !app->opts.no_oit;
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {

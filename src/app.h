@@ -28,6 +28,7 @@ typedef struct QualityPreset {
     bool ssao;  /* ambient occlusion */
     bool bloom;
     bool fxaa;
+    bool oit;   /* order-independent transparency, else blended surfaces are sorted */
 } QualityPreset;
 
 const QualityPreset* app_quality_preset(Quality quality);
@@ -56,6 +57,7 @@ typedef struct AppOptions {
     bool show_ao;
     float bloom;
     bool no_fxaa;
+    bool no_oit;            /* sort blended surfaces instead of weighted blended OIT */
     bool no_light_shadows;  /* no shadows from spot and point lights */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */

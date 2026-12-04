@@ -19,6 +19,7 @@ layout(set = 0, binding = 0) uniform SceneData {
     // Spot and point light shadows (see shadows.h): layers of local_shadow_map.
     mat4 local_shadow_view_proj[16]; // world -> each layer
     vec4 local_shadow;               // x: 1 / layer size
+    vec4 oit;                        // x: 1 / how far the scene reaches from the camera (see mesh.glsl's write_oit)
 } scene;
 
 // Image-based lighting, baked from the environment (see environment.c).

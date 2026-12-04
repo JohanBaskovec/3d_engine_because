@@ -372,6 +372,7 @@ static void create_targets(Renderer* r) {
         framebuffer_create(ctx, r->prepass_pass, r->normal_target.view, r->depth.view, extent);
     r->lighting_framebuffer = framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->depth.view, extent);
     ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
+    oit_resize(ctx, &r->oit, extent, r->depth.view, r->nearest_sampler);
 
     postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
@@ -395,6 +396,7 @@ static void create_targets(Renderer* r) {
 static void destroy_targets(Renderer* r) {
     vkDestroyFramebuffer(r->ctx.device, r->prepass_framebuffer, NULL);
     vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
+    oit_destroy_targets(&r->ctx, &r->oit);
     gpu_image_destroy(&r->ctx, &r->hdr_target);
     gpu_image_destroy(&r->ctx, &r->normal_target);
     gpu_image_destroy(&r->ctx, &r->depth);
@@ -472,9 +474,18 @@ static void create_pipelines(Renderer* r) {
     pipeline_create(&r->ctx, &desc, &r->opaque_pipeline);
 
     /* Transparent surfaces test against depth but don't write it, so things
-     * behind them still get drawn. (We don't sort them back to front yet.) */
+     * behind them still get drawn. */
     desc.alpha_blend = true;
     pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
+
+    /* Or, with OIT, into the accumulation targets (see oit.h), after the
+     * prepass and before lighting. */
+    desc.fragment_shader_path = SHADER_DIR "/mesh_oit.frag.spv";
+    desc.render_pass = r->oit.pass;
+    desc.alpha_blend = false;
+    desc.oit_accumulate = true;
+    pipeline_create(&r->ctx, &desc, &r->oit_pipeline);
+    oit_create_pipelines(&r->ctx, &r->oit, r->lighting_pass);
 
     /* The skybox is a full-screen triangle drawn before everything else, so
      * it needs no depth at all. It keeps the same layout as the mesh
@@ -500,6 +511,8 @@ static void create_pipelines(Renderer* r) {
 static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->opaque_pipeline);
     pipeline_destroy(&r->ctx, &r->blend_pipeline);
+    pipeline_destroy(&r->ctx, &r->oit_pipeline);
+    oit_destroy_pipelines(&r->ctx, &r->oit);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
     overlay_destroy_pipeline(&r->ctx, &r->overlay);
@@ -605,6 +618,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_descriptors(r);
     create_nearest_sampler(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
+    oit_create(&r->ctx, r->depth_format, &r->oit);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
     overlay_create(&r->ctx, &r->overlay);
@@ -615,6 +629,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     environment_create_brdf_lut(r, &r->brdf_lut);
     renderer_set_sky_environment(r, vec3(0.4f, 1.0f, 0.6f));
     r->fxaa = true;
+    r->use_oit = true;
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
 }
@@ -641,6 +656,7 @@ void renderer_shutdown(Renderer* r) {
     destroy_targets(r);
     destroy_pipelines(r);
     ssao_destroy(ctx, &r->ssao);
+    oit_destroy(ctx, &r->oit);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
     overlay_destroy(ctx, &r->overlay);
@@ -860,7 +876,7 @@ static float mat4_determinant3(Mat4 m) {
     return vec3_dot(r0, vec3_cross(r1, r2));
 }
 
-typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED } DrawPass;
+typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED, DRAW_OIT } DrawPass;
 
 /* How a draw is deformed by the compute pass, if at all. */
 typedef struct Deform {
@@ -1108,13 +1124,15 @@ static int compare_back_to_front(const void* a, const void* b) {
  * or the lighting pass, or its blended primitives. Blended primitives don't
  * write depth, so each must be blended over everything behind it: they are
  * drawn farthest first, by the distance from the camera to their bounds'
- * centre. (Sorting whole primitives can't untangle ones that overlap each
- * other in depth; that needs per-pixel methods such as weighted blended OIT.) */
+ * centre. Sorting whole primitives can't untangle ones that overlap each
+ * other in depth; that is what OIT is for (DRAW_OIT, the same primitives
+ * into its targets, where order doesn't matter). */
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
-    const Pipeline* pipeline = pass == DRAW_PREPASS  ? &r->prepass_pipeline
-                               : pass == DRAW_OPAQUE ? &r->opaque_pipeline
-                                                     : &r->blend_pipeline;
-    bool blended = pass == DRAW_BLENDED;
+    const Pipeline* pipeline = pass == DRAW_PREPASS   ? &r->prepass_pipeline
+                               : pass == DRAW_OPAQUE  ? &r->opaque_pipeline
+                               : pass == DRAW_BLENDED ? &r->blend_pipeline
+                                                      : &r->oit_pipeline;
+    bool blended = pass == DRAW_BLENDED || pass == DRAW_OIT;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
     const Material* bound_material = NULL;
@@ -1133,7 +1151,7 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
         Vec3 to_center = vec3_sub(vec3_scale(vec3_add(fd->world_min, fd->world_max), 0.5f), eye);
         sorted[count++] = (SortedDraw){.key = vec3_dot(to_center, to_center), .index = i};
     }
-    if (blended) qsort(sorted, count, sizeof(SortedDraw), compare_back_to_front);
+    if (pass == DRAW_BLENDED) qsort(sorted, count, sizeof(SortedDraw), compare_back_to_front);
 
     for (uint32_t n = 0; n < count; ++n) {
         const FrameDraw* fd = &r->draws[sorted[n].index];
@@ -1216,8 +1234,39 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
-/* Lighting pass: sky, then the queued models, into the HDR target. */
-static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
+/* Whether any blended primitive is in view. */
+static bool blended_in_view(const Renderer* r) {
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        const FrameDraw* fd = &r->draws[i];
+        if (fd->material->alpha_mode == ALPHA_MODE_BLEND && box_visible(r->frustum, fd->world_min, fd->world_max)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* OIT accumulation: every transparent primitive in view, in any order, into
+ * the OIT targets, tested against the prepass's depth (see oit.h). */
+static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
+    FrameData* f = &r->frames[r->frame_index];
+    GpuImage* depth = &r->depth;
+    oit_begin(&r->oit, cmd, r->render_extent);
+    set_viewport(cmd, r->render_extent);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->oit_pipeline.layout, 0, 1, &f->scene_set, 0,
+                            NULL);
+    draw_queue_pass(r, cmd, DRAW_OIT);
+    oit_end(&r->oit, cmd);
+    /* The pass stores depth, which counts as a write: finish it before the
+     * lighting pass tests against depth. */
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, k_depth_stages,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+}
+
+/* Lighting pass: sky, then the queued models, into the HDR target. With
+ * `oit`, the transparent ones are already in the OIT targets: composite them. */
+static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit) {
     FrameData* f = &r->frames[r->frame_index];
     GpuImage* depth = &r->depth;
 
@@ -1241,7 +1290,8 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
     draw_queue_pass(r, cmd, DRAW_OPAQUE);
-    draw_queue_pass(r, cmd, DRAW_BLENDED);
+    if (oit) oit_composite(&r->oit, cmd);
+    else draw_queue_pass(r, cmd, DRAW_BLENDED);
     vkCmdEndRenderPass(cmd);
 
     /* The pass stores depth (see create_pipelines), which counts as a write:
@@ -1299,6 +1349,15 @@ void renderer_end_frame(Renderer* r) {
     assign_local_shadows(r, &local);
     for (uint32_t i = 0; i < local.layer_count; ++i) scene.local_shadow_view_proj[i] = local.view_proj[i];
     scene.local_shadow = vec4(1.0f / (float)(r->shadows.local_size ? r->shadows.local_size : 1), 0.0f, 0.0f, 0.0f);
+    /* OIT weights measure depth in units of how far the scene reaches: from
+     * the camera to the far side of everything drawn. */
+    float reach = 100.0f;
+    if (has_bounds) {
+        Vec3 center = vec3_scale(vec3_add(scene_min, scene_max), 0.5f);
+        reach = vec3_length(vec3_sub(center, r->frame_camera.position)) +
+                0.5f * vec3_length(vec3_sub(scene_max, scene_min));
+    }
+    scene.oit = vec4(1.0f / fmaxf(reach, 1e-3f), 0.0f, 0.0f, 0.0f);
     r->stats_lights = upload_lights(r, f, &local);
     scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
@@ -1320,7 +1379,11 @@ void renderer_end_frame(Renderer* r) {
     write_timestamp(r, f, GPU_TIMER_PREPASS);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
     write_timestamp(r, f, GPU_TIMER_SSAO);
-    record_lighting_pass(r, f->cmd);
+    /* With nothing transparent in view, OIT would only cost a clear and a
+     * full-screen pass: skip it. */
+    bool oit = r->use_oit && blended_in_view(r);
+    if (oit) record_oit_pass(r, f->cmd);
+    record_lighting_pass(r, f->cmd, oit);
     write_timestamp(r, f, GPU_TIMER_LIGHTING);
     double now = window_time();
     float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;

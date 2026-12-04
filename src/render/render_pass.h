@@ -31,11 +31,20 @@ typedef struct AttachmentDesc {
 /* One subpass with an optional colour attachment (attachment 0) and an
  * optional depth attachment (attachment 1, or 0 without colour). */
 VkRenderPass render_pass_create(GpuContext* ctx, const AttachmentDesc* color, const AttachmentDesc* depth);
+/* The same with several colour attachments (0 .. color_count-1), which a
+ * fragment shader writes at the matching output locations; depth comes after
+ * them. */
+#define RENDER_PASS_MAX_COLORS 2
+VkRenderPass render_pass_create_multi(GpuContext* ctx, const AttachmentDesc* colors, uint32_t color_count,
+                                      const AttachmentDesc* depth);
 
 /* `color` and `depth` must match the render pass's attachments: pass
  * VK_NULL_HANDLE for the ones it doesn't have. */
 VkFramebuffer framebuffer_create(GpuContext* ctx, VkRenderPass pass, VkImageView color, VkImageView depth,
                                  VkExtent2D extent);
+/* `views` in attachment order: the colours, then depth if the pass has it. */
+VkFramebuffer framebuffer_create_multi(GpuContext* ctx, VkRenderPass pass, const VkImageView* views, uint32_t count,
+                                       VkExtent2D extent);
 
 /* Starts the pass over the whole framebuffer. `clears` holds one value per
  * attachment, in attachment order (NULL if no attachment is cleared). */

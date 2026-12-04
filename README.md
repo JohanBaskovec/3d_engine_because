@@ -32,10 +32,12 @@ Current state:
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
-  cascades and their size, light shadows, SSAO, bloom and FXAA. The picture can be rendered at a fraction of
+  cascades and their size, light shadows, SSAO, bloom, FXAA and OIT. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
-- Transparent primitives sorted back to front
+- Order-independent transparency (weighted blended OIT): transparent surfaces that cross or
+  interleave blend without being sorted (or, with `--no-oit` and on the low preset, sorted
+  back to front)
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass, and
   coloured lights (try `--night`)
@@ -137,6 +139,7 @@ ctest --test-dir build
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
+| `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
 | `--stats`         | Show the frame rate, GPU time per pass and the preset over the picture |
@@ -338,6 +341,7 @@ src/render/
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
+  oit               Weighted blended order-independent transparency: targets, composite
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
@@ -385,8 +389,9 @@ then the alpha-blended ones with depth writes turned off. Each blended surface h
 blended over whatever is behind it, so blended primitives are drawn farthest first, by the
 distance from the camera to the centre of their bounding box. That's the classic approach and
 it has the classic limit: it sorts whole primitives, so two that cross each other (or one
-concave transparent mesh seen through itself) can't be put in the right order. Fixing that
-takes per-pixel methods such as weighted blended order-independent transparency.
+concave transparent mesh seen through itself) can't be put in the right order. So by default
+blended primitives go through weighted blended order-independent transparency instead (see
+"How transparency works"); `--no-oit` and the low preset go back to sorting.
 
 ## Conventions
 
@@ -420,21 +425,27 @@ takes per-pixel methods such as weighted blended order-independent transparency.
       view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer, at half resolution then blurred back up to full (`ssao.c`).
-   4. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
+   4. **Transparency** (OIT, only when a blended primitive is in view): every blended
+      primitive, in any order, adds to two accumulation targets, tested against the prepass
+      depth (`mesh_oit.frag`, `oit.c`).
+   5. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
       opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
-      pixel is shaded once), and finally every blended one, farthest first.
-   5. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
+      pixel is shaded once), and finally the transparent layers: a full-screen triangle that
+      blends the OIT result over the picture, or without OIT every blended primitive, farthest
+      first.
+   6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
-   6. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
+   7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
       back up (`postfx.c`).
-   7. **Tone mapping**: one full-screen triangle mixes in the bloom, applies the exposure and
+   8. **Tone mapping**: one full-screen triangle mixes in the bloom, applies the exposure and
       maps the HDR target to an 8-bit image (`tonemap.frag`).
-   8. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
+   9. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
       (`fxaa.frag`), scaling the picture up to it if it was rendered smaller.
-   9. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
+   10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
    A timestamp is written at the start and after the shadows (with deformation), the prepass,
-   SSAO, lighting, auto exposure, bloom, tone mapping and FXAA (with the overlay).
+   SSAO, lighting (with transparency), auto exposure, bloom, tone mapping and FXAA (with the
+   overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -445,7 +456,8 @@ Primitives are frustum-culled in the prepass and the lighting pass: the six plan
 camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
 its world-space bounding box is entirely behind one of them. Whole models are tested first.
 
-The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) and the auto
+The screen-sized targets (depth, normals, OIT accumulation, HDR colour, AO, bloom, LDR colour)
+and the auto
 exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
 recreated along with the swapchain when the window is resized, and when the render scale
@@ -457,15 +469,15 @@ Every pass that draws triangles runs inside a **render pass**. A `VkRenderPass` 
 attachments a pass draws into (their formats, and what happens to their contents at the start
 and the end) without naming any images; a `VkFramebuffer` binds actual image views to it, at
 one size. Pipelines are built against a render pass and work with any pass whose attachment
-formats match. So the engine has one render pass per kind of target (prepass, lighting, a
-shadow cascade, tone mapping, the swapchain) and framebuffers for the actual images: the
+formats match. So the engine has one render pass per kind of target (prepass, OIT
+accumulation, lighting, a shadow cascade, tone mapping, the swapchain) and framebuffers for the actual images: the
 screen-sized ones are rebuilt on resize, there's one per swapchain image and one per shadow
 cascade layer (`render_pass.c`).
 
 What happens to an attachment's contents is set by its load and store ops:
 
-- **Load**: `CLEAR` (the prepass's depth and normals, each shadow cascade), `LOAD` (the
-  lighting pass's depth, laid down by the prepass), or `DONT_CARE` when every pixel gets
+- **Load**: `CLEAR` (the prepass's depth and normals, each shadow cascade, the OIT targets),
+  `LOAD` (the OIT and lighting passes' depth, laid down by the prepass), or `DONT_CARE` when every pixel gets
   overwritten anyway (the HDR target under the sky, the full-screen post-processing passes).
   On phones, whose GPUs render the screen in small tiles kept in on-chip memory, not loading
   saves a full read of the image from memory.
@@ -566,7 +578,8 @@ the finger lands, and the right half turns the camera by the distance dragged
 
 ## How shading works
 
-`shaders/mesh.frag` implements the glTF 2.0 metallic-roughness BRDF (glTF spec, Appendix B):
+`shaders/mesh.glsl` implements the glTF 2.0 metallic-roughness BRDF (glTF spec, Appendix B).
+`mesh.frag` includes it to write the HDR target, and `mesh_oit.frag` to write the OIT targets:
 
 - **Inputs**: base color, metallic and roughness come from textures times factors. Metals
   have no diffuse color; their base color tints the reflection instead. Non-metals reflect
@@ -584,7 +597,7 @@ the finger lands, and the right half turns the camera by the distance dragged
   table (the "split sum" approximation). The material's occlusion map and the screen-space
   ambient occlusion darken only this part, since the sun has real shadows.
 - **Emission** is added on top, and the result is written to the HDR target in linear light.
-  Blended surfaces blend there too, before tone mapping.
+  Transparent surfaces end up there too, before tone mapping (see "How transparency works").
 - **Tone mapping** (`tonemap.frag`) mixes in the bloom, multiplies by the exposure (see auto
   exposure below), applies
   the Khronos PBR Neutral curve and encodes to sRGB into an 8-bit image, which FXAA then
@@ -599,6 +612,57 @@ used. Only the sun and the few lights that get shadow maps are blocked, and scre
 radius. The light that leaks into Sponza's colonnades comes from openings several metres away,
 so it needs a real global illumination technique (light probes, baked or ray-traced
 occlusion).
+
+## How transparency works
+
+A transparent surface lets part of what's behind it through: with "over" blending, the result
+is `colour · α + behind · (1 − α)`. Done one surface at a time, that is only right if each is
+blended over everything behind it already, so transparent surfaces have to be drawn farthest
+first. Sorting whole primitives by distance works for separate objects, but not for two panes
+crossing each other, or a glass seen through its own back: different pixels need different
+orders.
+
+**Weighted blended OIT** (McGuire and Bavoil, 2013) replaces the order-dependent blend with
+two that don't care about order, so every transparent fragment can be added in any order
+(`oit.h`):
+
+- Each fragment adds `colour · α · w` to the accumulation target's colour, `α · w` to a weight
+  target, and multiplies the accumulation target's alpha (cleared to 1) by `1 − α`.
+- That alpha ends up as the **revealage**: how much of the background shows through all the
+  layers, `∏(1 − αᵢ)`. That part is exact, whatever the order.
+- The colour sum divided by the weight sum is the layers' **average colour**, weighted by
+  their alphas and by `w`. Order is lost here: the average treats all layers alike, where over
+  blending lets the front one dominate. The weight `w` grows steeply as fragments get closer
+  to the camera, so nearer layers count for more, which is usually right.
+- A full-screen triangle at the end of the lighting pass blends that average over the opaque
+  picture, with coverage `1 − revealage` (`oit_composite.frag`).
+
+With one layer it gives exactly what over blending gives. With several of similar colour, or
+far apart in depth, it is close; with very different colours at similar depths, the result is
+a mix rather than the front one. It never pops when the camera moves, which sorting does when
+two primitives swap order.
+
+Details that matter:
+
+- **The weight**: `w = α · clamp(0.03 / (10⁻⁵ + z⁴), 0.01, 3000)` (the paper's equation 9),
+  with `z` the view depth in units of how far the scene reaches from the camera
+  (`scene.oit.x`), so that the same curve suits a room or a fox 100 units long.
+- **Overflow**: the targets are 16-bit floats, whose largest value is 65504. A bright HDR
+  colour times a weight of 3000 would overflow, so colours are squeezed into 0..1 by
+  `c / (1 + max(c))` before they are added, and stretched back by `c / (1 − max(c))` after
+  averaging. For one layer this is exact; for several it leans slightly towards the darker
+  ones.
+- **One blend mode for both targets**: the paper keeps `α · w` in the accumulation target's
+  alpha and the revealage in a separate target, which needs different blending per attachment
+  (the `independentBlend` feature, optional and missing on some phones). Here both targets add
+  up their colour channels and multiply their alpha, and the sums are laid out to fit.
+- **When**: the accumulation runs after the depth prepass, before lighting, tested against the
+  prepass depth so opaque surfaces hide what's behind them. Frames with no transparent
+  primitive in view skip it, and the low preset sorts instead: the two extra targets cost
+  memory bandwidth, a phone's tightest limit.
+
+Compare the two on the demo scene's glass, or any model with crossing transparent surfaces:
+`./build/engine --no-oit` sorts.
 
 ## How lights work
 
@@ -622,7 +686,7 @@ its animation.
   than the demo; auto exposure takes care of that.
 - **Culling**: at the end of the frame, each light whose range (as a cube around it) is
   entirely out of view is dropped, and the rest (up to 1024) are written to a per-frame storage
-  buffer. `mesh.frag` loops over all of them for every pixel. That's fine for tens of lights.
+  buffer. `mesh.glsl` loops over all of them for every pixel. That's fine for tens of lights.
   For hundreds, the usual next step is tiled or clustered shading: split the screen (or view
   volume) into cells, list the lights that reach each cell, and loop only over those.
 - **The sun**: other directional lights cast no shadows, so a model's first directional
@@ -689,7 +753,7 @@ directional light comes from, so the sun's light isn't counted twice.
 - **Shadow pass**: positions only, no fragment shader, except for alpha-masked materials,
   which discard their cut-out parts. Primitives whose bounds miss a cascade are culled.
   Both faces are rendered, with a slope-scaled depth bias. Blended materials cast no shadow.
-- **Lookup** (`mesh.frag`): pick the cascade by view depth, offset the position along the
+- **Lookup** (`mesh.glsl`): pick the cascade by view depth, offset the position along the
   surface normal by about a texel (against "shadow acne"), then take 3×3 hardware-filtered
   depth comparisons for soft edges. In the last 10% of a cascade the result fades into the
   next cascade, and past the shadow distance into no shadow, so there are no visible seams.
@@ -822,7 +886,7 @@ costs is mostly its texture reads. So it reads as little as it can:
   read uses the pixel's exact position.
 - The edge search is unrolled with a fixed step for each iteration, rather than a loop over a
   table of steps: some mobile shader compilers copy a table indexed by a variable into memory
-  for every pixel. (`ssao.comp` computes its Bayer pattern and `mesh.frag` its cascade tints
+  for every pixel. (`ssao.comp` computes its Bayer pattern and `mesh.glsl` its cascade tints
   for the same reason.)
 - Luma values are `mediump`: 16-bit floats, which mobile GPUs run at twice the rate and with
   half the registers, leaving room for more pixels in flight. Desktop GPUs ignore the hint, so
@@ -844,11 +908,11 @@ stay in LDR texels, so it still finds the edges of the small image.
 
 **Presets** (`app.c`) trade other costs too:
 
-| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA |
-|--------|--------------|-----------------|---------------|------|-------|------|
-| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  |
-| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   |
-| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   |
+| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT |
+|--------|--------------|-----------------|---------------|------|-------|------|-----|
+| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) |
+| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  |
+| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
@@ -965,7 +1029,9 @@ feet don't slide).
 ## Ideas for next steps
 
 - Light probes for indirect light that SSAO can't see
-- Order-independent transparency (weighted blended OIT) for crossing transparent surfaces
+- Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
+  per-pixel lists of fragments sorted in a second pass
+- Transparent surfaces that cast tinted shadows
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - Driving the walk/run blend from a moving character's speed, with root motion
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)

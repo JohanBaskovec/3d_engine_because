@@ -102,10 +102,25 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
                           VK_COLOR_COMPONENT_A_BIT,
     };
+    /* OIT accumulation: colour channels add up, the alpha channel keeps the
+     * product of every layer's (1 - alpha). Both attachments must blend the
+     * same way: different blending per attachment needs the independentBlend
+     * feature, which phones don't all have. (oit.h lays the sums out to fit.) */
+    VkPipelineColorBlendAttachmentState oit_attachment = {
+        .blendEnable = VK_TRUE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = blend_attachment.colorWriteMask,
+    };
+    VkPipelineColorBlendAttachmentState oit_attachments[2] = {oit_attachment, oit_attachment};
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = desc->has_color ? 1u : 0u,
-        .pAttachments = &blend_attachment,
+        .attachmentCount = desc->oit_accumulate ? 2u : desc->has_color ? 1u : 0u,
+        .pAttachments = desc->oit_accumulate ? oit_attachments : &blend_attachment,
     };
     VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic = {

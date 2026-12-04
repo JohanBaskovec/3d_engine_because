@@ -67,6 +67,12 @@ works, slowly: the demo runs at about 8 fps.
   validation layers report anything newer. Draw passes use `render_pass.c` (attachments keep one
   layout; the explicit barriers do every transition), and mesh pipelines pick a face variant per
   draw (`pipeline_face_variant`). A new render target needs a render pass and framebuffers.
+  No optional device features either (`independentBlend`, for one, is missing on some phones):
+  the validation layers report a pipeline that needs one.
+- **Transparency**: blended materials go through weighted blended OIT (`oit.c`,
+  `mesh_oit.frag`) on medium and high, and are sorted in the lighting pass on low or with
+  `--no-oit`. Both fragment shaders include `mesh.glsl`, where shading changes go. Pixel checks
+  of scenes with transparency (the demo, AlphaBlendModeTest) should look at both modes.
 - **Shared GPU structs**: `SceneData` (std140, vec4 and mat4 members only) and `GpuLight`
   (std430) exist in both C (`renderer.h`) and GLSL (`scene.glsl`). Change both together.
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`

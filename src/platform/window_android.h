@@ -11,5 +11,8 @@ void window_android_set_native(Window* window, struct ANativeWindow* native);
 /* Feeds a touch event to the controls. Returns true if it was used (other
  * events, such as the back button, are left to Android). */
 bool window_android_handle_input(Window* window, const struct AInputEvent* event);
+/* True once after the user held a finger still on the left half: time to
+ * show the file picker (which needs Java, see android_main.c). */
+bool window_android_take_picker_request(Window* window);
 
 #endif

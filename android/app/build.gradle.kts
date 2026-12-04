@@ -58,9 +58,9 @@ android {
     }
 }
 
-// The app is all native code (a NativeActivity, hasCode="false" in the
-// manifest), but AGP adds the Kotlin standard library to every app: 2 MB of
-// bytecode nothing would ever load. Only the APK's classpaths: the build's
+// The app is native code plus one small Java class (EngineActivity), but AGP
+// adds the Kotlin standard library to every app: 2 MB of bytecode nothing
+// would ever load. Only the APK's classpaths: the build's
 // own tools (lint) need it.
 configurations.matching { it.name.endsWith("RuntimeClasspath") }.configureEach {
     exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
@@ -108,6 +108,49 @@ val hostTag = System.getProperty("os.name").lowercase().let {
 }
 val glslcName = if (hostTag.startsWith("windows")) "glslc.exe" else "glslc"
 
+// Sample models, packed into the APK's assets/models, where the app lists
+// them. The names are in ../bundled_models.txt; the files come from
+// assets/models, where tools/fetch_sample_models.sh puts them (CI runs it).
+// Missing ones are left out with a warning: the APK still builds without them.
+abstract class BundleModels : DefaultTask() {
+    @get:Input
+    abstract val names: ListProperty<String>
+
+    @get:Internal
+    abstract val modelsDir: DirectoryProperty
+
+    @get:InputFiles
+    abstract val models: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun bundle() {
+        val out = outputDir.get().asFile.resolve("models")
+        out.deleteRecursively()
+        out.mkdirs()
+        for (name in names.get()) {
+            val model = modelsDir.get().asFile.resolve("$name.glb")
+            if (model.isFile) {
+                model.copyTo(out.resolve(model.name))
+            } else {
+                logger.warn("Not bundling $name: run tools/fetch_sample_models.sh to get it")
+            }
+        }
+    }
+}
+
+// One name per line; # starts a comment.
+val bundledModelNames = file("../bundled_models.txt").readLines()
+    .map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
+val sampleModelsDir = layout.projectDirectory.dir("../../assets/models")
+val bundleModels = tasks.register<BundleModels>("bundleModels") {
+    names.set(bundledModelNames)
+    modelsDir.set(sampleModelsDir)
+    models.from(bundledModelNames.map { sampleModelsDir.file("$it.glb") }.filter { it.asFile.isFile })
+}
+
 val compileShaders = tasks.register<CompileShaders>("compileShaders") {
     sourceDir.set(layout.projectDirectory.dir("../../shaders"))
     glslc.set(androidComponents.sdkComponents.ndkDirectory.map { it.file("shader-tools/$hostTag/$glslcName") })
@@ -116,5 +159,6 @@ val compileShaders = tasks.register<CompileShaders>("compileShaders") {
 androidComponents {
     onVariants { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(compileShaders, CompileShaders::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(bundleModels, BundleModels::outputDir)
     }
 }

@@ -35,7 +35,12 @@ Quality app_quality_from_name(const char* name);
 
 typedef struct AppOptions {
     bool validation;
-    const char* model_path; /* NULL = built-in demo scene */
+    /* Models to switch between (M on desktops, holding the right half on
+     * phones), after the built-in demo scene. Starts on the first one, or on
+     * the demo scene if there are none or start_on_demo is set. */
+    const char* const* model_paths;
+    uint32_t model_count;
+    bool start_on_demo;
     bool has_camera;        /* camera given */
     float camera[5];        /* x, y, z, yaw (degrees), pitch (degrees) */
     const char* env_path;   /* NULL = procedural sky */
@@ -54,6 +59,7 @@ typedef struct AppOptions {
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
     bool stats;             /* frame rate and GPU times over the picture */
     const char* quality_hint; /* how to change the preset, for the overlay */
+    const char* model_hint;   /* how to change the model, for the overlay */
     bool floor;             /* put a floor under the model */
     int animation;          /* which of the model's animations plays; -1 = rest pose */
     float anim_time;        /* start this many seconds into it */
@@ -71,12 +77,25 @@ typedef struct App {
     FlyCamera camera;
     Lighting lighting;
 
+    /* The models to switch between: the demo scene is number 0, then
+     * paths[i] is number i + 1. Files the user opens are added at the end. */
+    char** paths; /* malloc'd copies */
+    uint32_t path_count, path_capacity;
+    uint32_t current; /* what is shown: 0 = the demo scene */
+
     DemoScene demo;
     Model model;
     bool has_model;
-    Model floor;
-    bool has_floor;
+    Model floor;       /* created once, if the options ask for a floor */
+    bool floor_created;
+    bool has_floor;    /* shown under the current model */
     Mat4 floor_transform;
+    bool has_environment; /* an HDR panorama replaced the procedural sky */
+    Vec3 sky_sun;         /* where the procedural sky's sun is */
+
+    /* A line for the overlay, such as a model that failed to load. */
+    char message[160];
+    double message_until;
 
     /* Animated models get a pose, updated every frame. */
     ModelPose pose;
@@ -102,6 +121,16 @@ typedef struct App {
 
 /* Creates the renderer on `window`, then the scene the options ask for. */
 void app_init(App* app, Window* window, const AppOptions* opts);
+/* Shows model number `index` (0 = the demo scene), in place of the current
+ * one. Waits for the GPU. If it fails to load, shows the demo scene. */
+void app_show_model(App* app, uint32_t index);
+/* Shows the model at `path`, adding it to the list unless it's there. */
+void app_open_model(App* app, const char* path);
+/* A line for the overlay, shown for a few seconds (and logged). */
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+void app_show_message(App* app, const char* format, ...);
 /* Steps the camera and animations by the time since the last call, then
  * renders a frame. Returns false if nothing could be drawn (the window is
  * minimised, or has no surface). */

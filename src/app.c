@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "core/log.h"
@@ -84,7 +85,7 @@ static void frame_model(FlyCamera* cam, Vec3 lo, Vec3 hi) {
 
 /* Only the sun casts shadows, so a model's own directional light (the first,
  * if it has several) takes its place, at its rest-pose direction. */
-static void take_model_sun(Renderer* r, Model* model, Lighting* lighting, bool procedural_sky) {
+static void take_model_sun(Model* model, Lighting* lighting) {
     for (uint32_t i = 0; i < model->light_count; ++i) {
         const ModelLight* ml = &model->lights[i];
         if (ml->light.type != LIGHT_DIRECTIONAL) continue;
@@ -94,7 +95,6 @@ static void take_model_sun(Renderer* r, Model* model, Lighting* lighting, bool p
         lighting->sun_direction = vec3_normalize(towards);
         lighting->sun_color = ml->light.color;
         lighting->sun_intensity = ml->light.intensity;
-        if (procedural_sky) renderer_set_sky_environment(r, lighting->sun_direction);
         LOG_INFO("The model's directional light is the sun: (%.2f, %.2f, %.2f), intensity %.2f",
                  lighting->sun_direction.x, lighting->sun_direction.y, lighting->sun_direction.z,
                  lighting->sun_intensity);
@@ -103,24 +103,61 @@ static void take_model_sun(Renderer* r, Model* model, Lighting* lighting, bool p
     }
 }
 
-void app_init(App* app, Window* window, const AppOptions* options) {
-    memset(app, 0, sizeof(*app));
-    app->opts = *options;
+void app_show_message(App* app, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(app->message, sizeof(app->message), format, args);
+    va_end(args);
+    app->message_until = window_time() + 8.0;
+    LOG_INFO("%s", app->message);
+}
+
+/* "models/Fox.glb" -> "Fox.glb" */
+static const char* file_name(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void add_path(App* app, const char* path) {
+    if (app->path_count == app->path_capacity) {
+        uint32_t capacity = app->path_capacity ? 2 * app->path_capacity : 8;
+        char** grown = realloc(app->paths, capacity * sizeof(char*));
+        if (!grown) FATAL("Out of memory");
+        app->paths = grown;
+        app->path_capacity = capacity;
+    }
+    size_t size = strlen(path) + 1;
+    char* copy = malloc(size);
+    if (!copy) FATAL("Out of memory");
+    memcpy(copy, path, size);
+    app->paths[app->path_count++] = copy;
+}
+
+/* Model number `index` (0 = the demo scene), with its camera, animation and
+ * lighting. `first` is the model shown at startup, which the options can
+ * place the camera for and start the animation of. */
+static void scene_load(App* app, uint32_t index, bool first) {
     const AppOptions* opts = &app->opts;
     Renderer* renderer = &app->renderer;
-    renderer_init(renderer, window, opts->validation);
-
-    app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
-    if (opts->model_path) {
-        app->has_model = gltf_load(renderer, opts->model_path, &app->model);
-        if (!app->has_model) LOG_WARN("Falling back to the demo scene");
-    }
-    if (!app->has_model) demo_scene_create(renderer, &app->demo);
-
     Model* model = &app->model;
+
+    app->current = 0;
+    app->has_model = false;
+    if (index > 0 && index <= app->path_count) {
+        const char* path = app->paths[index - 1];
+        app->has_model = gltf_load(renderer, path, model);
+        if (app->has_model) app->current = index;
+        else app_show_message(app, "Could not load %s: showing the demo scene", file_name(path));
+    }
+    if (!app->has_model) {
+        memset(model, 0, sizeof(*model));
+        demo_scene_create(renderer, &app->demo);
+    }
+
     app->posed = app->has_model && (model->skin_count > 0 || model->animation_count > 0 || model->weight_count > 0);
-    app->animation = opts->animation < (int)model->animation_count ? opts->animation : -1;
-    app->anim_time = opts->anim_time;
+    int animation = first ? opts->animation : 0;
+    app->animation = animation < (int)model->animation_count ? animation : -1;
+    app->anim_time = first ? opts->anim_time : 0.0f;
     app->fade_from = -1;
     app->fade = 1.0f;
     Vec3 bounds_min = model->bounds_min, bounds_max = model->bounds_max;
@@ -132,26 +169,26 @@ void app_init(App* app, Window* window, const AppOptions* options) {
         bounds_max = app->pose.bounds_max;
     }
     float radius = bounds_radius(bounds_min, bounds_max);
+    app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
     if (app->has_model) frame_model(&app->camera, bounds_min, bounds_max);
 
     /* Optional floor under the model, about ten times its size. */
-    app->has_floor = app->has_model && opts->floor;
+    app->has_floor = app->has_model && app->floor_created;
     app->floor_transform = mat4_identity();
     if (app->has_floor) {
-        demo_create_floor(renderer, &app->floor);
         Vec3 center = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
         float s = radius / 4.0f;
         app->floor_transform =
             mat4_mul(mat4_translate(vec3(center.x, bounds_min.y, center.z)), mat4_scale(vec3(s, s, s)));
     }
-    if (opts->has_camera) {
+    if (first && opts->has_camera) {
         app->camera.position = vec3(opts->camera[0], opts->camera[1], opts->camera[2]);
         app->camera.yaw = vm_radians(opts->camera[3]);
         app->camera.pitch = vm_radians(opts->camera[4]);
     }
 
-    /* The renderer starts with a procedural sky whose sun is at this
-     * direction; an HDR panorama replaces it and brings its own sun. */
+    /* The procedural sky's sun starts at this direction; an HDR panorama
+     * brings its own sun. */
     Lighting* lighting = &app->lighting;
     *lighting = (Lighting){
         .sun_direction = vec3(0.4f, 1.0f, 0.6f),
@@ -170,31 +207,87 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     };
     if (opts->shadow_distance >= 0.0f) lighting->shadow_distance = opts->shadow_distance;
     if (opts->ao_radius >= 0.0f) lighting->ao_radius = opts->ao_radius;
-    renderer->show_cascades = opts->show_cascades;
-    renderer->show_ao = opts->show_ao;
-    apply_quality(app, opts->quality);
-    if (opts->env_path && !renderer_load_environment(renderer, opts->env_path)) {
-        LOG_WARN("Keeping the procedural sky");
-    } else if (opts->env_path) {
+    if (app->has_environment) {
         /* Its brightest spot is (almost always) the sun: keep the directional
          * light there, but off by default, as the panorama already lights the
          * scene from that direction. */
         lighting->sun_direction = renderer->environment.brightest_direction;
         lighting->sun_intensity = 0.0f;
-        LOG_INFO("Brightest direction: (%.2f, %.2f, %.2f)", lighting->sun_direction.x, lighting->sun_direction.y,
-                 lighting->sun_direction.z);
     }
-    if (app->has_model) take_model_sun(renderer, model, lighting, !opts->env_path);
+    if (app->has_model) take_model_sun(model, lighting);
     if (opts->night) {
         lighting->sun_intensity = 0.0f;
         lighting->environment_intensity = 0.05f * opts->env_intensity;
     }
-    if (opts->has_sun) {
-        lighting->sun_direction = opts->sun_direction;
-        /* The procedural sky's glow follows the sun. */
-        if (!opts->env_path) renderer_set_sky_environment(renderer, opts->sun_direction);
-    }
+    if (opts->has_sun) lighting->sun_direction = opts->sun_direction;
     if (opts->sun_intensity >= 0.0f) lighting->sun_intensity = opts->sun_intensity;
+    /* The procedural sky's glow follows the sun. Baking it takes a moment,
+     * so only when the sun moved. */
+    Vec3 sun = lighting->sun_direction;
+    if (!app->has_environment && (sun.x != app->sky_sun.x || sun.y != app->sky_sun.y || sun.z != app->sky_sun.z)) {
+        renderer_set_sky_environment(renderer, sun);
+        app->sky_sun = sun;
+    }
+}
+
+static void scene_unload(App* app) {
+    Renderer* renderer = &app->renderer;
+    vkDeviceWaitIdle(renderer->ctx.device); /* frames in flight may still use it */
+    if (app->posed) model_pose_free(&app->pose);
+    app->posed = false;
+    if (app->has_model) model_destroy(renderer, &app->model);
+    else demo_scene_destroy(renderer, &app->demo);
+    app->has_model = false;
+}
+
+void app_show_model(App* app, uint32_t index) {
+    scene_unload(app);
+    scene_load(app, index, false);
+    /* The load took a while: don't count it as one long frame. */
+    app->last_time = window_time();
+}
+
+void app_open_model(App* app, const char* path) {
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < app->path_count && !index; ++i) {
+        if (strcmp(app->paths[i], path) == 0) index = i + 1;
+    }
+    if (!index) {
+        add_path(app, path);
+        index = app->path_count;
+    }
+    app_show_model(app, index);
+}
+
+void app_init(App* app, Window* window, const AppOptions* options) {
+    memset(app, 0, sizeof(*app));
+    app->opts = *options;
+    const AppOptions* opts = &app->opts;
+    Renderer* renderer = &app->renderer;
+    renderer_init(renderer, window, opts->validation);
+    /* renderer_init's procedural sky has its sun there (see scene_load). */
+    app->sky_sun = vec3(0.4f, 1.0f, 0.6f);
+
+    for (uint32_t i = 0; i < opts->model_count; ++i) add_path(app, opts->model_paths[i]);
+    app->opts.model_paths = NULL; /* copied: the caller's array may go */
+    app->opts.model_count = 0;
+
+    renderer->show_cascades = opts->show_cascades;
+    renderer->show_ao = opts->show_ao;
+    apply_quality(app, opts->quality);
+    if (opts->env_path) {
+        app->has_environment = renderer_load_environment(renderer, opts->env_path);
+        if (!app->has_environment) LOG_WARN("Keeping the procedural sky");
+        else {
+            Vec3 d = renderer->environment.brightest_direction;
+            LOG_INFO("Brightest direction: (%.2f, %.2f, %.2f)", d.x, d.y, d.z);
+        }
+    }
+    if (opts->floor) {
+        demo_create_floor(renderer, &app->floor);
+        app->floor_created = true;
+    }
+    scene_load(app, app->path_count > 0 && !opts->start_on_demo ? 1 : 0, true);
 
     app->start_time = window_time();
     app->last_time = app->start_time;
@@ -238,6 +331,12 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
            100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
     append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
            renderer->stats_lights);
+    if (app->path_count > 0 || app->opts.model_hint) {
+        const char* name = app->current ? file_name(app->paths[app->current - 1]) : "demo scene";
+        append(text, sizeof(text), "\n%s (%u of %u)", name, app->current + 1, app->path_count + 1);
+        if (app->opts.model_hint) append(text, sizeof(text), "\n  %s", app->opts.model_hint);
+    }
+    if (app->message[0] && window_time() < app->message_until) append(text, sizeof(text), "\n%s", app->message);
     renderer_set_overlay_text(renderer, text);
 }
 
@@ -250,6 +349,11 @@ bool app_frame(App* app, const Controls* controls) {
     app->last_time = now;
     float t = (float)(now - app->start_time);
 
+    if (controls->open_path) {
+        app_open_model(app, controls->open_path);
+    } else if (controls->next_model && app->path_count > 0) {
+        app_show_model(app, (app->current + 1) % (app->path_count + 1));
+    }
     fly_camera_update(&app->camera, controls, dt);
     if (controls->next_quality) apply_quality(app, (Quality)((app->quality + 1) % QUALITY_COUNT));
     if (app->posed && controls->next_animation && model->animation_count > 0) {
@@ -314,11 +418,10 @@ bool app_frame(App* app, const Controls* controls) {
 
 void app_shutdown(App* app) {
     Renderer* renderer = &app->renderer;
-    vkDeviceWaitIdle(renderer->ctx.device);
-    if (app->posed) model_pose_free(&app->pose);
-    if (app->has_floor) model_destroy(renderer, &app->floor);
-    if (app->has_model) model_destroy(renderer, &app->model);
-    else demo_scene_destroy(renderer, &app->demo);
+    scene_unload(app);
+    if (app->floor_created) model_destroy(renderer, &app->floor);
+    for (uint32_t i = 0; i < app->path_count; ++i) free(app->paths[i]);
+    free(app->paths);
     renderer_shutdown(renderer);
     LOG_INFO("Rendered %ld frames", app->frame_count);
 }

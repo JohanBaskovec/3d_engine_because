@@ -3,6 +3,8 @@
 # repository into assets/models/ (which git ignores). Each model has its own
 # license; see https://github.com/KhronosGroup/glTF-Sample-Assets
 #
+#   NAME...    fetch only these single-file models (e.g. Fox WaterBottle);
+#              CI passes android/bundled_models.txt's names
 #   --sponza   also fetch the Sponza atrium (~50 MB)
 #   --hdri     also fetch HDR environment panoramas into assets/environments/
 #              (~45 MB) from https://github.com/KhronosGroup/glTF-Sample-Environments
@@ -20,11 +22,13 @@ mkdir -p "$DEST"
 
 WANT_SPONZA=0
 WANT_HDRI=0
+NAMES=()
 for arg in "$@"; do
     case "$arg" in
         --sponza) WANT_SPONZA=1 ;;
         --hdri) WANT_HDRI=1 ;;
-        *) echo "usage: $0 [--sponza] [--hdri]" >&2; exit 1 ;;
+        -*) echo "usage: $0 [--sponza] [--hdri] [NAME...]" >&2; exit 1 ;;
+        *) NAMES+=("$arg") ;;
     esac
 done
 
@@ -34,12 +38,15 @@ fetch() { # fetch <url> <output>
     curl -fsSL -o "$2.part" "$1" && mv "$2.part" "$2"
 }
 
+if [ ${#NAMES[@]} -eq 0 ]; then
+    NAMES=(BoxTextured Duck DamagedHelmet Avocado AlphaBlendModeTest WaterBottle
+           MetalRoughSpheres NormalTangentTest NormalTangentMirrorTest EmissiveStrengthTest
+           CesiumMan Fox BrainStem BoxAnimated RiggedSimple InterpolationTest
+           AnimatedMorphCube MorphPrimitivesTest MorphStressTest
+           LightsPunctualLamp DirectionalLight PlaysetLightTest)
+fi
 echo "Single-file models (.glb):"
-for m in BoxTextured Duck DamagedHelmet Avocado AlphaBlendModeTest \
-         MetalRoughSpheres NormalTangentTest NormalTangentMirrorTest EmissiveStrengthTest \
-         CesiumMan Fox BrainStem BoxAnimated RiggedSimple InterpolationTest \
-         AnimatedMorphCube MorphPrimitivesTest MorphStressTest \
-         LightsPunctualLamp DirectionalLight PlaysetLightTest; do
+for m in "${NAMES[@]}"; do
     fetch "$BASE/$m/glTF-Binary/$m.glb" "$DEST/$m.glb"
 done
 

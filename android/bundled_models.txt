@@ -1,0 +1,8 @@
+# Sample models packed into the APK (android/app/build.gradle.kts), from the
+# Khronos glTF-Sample-Assets repository. Only models whose licenses allow it
+# (CC0 or CC BY 4.0, credited in the README), small enough to keep the APK
+# light. tools/fetch_sample_models.sh downloads them.
+Fox                 # animated: CC0 model, CC BY 4.0 rigging and animation
+WaterBottle         # PBR textures: CC0
+AlphaBlendModeTest  # transparency: CC BY 4.0
+LightsPunctualLamp  # punctual lights: CC BY 4.0

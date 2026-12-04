@@ -36,8 +36,11 @@ Current state:
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass, and
   coloured lights (try `--night`)
+- Switching models while running: M cycles through the demo scene and the models given on the
+  command line, and a model file dropped on the window opens
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
   on screen and saved to a text file. It starts on the low preset with the stats overlay on.
+  The APK carries a few sample models, and opens `.glb` files with the system's file picker.
   GitHub Actions builds the APK on every push and publishes it as a release for `v*` tags
 
 ## Building
@@ -138,6 +141,10 @@ ctest --test-dir build
 | `--anim-time T`   | Start the animation T seconds in                     |
 | `--anim-speed X`  | Animation playback speed (default 1; 0 = frozen)     |
 
+Give several models to switch between them with M (the demo scene comes first, then the models
+in the order given; it starts on the first model): `./build/engine --floor a.glb b.gltf`.
+Options such as `--camera` and `--animation` apply to the first one.
+
 The window title shows the frame rate, the GPU's time per frame, how many primitives were drawn
 out of those queued (the rest were outside the view), how many lights besides the sun reached
 the GPU, and the auto exposure's correction in stops (EV; +1 is twice as bright). `--stats`
@@ -154,13 +161,36 @@ shows the same over the picture, with the GPU time split by pass.
 | Mouse wheel            | Change movement speed (shown in the title bar) |
 | N                      | Cross-fade to the next animation (animated models) |
 | P                      | Next quality preset (low, medium, high) |
+| M                      | Next model: the demo scene, then those given on the command line |
+| Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
 | Esc                    | Quit                        |
 
 ## Android
 
-The same engine runs on Android as a `NativeActivity`: there's no Java or Kotlin, Android's own
-activity loads `libengine.so` and runs the C code. It needs Vulkan 1.1 (Android 9 or newer, and a
-64-bit ARM phone). Without a model it shows the demo scene.
+The same engine runs on Android as a `NativeActivity`: Android's own activity loads
+`libengine.so` and runs the C code. The one piece of Java, `EngineActivity`, adds the system's
+file picker. It needs Vulkan 1.1 (Android 9 or newer, and a 64-bit ARM phone). It starts on the
+demo scene; holding a finger still on the right half switches to the next model packed in the
+APK, and holding on the left half opens a `.glb` file from the phone (Downloads, Drive, ...).
+
+### Models in the APK
+
+The APK carries a few models from the Khronos
+[glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets), listed in
+`android/bundled_models.txt`. They are never committed: `tools/fetch_sample_models.sh` downloads
+them into `assets/models/`, which CI does before building the APK, and Gradle packs those that
+are there into the APK's `assets/models/` (a local build without them just has none). Only
+models free to redistribute are packed:
+
+| Model | Shows | Credits and license |
+|-------|-------|---------------------|
+| Fox | Skinned animation (Survey, Walk, Run) | Model by PixelMannen (CC0); rigging and animation by tomkranis (CC BY 4.0); glTF conversion by AsoboStudio and scurest (CC BY 4.0) |
+| WaterBottle | PBR textures | Microsoft (CC0) |
+| AlphaBlendModeTest | Alpha masking and blending | Ed Mackey, Analytical Graphics, Inc. (CC BY 4.0) |
+| LightsPunctualLamp | Spot and point lights from the file | DGG (CC BY 4.0) |
+
+CC BY 4.0: <https://creativecommons.org/licenses/by/4.0/>. CC0:
+<https://creativecommons.org/publicdomain/zero/1.0/>.
 
 ### Getting the APK onto a phone
 
@@ -193,8 +223,8 @@ cd android
 ./gradlew installDebug        # build and install on the plugged-in phone
 ```
 
-Gradle compiles the shaders with the NDK's `glslc` into the APK's `assets/shaders/`, and builds
-`libengine.so` from the top-level `CMakeLists.txt`. Opening `android/` in Android Studio works
+Gradle compiles the shaders with the NDK's `glslc` into the APK's `assets/shaders/`, packs the
+sample models (see above), and builds `libengine.so` from the top-level `CMakeLists.txt`. Opening `android/` in Android Studio works
 too.
 
 ### Signing
@@ -240,6 +270,8 @@ Hold the phone sideways.
 | Right half: drag           | Look around                                    |
 | Right half: quick tap      | Cross-fade to the next animation               |
 | Left half: quick tap       | Next quality preset (low, medium, high)        |
+| Right half: hold still, lift | Next model: the demo scene, then the models in the APK, then files opened |
+| Left half: hold still, lift  | Open a model file with the system's file picker (`.glb`) |
 
 The camera flies where it looks: look up and push forward to climb.
 
@@ -273,10 +305,13 @@ adb logcat -s engine
 shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/ (by Gradle on Android)
 src/app.c           The "game", shared by every platform: demo scene or model, animation, a frame
 src/main.c          Desktop entry point: command line and main loop
+android/app/src/main/java/.../EngineActivity.java
+                    The Android activity: NativeActivity plus the file picker
 src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O (from the APK on Android)
 src/math/vmath.h    Header-only vectors, matrices and quaternions
 src/platform/
   window.h          What the engine needs from a platform: a surface, its size, time, Controls
+  window_common     What both platforms share (files the user opened)
   window_glfw       Desktop: GLFW window, keyboard and mouse
   window_android    Android: the activity's window and touch controls
   android_main      Android entry point: the activity lifecycle and main loop
@@ -307,7 +342,7 @@ src/render/
 tests/              Unit tests (CTest)
 third_party/        cgltf, stb_image and stb_easy_font (single-header libraries)
 tools/              Helper scripts
-android/            Gradle project for the APK (manifest, icon, shader compilation)
+android/            Gradle project for the APK (manifest, icon, shader compilation, bundled models)
 .github/workflows/  CI: desktop builds and tests, the APK and its releases
 ```
 
@@ -481,9 +516,24 @@ SSAO projecting its samples) undo the turn first, with `image_to_camera_ndc` and
 `camera_to_image_ndc` in `scene.glsl`; `SceneData.proj` stays unrotated for them. Full-screen
 passes that only look at neighbouring pixels (bloom, tone mapping, FXAA) don't care.
 
-**Files.** Models, shaders and environments live inside the APK, not on a file system:
-`file_read` reads them through Android's `AAssetManager` (`file.c`), and the shader directory
-is just `shaders`.
+**Files.** Shaders and the bundled models live inside the APK, not on a file system:
+`file_read_all` reads relative paths through Android's `AAssetManager` (`file.c`), and the
+shader directory is just `shaders`. cgltf reads models through the same function (its file
+callbacks, in `gltf_loader.c`), so a `.gltf` inside the APK finds its `.bin` and textures
+there too. Absolute paths are ordinary files.
+
+**Opening a file.** A phone's files mostly belong to other apps (Downloads, Drive), and an app
+can't open them by path. It asks the system's file picker, which hands back a *content URI*,
+a handle the app is allowed to read once. Showing the picker and receiving its answer are
+Java calls with no NDK equivalent, so the activity is `EngineActivity`, a `NativeActivity`
+with a few lines of Java. Holding a finger on the left half makes native code call its
+`openModelFile()` through JNI (attaching the native thread to Java first). The picker's answer
+arrives in `onActivityResult`, on Android's UI thread; a Java thread copies the file into the
+app's cache folder and calls `nativeFileOpened(path)`, a C function registered with
+`RegisterNatives`. That runs on the UI thread too, so it only stores the path under a mutex and
+wakes `android_main`'s thread, which hands it to the app as `Controls.open_path`, like a file
+dropped on a desktop window. Only single-file models work this way: a `.gltf` whose textures
+are separate files arrives without them.
 
 **Errors.** On a desktop, a fatal error prints to the terminal. A phone has no terminal, and
 the app would just vanish, so on Android the log also keeps its last 64 messages in memory and
@@ -856,7 +906,7 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
   at a render scale of 0.75 that's about half the work
 - `mediump` in the lighting shader, where it's safe (colours, not positions or the GGX
   distribution, whose tiny values at low roughness don't fit in 16 bits)
-- Loading a model on Android (from the APK's assets, or a file the user picks)
+- Opening `.glb` files from Android's Files app directly ("Open with"), and a menu of models
 - Gyroscope look on phones, and gamepad support on both platforms
 - Subpasses for tile-based mobile GPUs: e.g. the lighting pass reading the prepass's results
   straight from on-chip memory instead of storing and reloading them

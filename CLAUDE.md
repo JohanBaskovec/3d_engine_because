@@ -42,6 +42,11 @@ works, slowly: the demo runs at about 8 fps.
   `keydown n` and `keyup n`.
 - **Test models**: `tools/fetch_sample_models.sh [--sponza] [--hdri]` downloads Khronos sample
   models into `assets/models/` (gitignored, like `assets/environments/`). Never commit assets.
+  The APK packs those named in `android/bundled_models.txt`: only add models whose license
+  allows redistribution (CC0, CC BY), and credit them in the README's "Models in the APK".
+- **Switching models**: several model paths on the command line; M cycles (the demo scene
+  first). Test a change to scene setup by switching through models under `--validation`:
+  `app_show_model` unloads and reloads everything that depends on the model.
 - **Sponza view**: `--camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15`. `--camera` takes degrees, with
   yaw 0 looking down −Z: to face a target, yaw = atan2(dx, −dz).
 
@@ -83,7 +88,9 @@ works, slowly: the demo runs at about 8 fps.
 - **Frame flow**: `renderer_draw_model` and `renderer_draw_light` only queue. `renderer_end_frame`
   resolves the queue into `FrameDraw`s, which the shadow, prepass and lighting passes all share,
   then records every pass.
-- **Demo scene**: it is only created and drawn when no model is loaded.
+- **Demo scene**: it is only created and drawn when no model is loaded. Everything that
+  depends on the model (camera, lighting, sky, floor) is set in `scene_load` (`app.c`), which
+  runs again on each switch; one-off setup goes in `app_init`.
 - **Quality presets** (`app.c`): desktop starts on high, Android on low. High is the reference
   look: pixel checks run there (it's the default). Presets only turn things off or down; changing
   one waits for the GPU and recreates targets, so anything sized by the render scale or the
@@ -98,6 +105,10 @@ works, slowly: the demo runs at about 8 fps.
 - **Platforms**: `app.c` (scene, animation, a frame) is shared. Platform code sits behind
   `platform/window.h`: `window_glfw.c` on desktop, `window_android.c` and `android_main.c` on
   Android. New input goes into `Controls`, not straight into GLFW calls from the app.
+- **Java (Android)**: `EngineActivity.java` only does what native code can't (the file
+  picker). Native code calls it through JNI; it calls back into `nativeFileOpened`, which is
+  registered with `RegisterNatives` and runs on Android's UI thread, so it only stores the path
+  under a mutex. Keep the Java side that small.
 - **Surface loss (Android)**: the surface and swapchain can disappear at any time
   (`renderer_release_surface`), and `renderer_begin_frame` returns false until one comes back.
   Everything else must survive that.

@@ -4,6 +4,8 @@
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include <string.h>
+
 #include "core/log.h"
 
 /* Mouse-look speed: radians per pixel of mouse movement. */
@@ -37,6 +39,11 @@ static void scroll_callback(GLFWwindow* handle, double dx, double dy) {
     window->input.scroll_dy += dy;
 }
 
+/* A file dragged from the file manager and dropped on the window. */
+static void drop_callback(GLFWwindow* handle, int count, const char** paths) {
+    if (count > 0) window_file_opened(glfwGetWindowUserPointer(handle), paths[0]);
+}
+
 void window_init(Window* window, const char* title, int width, int height) {
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit()) FATAL("glfwInit failed");
@@ -55,6 +62,7 @@ void window_init(Window* window, const char* title, int width, int height) {
     glfwSetFramebufferSizeCallback(handle, framebuffer_size_callback);
     glfwSetCursorPosCallback(handle, cursor_pos_callback);
     glfwSetScrollCallback(handle, scroll_callback);
+    glfwSetDropCallback(handle, drop_callback);
 }
 
 void window_shutdown(Window* window) {
@@ -117,6 +125,7 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   Mouse wheel             : change movement speed
  *   N                       : next animation
  *   P                       : next quality preset
+ *   M                       : next model (of those given on the command line)
  *   Esc                     : quit
  */
 void window_read_controls(Window* window, Controls* out) {
@@ -144,5 +153,14 @@ void window_read_controls(Window* window, Controls* out) {
     bool quality = key(handle, GLFW_KEY_P);
     out->next_quality = quality && !in->quality_key_was_down;
     in->quality_key_was_down = quality;
+    bool model = key(handle, GLFW_KEY_M);
+    out->next_model = model && !in->model_key_was_down;
+    in->model_key_was_down = model;
     out->quit = key(handle, GLFW_KEY_ESCAPE);
+
+    if (window->opened_path[0]) {
+        memcpy(window->open_path, window->opened_path, sizeof(window->open_path));
+        window->opened_path[0] = '\0';
+        out->open_path = window->open_path;
+    }
 }

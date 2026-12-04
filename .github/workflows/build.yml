@@ -69,6 +69,11 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
           echo "ENGINE_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
 
+      # The sample models packed into the APK (never committed: see
+      # android/bundled_models.txt for which, and the README for credits).
+      - name: Fetch the bundled sample models
+        run: tools/fetch_sample_models.sh $(sed 's/#.*//' android/bundled_models.txt)
+
       - name: Build the APK
         working-directory: android
         env:

@@ -74,6 +74,7 @@ set(ENGINE_SOURCES
     src/app.c
     src/core/log.c
     src/core/file.c
+    src/platform/window_common.c
     src/scene/demo_scene.c
     src/scene/fly_camera.c
     src/render/gpu_context.c

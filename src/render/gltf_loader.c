@@ -665,9 +665,27 @@ static bool check_required_extensions(const cgltf_data* data) {
     return ok;
 }
 
+/* cgltf reads the .gltf/.glb and its buffers through these, so they come
+ * from wherever file_read_all finds files: on Android, from inside the APK. */
+static cgltf_result read_file(const cgltf_memory_options* memory, const cgltf_file_options* file, const char* path,
+                              cgltf_size* size, void** data) {
+    (void)memory;
+    (void)file;
+    size_t n = 0;
+    *data = file_read_all(path, &n);
+    *size = n;
+    return *data ? cgltf_result_success : cgltf_result_file_not_found;
+}
+
+static void release_file(const cgltf_memory_options* memory, const cgltf_file_options* file, void* data) {
+    (void)memory;
+    (void)file;
+    free(data);
+}
+
 bool gltf_load(Renderer* r, const char* path, Model* out) {
     double start = window_time();
-    cgltf_options options = {0};
+    cgltf_options options = {.file = {.read = read_file, .release = release_file}};
     cgltf_data* data = NULL;
 
     cgltf_result result = cgltf_parse_file(&options, path, &data);

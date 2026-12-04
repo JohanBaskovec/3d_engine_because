@@ -7,12 +7,12 @@
         android:version="0x00401000"
         android:required="true" />
 
-    <!-- hasCode="false": no Java or Kotlin at all. NativeActivity is part of
-         Android; it loads libengine.so (lib_name below) and calls into it. -->
+    <!-- EngineActivity is Android's NativeActivity, which loads libengine.so
+         (lib_name below) and calls into it, plus the file picker, the one
+         thing native code can't show by itself (see EngineActivity.java). -->
     <application
         android:label="Engine"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false"
         android:appCategory="game"
         android:isGame="true">
 
@@ -20,7 +20,7 @@
              restarting the activity when the screen turns or the keyboard
              changes: the engine just sees a window resize instead. -->
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".EngineActivity"
             android:exported="true"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"

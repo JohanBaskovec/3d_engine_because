@@ -6,6 +6,7 @@
 #include <android/input.h>
 #include <android/native_window.h>
 #include <math.h>
+#include <string.h>
 #include <time.h>
 
 /*
@@ -16,12 +17,15 @@
  *               slowly for small slides
  *   right half  drag to look around
  *   quick tap   right half: next animation; left half: next quality preset
+ *   hold still  right half: next model; left half: open a file (the system's
+ *               file picker), once the finger lifts
  *
  * The camera flies where it looks, so look up and push forward to climb.
  */
 #define STICK_RADIUS 0.12f            /* finger travel for full speed, as a fraction of the screen height */
 #define LOOK_RADIANS_PER_WIDTH 3.0f   /* turning for a drag across the whole screen width */
 #define TAP_SECONDS 0.25              /* longer than this is a press, not a tap */
+#define HOLD_SECONDS 0.6              /* a press still this long is a hold */
 #define TAP_SLOP 0.02f                /* finger travel still counted as a tap, as a fraction of the height */
 
 static ANativeWindow* native_of(const Window* window) { return (ANativeWindow*)window->native; }
@@ -100,12 +104,16 @@ static void touch_up(Window* window, int32_t id) {
     PlatformInput* in = &window->input;
     if (in->move_stick.active && in->move_stick.id == id) {
         TouchPointer* p = &in->move_stick;
-        if (!p->moved && window_time() - p->down_time < TAP_SECONDS) in->tapped_left = true;
+        double held_for = window_time() - p->down_time;
+        if (!p->moved && held_for < TAP_SECONDS) in->tapped_left = true;
+        if (!p->moved && held_for >= HOLD_SECONDS) in->held_left = true;
         p->active = false;
     }
     if (in->look_drag.active && in->look_drag.id == id) {
         TouchPointer* p = &in->look_drag;
-        if (!p->moved && window_time() - p->down_time < TAP_SECONDS) in->tapped = true;
+        double held_for = window_time() - p->down_time;
+        if (!p->moved && held_for < TAP_SECONDS) in->tapped = true;
+        if (!p->moved && held_for >= HOLD_SECONDS) in->held = true;
         p->active = false;
     }
 }
@@ -169,9 +177,22 @@ void window_read_controls(Window* window, Controls* out) {
     out->look_pitch = -in->look_dy * radians_per_pixel;
     out->next_animation = in->tapped;
     out->next_quality = in->tapped_left;
+    out->next_model = in->held;
+    if (window->opened_path[0]) {
+        memcpy(window->open_path, window->opened_path, sizeof(window->open_path));
+        window->opened_path[0] = '\0';
+        out->open_path = window->open_path;
+    }
 
     in->look_dx = 0.0f;
     in->look_dy = 0.0f;
     in->tapped = false;
     in->tapped_left = false;
+    in->held = false;
+}
+
+bool window_android_take_picker_request(Window* window) {
+    bool requested = window->input.held_left;
+    window->input.held_left = false;
+    return requested;
 }

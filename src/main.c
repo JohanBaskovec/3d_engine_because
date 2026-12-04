@@ -3,10 +3,11 @@
 #include <string.h>
 
 #include "app.h"
+#include "core/array.h"
 #include "core/log.h"
 
 static void print_usage(const char* exe) {
-    printf("Usage: %s [options] [model.gltf | model.glb]\n"
+    printf("Usage: %s [options] [model.gltf | model.glb]...\n"
            "  --validation      enable Vulkan validation layers (default in Debug builds)\n"
            "  --no-validation   disable them\n"
            "  --frames N        exit after N frames (useful for smoke tests)\n"
@@ -43,7 +44,9 @@ static void print_usage(const char* exe) {
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
-           "          P for the next quality preset, Esc to quit.\n",
+           "          P for the next quality preset, M for the next model (the demo scene,\n"
+           "          then the models given), Esc to quit. Drop a model file on the window\n"
+           "          to open it.\n",
            exe);
 }
 
@@ -114,8 +117,15 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
                 exit(EXIT_FAILURE);
             }
             opts.has_sun = true;
-        } else if (argv[i][0] != '-' && !opts.model_path) {
-            opts.model_path = argv[i];
+        } else if (argv[i][0] != '-') {
+            /* Model files: argv lives as long as the program. */
+            static const char* paths[64];
+            if (opts.model_count == ARRAY_COUNT(paths)) {
+                fprintf(stderr, "Too many models (at most %zu)\n", ARRAY_COUNT(paths));
+                exit(EXIT_FAILURE);
+            }
+            paths[opts.model_count++] = argv[i];
+            opts.model_paths = paths;
         } else {
             print_usage(argv[0]);
             exit(strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
@@ -127,6 +137,7 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
 int main(int argc, char** argv) {
     long max_frames = 0;
     AppOptions opts = parse_options(argc, argv, &max_frames);
+    opts.model_hint = opts.model_count > 0 ? "M: next model, or drop a file on the window" : NULL;
 
     Window window;
     window_init(&window, "engine", 1280, 720);

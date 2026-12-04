@@ -10,12 +10,21 @@
  * app, screen off). The Vulkan surface must be destroyed before the window
  * goes, so the renderer drops it then and gets a new one when the window
  * comes back; the device, the scene and the camera all stay.
+ *
+ * Opening a model: the activity is EngineActivity (android/app/src/main/java),
+ * a NativeActivity with a little Java for the system's file picker. Native
+ * code asks it to show the picker (open_file_picker); it copies the chosen
+ * file into the app's cache folder and calls nativeFileOpened with the path,
+ * from Android's UI thread, which hands it over to android_main's thread.
  */
 #include <android/native_window.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
+#include <jni.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/system_properties.h>
 
 #include "app.h"
@@ -29,6 +38,7 @@
 /* Error reports go to the shared Download folder, where the Files app shows
  * them. If Android refuses (older versions), to the app's own folder. */
 #define REPORT_PATH "/sdcard/Download/engine-log.txt"
+#define MAX_BUNDLED_MODELS 64 /* models packed in the APK's assets/models */
 
 typedef struct AndroidState {
     Window window;
@@ -40,6 +50,96 @@ typedef struct AndroidState {
 
 /* For the fatal error handler, which gets called from deep inside the engine. */
 static struct android_app* g_android;
+
+/* ---------------------------------------------------------------------------
+ * Opening a file (see the top of this file)
+ * ------------------------------------------------------------------------- */
+
+/* Written by Android's UI thread, read by android_main's: guarded. */
+static pthread_mutex_t g_opened_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_opened_path[WINDOW_PATH_MAX];
+static bool g_opened, g_open_failed;
+
+static void JNICALL native_file_opened(JNIEnv* env, jclass cls, jstring path) {
+    (void)cls;
+    const char* chars = path ? (*env)->GetStringUTFChars(env, path, NULL) : NULL;
+    pthread_mutex_lock(&g_opened_lock);
+    if (chars && strlen(chars) < sizeof(g_opened_path)) {
+        memcpy(g_opened_path, chars, strlen(chars) + 1);
+        g_opened = true;
+    } else {
+        g_open_failed = true;
+    }
+    pthread_mutex_unlock(&g_opened_lock);
+    if (chars) (*env)->ReleaseStringUTFChars(env, path, chars);
+    /* android_main may be asleep (the app was in the background while the
+     * picker was up): wake it. */
+    if (g_android) ALooper_wake(g_android->looper);
+}
+
+/* Calls into the activity's Java code from this (native) thread, which Java
+ * has to know about first: AttachCurrentThread. */
+static JNIEnv* attach_java(struct android_app* android) {
+    JNIEnv* env = NULL;
+    JavaVM* vm = android->activity->vm;
+    return (*vm)->AttachCurrentThread(vm, &env, NULL) == JNI_OK ? env : NULL;
+}
+
+static void detach_java(struct android_app* android) {
+    JavaVM* vm = android->activity->vm;
+    (*vm)->DetachCurrentThread(vm);
+}
+
+/* A Java exception left pending would break the next JNI call: log it and
+ * clear it. */
+static bool java_failed(JNIEnv* env) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    (*env)->ExceptionDescribe(env); /* to logcat */
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+/* Tells Java which C function nativeFileOpened is. (The alternative, a
+ * function named Java_dev_because_engine_EngineActivity_nativeFileOpened,
+ * is only found in libraries Java loaded itself, and NativeActivity loads
+ * ours its own way.) */
+static void register_natives(struct android_app* android) {
+    JNIEnv* env = attach_java(android);
+    if (!env) return;
+    jclass cls = (*env)->GetObjectClass(env, android->activity->clazz);
+    JNINativeMethod method = {"nativeFileOpened", "(Ljava/lang/String;)V", (void*)native_file_opened};
+    if ((*env)->RegisterNatives(env, cls, &method, 1) != JNI_OK || java_failed(env)) {
+        LOG_WARN("Opening files is unavailable (no EngineActivity)");
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    detach_java(android);
+}
+
+static void open_file_picker(struct android_app* android) {
+    JNIEnv* env = attach_java(android);
+    if (!env) return;
+    jclass cls = (*env)->GetObjectClass(env, android->activity->clazz);
+    jmethodID method = (*env)->GetMethodID(env, cls, "openModelFile", "()V");
+    if (method && !java_failed(env)) {
+        (*env)->CallVoidMethod(env, android->activity->clazz, method);
+        java_failed(env);
+    } else {
+        java_failed(env);
+        LOG_WARN("Opening files is unavailable (no EngineActivity)");
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    detach_java(android);
+}
+
+/* Hands a file the UI thread opened to the app's controls. */
+static void take_opened_file(AndroidState* s) {
+    pthread_mutex_lock(&g_opened_lock);
+    if (g_opened) window_file_opened(&s->window, g_opened_path);
+    bool failed = g_open_failed;
+    g_opened = g_open_failed = false;
+    pthread_mutex_unlock(&g_opened_lock);
+    if (failed && s->app) app_show_message(s->app, "Could not open that file");
+}
 
 static bool can_render(const AndroidState* s) { return s->app && s->window.native && s->focused; }
 
@@ -57,7 +157,16 @@ static void handle_command(struct android_app* android, int32_t command) {
                 opts.stats = true; /* no window title to show them in */
                 opts.quality = QUALITY_LOW;
                 opts.quality_hint = "tap the left half to change";
+                /* The models packed into the APK, after the demo scene. */
+                char* bundled[MAX_BUNDLED_MODELS];
+                uint32_t count = file_list_assets("models", bundled, MAX_BUNDLED_MODELS);
+                opts.model_paths = (const char* const*)bundled;
+                opts.model_count = count;
+                opts.start_on_demo = true;
+                opts.floor = true;
+                opts.model_hint = "hold right: next model, hold left: open a .glb file";
                 app_init(s->app, &s->window, &opts);
+                for (uint32_t i = 0; i < count; ++i) free(bundled[i]); /* the app keeps copies */
             } else {
                 renderer_attach_surface(&s->app->renderer);
             }
@@ -189,6 +298,7 @@ void android_main(struct android_app* android) {
     crash_report_init(REPORT_PATH, fallback, device);
     g_android = android;
     log_set_fatal_handler(show_fatal_error);
+    register_natives(android);
     /* A demo is watched, not touched all the time: don't let the screen dim. */
     ANativeActivity_setWindowFlags(android->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
     LOG_INFO("Starting on %s", device);
@@ -205,6 +315,8 @@ void android_main(struct android_app* android) {
         }
         if (android->destroyRequested || !can_render(&state)) continue;
 
+        take_opened_file(&state);
+        if (window_android_take_picker_request(&state.window)) open_file_picker(android);
         Controls controls;
         window_read_controls(&state.window, &controls);
         app_frame(state.app, &controls);

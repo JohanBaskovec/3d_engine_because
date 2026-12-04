@@ -21,8 +21,15 @@ typedef struct Controls {
     bool fast;                               /* move 4x faster */
     bool next_animation;                     /* pressed this frame */
     bool next_quality;                       /* pressed this frame: cycle the quality presets */
+    bool next_model;                         /* pressed this frame: the next model in the list */
+    /* A file the user chose this frame (dropped on the window, or picked
+     * with Android's file picker), or NULL. Valid until the next
+     * window_read_controls. */
+    const char* open_path;
     bool quit;
 } Controls;
+
+#define WINDOW_PATH_MAX 1024
 
 #ifdef __ANDROID__
 /* One finger on the screen, tracked from the moment it touched down. */
@@ -41,6 +48,8 @@ typedef struct PlatformInput {
     float look_dx, look_dy;  /* drag since the last window_read_controls, in pixels */
     bool tapped;             /* a quick tap on the right half since the last window_read_controls */
     bool tapped_left;        /* and on the left half */
+    bool held;               /* a finger held still on the right half, then lifted */
+    bool held_left;          /* and on the left half (window_android_take_picker_request) */
 } PlatformInput;
 #else
 typedef struct PlatformInput {
@@ -51,6 +60,7 @@ typedef struct PlatformInput {
     bool mouse_captured;       /* cursor hidden and locked to the window */
     bool next_key_was_down;    /* for turning the N key into a single press */
     bool quality_key_was_down; /* the same for P */
+    bool model_key_was_down;   /* and for M */
 } PlatformInput;
 #endif
 
@@ -60,7 +70,12 @@ typedef struct Window {
     void* native;
     bool resized; /* set when the drawable size changes; cleared by the renderer */
     PlatformInput input;
+    char opened_path[WINDOW_PATH_MAX]; /* a file chosen since the last window_read_controls ("" = none) */
+    char open_path[WINDOW_PATH_MAX];   /* the one handed out in Controls.open_path */
 } Window;
+
+/* Records a file the user chose, for the next window_read_controls. */
+void window_file_opened(Window* window, const char* path);
 
 /* Fills `out` from this frame's input and resets the per-frame deltas. */
 void window_read_controls(Window* window, Controls* out);

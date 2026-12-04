@@ -89,6 +89,10 @@ and clip planes are scaled to its size.
 The default build type is `Debug`, which turns on Vulkan validation layers. For an optimized
 build use `-DCMAKE_BUILD_TYPE=Release`.
 
+Without a display (CI, a remote machine), `tools/headless_run.sh OUT.png SECONDS [options]` runs
+the engine on a virtual X server (Xvfb) and saves a screenshot; Mesa's software Vulkan driver
+(lavapipe) is enough to run it.
+
 Unit tests (CPU only, for now the animation code) run with:
 
 ```bash

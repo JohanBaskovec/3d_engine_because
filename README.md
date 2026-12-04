@@ -32,8 +32,9 @@ Current state:
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass, and
   coloured lights (try `--night`)
-- Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; GitHub Actions
-  builds the APK on every push and publishes it as a release for `v*` tags
+- Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
+  on screen and saved to a text file. GitHub Actions builds the APK on every push and
+  publishes it as a release for `v*` tags
 
 ## Building
 
@@ -228,10 +229,25 @@ Hold the phone sideways.
 
 The camera flies where it looks: look up and push forward to climb.
 
-### Logs
+### When something goes wrong
 
-The engine logs to logcat with the tag `engine`, including the status line (fps, primitives,
-lights, exposure) every five seconds:
+If the engine hits an error it can't recover from, it shows the error and the last log lines
+on screen (tap to close), and saves them with a description of the phone to
+`Download/engine-log.txt`, which the Files app can open and share. If it crashes outright (in
+the GPU driver, say), there's no screen, but the same file gets the log and a backtrace.
+On Android versions that refuse access to Download (10 and older), the file goes to
+`Android/data/dev.because.engine/files/` instead.
+
+The backtrace lists library offsets. Each CI run also keeps `libengine.so` with its debug
+information (the `libengine-symbols` artifact), which turns an offset in `libengine.so` into
+a function and line:
+
+```bash
+llvm-addr2line -f -e libengine.so 0x1234
+```
+
+With a computer, logcat has everything, with the tag `engine` (including the status line,
+fps, primitives, lights and exposure, every five seconds):
 
 ```bash
 adb logcat -s engine
@@ -250,6 +266,8 @@ src/platform/
   window_glfw       Desktop: GLFW window, keyboard and mouse
   window_android    Android: the activity's window and touch controls
   android_main      Android entry point: the activity lifecycle and main loop
+  crash_report      Error reports saved to a text file, also from a crash (signal handlers)
+  error_screen      The error screen, drawn by the CPU (text from stb_easy_font)
 src/scene/
   fly_camera        Free-flying camera controller, driven by Controls
   demo_scene        The built-in demo scene
@@ -272,7 +290,7 @@ src/render/
   gltf_loader       glTF 2.0 -> Model, via cgltf
   renderer          Frame loop, synchronization, samplers, draw calls
 tests/              Unit tests (CTest)
-third_party/        cgltf and stb_image (single-header libraries)
+third_party/        cgltf, stb_image and stb_easy_font (single-header libraries)
 tools/              Helper scripts
 android/            Gradle project for the APK (manifest, icon, shader compilation)
 .github/workflows/  CI: desktop builds and tests, the APK and its releases
@@ -445,6 +463,17 @@ passes that only look at neighbouring pixels (bloom, tone mapping, FXAA) don't c
 **Files.** Models, shaders and environments live inside the APK, not on a file system:
 `file_read` reads them through Android's `AAssetManager` (`file.c`), and the shader directory
 is just `shaders`.
+
+**Errors.** On a desktop, a fatal error prints to the terminal. A phone has no terminal, and
+the app would just vanish, so on Android the log also keeps its last 64 messages in memory and
+`FATAL` calls a handler before exiting (`log_set_fatal_handler`). The handler saves a report
+file, then shows the error on screen. Vulkan may be what failed, so the screen is drawn by
+the CPU: the Vulkan surface is destroyed first (a window takes pictures from one producer at
+a time), then the window's pixels are locked and written directly (`ANativeWindow_lock`),
+with text built from little rectangles (`error_screen.c`). Crashes are harder: after a bad
+memory access the process is about to die and may be in any state, with malloc's lock held,
+say. Signal handlers (`crash_report.c`) then use only calls that are safe there (`open`,
+`write`), write the report, and pass the crash on to Android's own crash reporter.
 
 **Input.** The platform layer turns whatever it has (keys and a mouse, or fingers) into one
 `Controls` struct (`window.h`): how far to move along each axis (-1 to 1, so a half-pushed

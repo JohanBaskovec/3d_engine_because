@@ -100,8 +100,9 @@ if(ANDROID)
     add_library(native_app_glue STATIC ${GLUE_DIR}/android_native_app_glue.c)
     target_include_directories(native_app_glue SYSTEM PUBLIC ${GLUE_DIR})
 
-    add_library(engine SHARED src/platform/android_main.c src/platform/window_android.c ${ENGINE_SOURCES})
-    target_link_libraries(engine PRIVATE native_app_glue third_party vulkan android log m)
+    add_library(engine SHARED src/platform/android_main.c src/platform/window_android.c
+                       src/platform/crash_report.c src/platform/error_screen.c ${ENGINE_SOURCES})
+    target_link_libraries(engine PRIVATE native_app_glue third_party vulkan android nativewindow log m)
     # Nothing in our code calls the activity's entry point, so tell the linker to keep it.
     target_link_options(engine PRIVATE "-uANativeActivity_onCreate")
     # Shaders are packed into the APK's assets/shaders (see android/app/build.gradle.kts).

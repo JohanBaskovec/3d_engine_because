@@ -87,7 +87,10 @@ works, slowly: the demo runs at about 8 fps.
   (never commit it), and compare the image turned upright with an unrotated render.
 - **Android can't be run here**: there's no device or emulator. Check it builds with zero
   warnings and lint is clean, and ask the user to try changes that touch the lifecycle, touch
-  input or rotation on their phone.
+  input or rotation on their phone. Without a computer, the user gets errors from the error
+  screen or `Download/engine-log.txt`; crash offsets resolve with `llvm-addr2line` on the
+  `libengine-symbols` artifact of the same CI run. `error_screen.c` and `crash_report.c` are
+  plain C/POSIX: test changes to them on desktop with a small harness.
 
 ## Style
 

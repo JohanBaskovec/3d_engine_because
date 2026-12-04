@@ -1,8 +1,68 @@
 #include "core/log.h"
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+/* ---------------------------------------------------------------------------
+ * History: a ring of the last LOG_HISTORY_LINES messages
+ * ------------------------------------------------------------------------- */
+
+static char g_history[LOG_HISTORY_LINES][LOG_LINE_LENGTH];
+static unsigned g_history_count; /* messages ever logged; the next one goes to [count % LINES] */
+static FatalHandler g_fatal_handler;
+
+static void remember(char level, const char* fmt, va_list args) {
+    char* line = g_history[g_history_count % LOG_HISTORY_LINES];
+    line[0] = level;
+    line[1] = ' ';
+    vsnprintf(line + 2, LOG_LINE_LENGTH - 2, fmt, args);
+    g_history_count++;
+}
+
+static void remember_text(char level, const char* text) {
+    char* line = g_history[g_history_count % LOG_HISTORY_LINES];
+    size_t length = strlen(text);
+    if (length > LOG_LINE_LENGTH - 3) length = LOG_LINE_LENGTH - 3; /* cut long messages short */
+    line[0] = level;
+    line[1] = ' ';
+    memcpy(line + 2, text, length);
+    line[2 + length] = '\0';
+    g_history_count++;
+}
+
+static unsigned history_first(void) {
+    return g_history_count > LOG_HISTORY_LINES ? g_history_count - LOG_HISTORY_LINES : 0;
+}
+
+void log_history(char* out, size_t size) {
+    if (size == 0) return;
+    size_t used = 0;
+    out[0] = '\0';
+    for (unsigned i = history_first(); i < g_history_count && used + 1 < size; ++i) {
+        int n = snprintf(out + used, size - used, "%s\n", g_history[i % LOG_HISTORY_LINES]);
+        if (n < 0) break;
+        used += (size_t)n < size - used ? (size_t)n : size - used - 1;
+    }
+}
+
+#ifndef _WIN32
+void log_history_write(int fd) {
+    for (unsigned i = history_first(); i < g_history_count; ++i) {
+        const char* line = g_history[i % LOG_HISTORY_LINES];
+        if (write(fd, line, strlen(line)) < 0 || write(fd, "\n", 1) < 0) return;
+    }
+}
+#endif
+
+void log_set_fatal_handler(FatalHandler handler) { g_fatal_handler = handler; }
+
+static const char* level_letters = "IWE";
 
 #ifdef __ANDROID__
 /* Apps have no terminal on Android: messages go to the system log, read with
@@ -20,21 +80,16 @@ static int android_priority(LogLevel level) {
 }
 
 void log_message(LogLevel level, const char* fmt, ...) {
-    va_list args;
+    va_list args, copy;
     va_start(args, fmt);
+    va_copy(copy, args);
     __android_log_vprint(android_priority(level), ANDROID_TAG, fmt, args);
+    remember(level_letters[level], fmt, copy);
+    va_end(copy);
     va_end(args);
 }
 
-void engine_fatal(const char* file, int line, const char* fmt, ...) {
-    char message[1024];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(message, sizeof(message), fmt, args);
-    va_end(args);
-    __android_log_print(ANDROID_LOG_FATAL, ANDROID_TAG, "%s:%d: %s", file, line, message);
-    exit(EXIT_FAILURE);
-}
+static void print_fatal(const char* message) { __android_log_write(ANDROID_LOG_FATAL, ANDROID_TAG, message); }
 #else
 static const char* level_prefix(LogLevel level) {
     switch (level) {
@@ -48,25 +103,41 @@ static const char* level_prefix(LogLevel level) {
 void log_message(LogLevel level, const char* fmt, ...) {
     FILE* out = level == LOG_LEVEL_INFO ? stdout : stderr;
     fprintf(out, "%s ", level_prefix(level));
-    va_list args;
+    va_list args, copy;
     va_start(args, fmt);
+    va_copy(copy, args);
     vfprintf(out, fmt, args);
+    remember(level_letters[level], fmt, copy);
+    va_end(copy);
     va_end(args);
     fputc('\n', out);
     fflush(out);
 }
 
-void engine_fatal(const char* file, int line, const char* fmt, ...) {
-    fprintf(stderr, "[fatal] %s:%d: ", file, line);
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
-    va_end(args);
-    fputc('\n', stderr);
+static void print_fatal(const char* message) {
+    fprintf(stderr, "[fatal] %s\n", message);
     fflush(stderr);
-    exit(EXIT_FAILURE);
 }
 #endif
+
+void engine_fatal(const char* file, int line, const char* fmt, ...) {
+    char text[LOG_LINE_LENGTH * 2];
+    int n = snprintf(text, sizeof(text), "%s:%d: ", file, line);
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text + n, sizeof(text) - (size_t)n, fmt, args);
+    va_end(args);
+    print_fatal(text);
+    remember_text('F', text);
+
+    /* An error inside the handler must not call it again. */
+    static bool in_handler = false;
+    if (g_fatal_handler && !in_handler) {
+        in_handler = true;
+        g_fatal_handler(text);
+    }
+    exit(EXIT_FAILURE);
+}
 
 const char* vk_result_string(VkResult result) {
     switch (result) {

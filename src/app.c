@@ -144,9 +144,29 @@ static bool is_blend(const App* app, int32_t motion) {
     return app->blend_a >= 0 && motion == (int32_t)app->model.animation_count;
 }
 
+/* Play mode comes after the blend (a model with walk and run has both). */
+static bool is_play(const App* app, int32_t motion) {
+    return app->has_gaits && motion == (int32_t)app->model.animation_count + 1;
+}
+
 /* The MIX layers of a motion, mixed in at `fade` over what's below them
  * (1: replacing it). */
 static uint32_t motion_layers(const App* app, int32_t motion, float time, float fade, AnimationLayer* out) {
+    if (is_play(app, motion)) {
+        /* Idle, walk and run, shared out by the character's speed. */
+        int32_t animations[3];
+        float times[3], shares[3], weights[3];
+        uint32_t count = character_shares(&app->character, &app->gaits, &app->model, animations, times, shares);
+        for (uint32_t i = 0; i < count; ++i) shares[i] *= fade;
+        animation_mix_weights(shares, count, weights);
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            /* Without an idle animation, the pose below (the rest pose) stands in. */
+            if (animations[i] < 0 || weights[i] <= 0.0f) continue;
+            out[n++] = (AnimationLayer){.animation = animations[i], .time = times[i], .weight = weights[i]};
+        }
+        return n;
+    }
     if (!is_blend(app, motion)) {
         out[0] = (AnimationLayer){.animation = motion, .time = time, .weight = fade};
         return 1;
@@ -163,6 +183,7 @@ static uint32_t motion_layers(const App* app, int32_t motion, float time, float 
 
 /* Moves a motion's time on by dt (seconds at normal speed). */
 static void motion_advance(const App* app, int32_t motion, float dt, float* time) {
+    if (is_play(app, motion)) return; /* the character keeps its own time (play_update) */
     if (!is_blend(app, motion)) {
         *time += dt;
         return;
@@ -172,6 +193,7 @@ static void motion_advance(const App* app, int32_t motion, float dt, float* time
 }
 
 static const char* motion_name(const App* app, int32_t motion) {
+    if (is_play(app, motion)) return "play";
     if (motion < 0 || motion > (int32_t)app->model.animation_count) return "rest pose";
     return is_blend(app, motion) ? "blend" : app->model.animations[motion].name;
 }
@@ -197,6 +219,21 @@ static void setup_blending(App* app, bool first) {
         app->animation = count;
         app->anim_time = 0.0f;
         motion_advance(app, app->animation, opts->anim_time, &app->anim_time);
+    }
+
+    /* Play mode needs walk and run cycles, and how fast each moves. */
+    app->character = (Character){0};
+    app->has_gaits = app->posed && character_find_gaits(model, &app->gaits);
+    if (app->has_gaits) {
+        const CharacterGaits* g = &app->gaits;
+        LOG_INFO("Gaits: '%s' at %.3g units/s, '%s' at %.3g units/s, idle '%s'%s", model->animations[g->walk].name,
+                 g->walk_speed, model->animations[g->run].name, g->run_speed,
+                 g->idle >= 0 ? model->animations[g->idle].name : "(rest pose)",
+                 g->root_node >= 0 ? ", root motion" : ", in place");
+    }
+    if (first && opts->play) {
+        if (app->has_gaits) app->animation = count + 1;
+        else app_show_message(app, "--play: this model has no walk and run cycles");
     }
 
     app->additive = first && opts->additive < count ? opts->additive : -1;
@@ -250,6 +287,21 @@ static void scene_load(App* app, uint32_t index, bool first) {
         bounds_min = app->pose.bounds_min;
         bounds_max = app->pose.bounds_max;
     }
+    app->model_transform = mat4_identity();
+    app->model_height = fmaxf(bounds_max.y - bounds_min.y, 1e-3f);
+    app->model_ground = bounds_min.y;
+    app->model_size = fmaxf(app->model_height, fmaxf(bounds_max.x - bounds_min.x, bounds_max.z - bounds_min.z));
+    if (app->has_gaits && app->gaits.root_node >= 0) {
+        /* Root motion: the root stays where it is in the walk's first frame,
+         * and the character's own movement replaces the cycle's. */
+        ModelPose first_frame;
+        model_pose_init(model, &first_frame);
+        model_pose_update(model, &first_frame, app->gaits.walk, 0.0f);
+        Mat4 root = first_frame.node_world[app->gaits.root_node];
+        app->pin_x = MAT4_AT(root, 0, 3);
+        app->pin_z = MAT4_AT(root, 2, 3);
+        model_pose_free(&first_frame);
+    }
     float radius = bounds_radius(bounds_min, bounds_max);
     app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
     if (app->has_model) frame_model(&app->camera, bounds_min, bounds_max);
@@ -263,6 +315,18 @@ static void scene_load(App* app, uint32_t index, bool first) {
         app->floor_transform =
             mat4_mul(mat4_translate(vec3(center.x, bounds_min.y, center.z)), mat4_scale(vec3(s, s, s)));
     }
+    /* Play mode keeps the character on the floor, or near the model without one. */
+    Vec3 center = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
+    app->play_lo = vec3_sub(center, vec3(5.0f * radius, 0.0f, 5.0f * radius));
+    app->play_hi = vec3_add(center, vec3(5.0f * radius, 0.0f, 5.0f * radius));
+    if (app->has_floor) {
+        Vec4 lo = mat4_mul_vec4(app->floor_transform, vec4_from_vec3(app->floor.bounds_min, 1.0f));
+        Vec4 hi = mat4_mul_vec4(app->floor_transform, vec4_from_vec3(app->floor.bounds_max, 1.0f));
+        float margin = 0.5f * fmaxf(bounds_max.x - bounds_min.x, bounds_max.z - bounds_min.z);
+        app->play_lo = vec3(lo.x + margin, 0.0f, lo.z + margin);
+        app->play_hi = vec3(hi.x - margin, 0.0f, hi.z - margin);
+    }
+    app->follow_distance = 0.0f; /* set on entering play mode */
     if (first && opts->has_camera) {
         app->camera.position = vec3(opts->camera[0], opts->camera[1], opts->camera[2]);
         app->camera.yaw = vm_radians(opts->camera[3]);
@@ -424,7 +488,14 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     }
     if (app->posed && app->model.animation_count > 0) {
         const Model* model = &app->model;
-        if (is_blend(app, app->animation)) {
+        if (is_play(app, app->animation)) {
+            int32_t animations[3];
+            float times[3], shares[3];
+            character_shares(&app->character, &app->gaits, model, animations, times, shares);
+            append(text, sizeof(text), "\nPlaying at %.2g units/s: idle %.0f%%, walk %.0f%%, run %.0f%%",
+                   app->character.speed, 100.0f * shares[0], 100.0f * shares[1], 100.0f * shares[2]);
+            if (app->opts.play_hint) append(text, sizeof(text), "\n  %s", app->opts.play_hint);
+        } else if (is_blend(app, app->animation)) {
             append(text, sizeof(text), "\n%s %.0f%% + %s %.0f%%", model->animations[app->blend_a].name,
                    100.0f * (1.0f - app->blend_weight), model->animations[app->blend_b].name,
                    100.0f * app->blend_weight);
@@ -438,6 +509,63 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     }
     if (app->message[0] && window_time() < app->message_until) append(text, sizeof(text), "\n%s", app->message);
     renderer_set_overlay_text(renderer, text);
+}
+
+/* The camera in play mode: it orbits a point above the character's
+ * position, at follow_distance. */
+#define FOLLOW_LOOK_HEIGHT 0.7f            /* times the model's height */
+#define FOLLOW_HIGHEST_PITCH 0.35f         /* radians: looking up a little */
+#define FOLLOW_LOWEST_PITCH (-1.2f)        /* and down steeply */
+#define FOLLOW_START_PITCH (-0.3f)         /* at most, on entering play mode */
+static Vec3 follow_target(const App* app) {
+    float height = app->model_ground + FOLLOW_LOOK_HEIGHT * app->model_height;
+    return vec3_add(app->character.position, vec3(0.0f, height, 0.0f));
+}
+
+static void place_follow_camera(App* app) {
+    FlyCamera* cam = &app->camera;
+    cam->position = vec3_sub(follow_target(app), vec3_scale(fly_camera_forward(cam), app->follow_distance));
+    /* Not under the floor: slide up instead. */
+    cam->position.y = fmaxf(cam->position.y, app->model_ground + 0.1f * app->model_height);
+}
+
+/* Entering play mode: the camera turns towards the character, staying
+ * about as far away as it was. */
+static void start_follow_camera(App* app) {
+    FlyCamera* cam = &app->camera;
+    Vec3 to_target = vec3_sub(follow_target(app), cam->position);
+    float distance = vec3_length(to_target);
+    if (distance > 1e-4f) {
+        cam->yaw = atan2f(to_target.x, -to_target.z);
+        cam->pitch = asinf(fmaxf(-1.0f, fminf(1.0f, to_target.y / distance)));
+    }
+    /* Looking down a little shows the ground ahead. */
+    cam->pitch = fmaxf(FOLLOW_LOWEST_PITCH, fminf(FOLLOW_START_PITCH, cam->pitch));
+    app->follow_distance = fmaxf(1.5f * app->model_size, fminf(2.5f * app->model_size, distance));
+}
+
+/* A frame of play mode: looking turns the camera around the character,
+ * moving walks it, relative to where the camera looks. */
+static void play_update(App* app, const Controls* controls, float dt) {
+    FlyCamera* cam = &app->camera;
+    if (app->follow_distance <= 0.0f) start_follow_camera(app);
+    cam->yaw = fmodf(cam->yaw + controls->look_yaw, 2.0f * VM_PI);
+    cam->pitch = fmaxf(FOLLOW_LOWEST_PITCH, fminf(FOLLOW_HIGHEST_PITCH, cam->pitch + controls->look_pitch));
+    /* The wheel (a 20% step a notch) zooms. */
+    app->follow_distance *= powf(1.2f, -controls->speed_steps);
+    app->follow_distance = fmaxf(0.5f * app->model_size, fminf(20.0f * app->model_size, app->follow_distance));
+
+    /* Keys walk, or run with Shift; a stick sets the pace by how far it's
+     * pushed, up to a run. */
+    Vec2 input = {controls->move_right, controls->move_forward};
+    float length = sqrtf(input.x * input.x + input.y * input.y);
+    if (length > 1.0f) input = (Vec2){input.x / length, input.y / length};
+    const CharacterGaits* g = &app->gaits;
+    float target_speed = controls->fast || controls->analog_move ? g->run_speed : g->walk_speed;
+    character_update(&app->character, g, &app->model, input, target_speed, cam->yaw, dt, app->play_lo,
+                     app->play_hi);
+    app->model_transform = character_transform(&app->character);
+    place_follow_camera(app);
 }
 
 bool app_frame(App* app, const Controls* controls) {
@@ -454,7 +582,6 @@ bool app_frame(App* app, const Controls* controls) {
     } else if (controls->next_model && app->path_count > 0) {
         app_show_model(app, (app->current + 1) % (app->path_count + 1));
     }
-    fly_camera_update(&app->camera, controls, dt);
     if (controls->next_quality) apply_quality(app, (Quality)((app->quality + 1) % QUALITY_COUNT));
     if (app->posed && controls->next_animation && model->animation_count > 0) {
         /* Cross-fade from the current motion (which keeps playing
@@ -462,10 +589,13 @@ bool app_frame(App* app, const Controls* controls) {
         app->fade_from = app->animation;
         app->fade_from_time = app->anim_time;
         app->fade = 0.0f;
-        int32_t motions = (int32_t)model->animation_count + (app->blend_a >= 0 ? 1 : 0);
+        int32_t motions = (int32_t)model->animation_count + (app->blend_a >= 0 ? 1 : 0) + (app->has_gaits ? 1 : 0);
         app->animation = (app->animation + 1) % motions;
         app->anim_time = 0.0f;
-        if (is_blend(app, app->animation)) {
+        if (is_play(app, app->animation)) {
+            app->follow_distance = 0.0f; /* the camera comes round */
+            LOG_INFO("Play mode: %s", app->opts.play_hint ? app->opts.play_hint : "");
+        } else if (is_blend(app, app->animation)) {
             app->blend_clock = 0.0f; /* start the sweep from all a */
             LOG_INFO("Playing a blend of '%s' and '%s'", model->animations[app->blend_a].name,
                      model->animations[app->blend_b].name);
@@ -473,6 +603,10 @@ bool app_frame(App* app, const Controls* controls) {
             LOG_INFO("Playing animation %d: '%s'", app->animation, model->animations[app->animation].name);
         }
     }
+    /* In play mode the controls move the character, and the camera follows;
+     * otherwise they fly the camera (from wherever play mode left it). */
+    if (app->posed && is_play(app, app->animation)) play_update(app, controls, dt);
+    else fly_camera_update(&app->camera, controls, dt);
     if (app->posed) {
         /* The blend weight sweeps from all a to all b and back over 10 s,
          * like a character speeding up to a run and slowing down again. */
@@ -481,7 +615,7 @@ bool app_frame(App* app, const Controls* controls) {
             app->blend_clock += step;
             app->blend_weight = 0.5f - 0.5f * cosf(2.0f * VM_PI * app->blend_clock / BLEND_SWEEP_SECONDS);
         }
-        AnimationLayer layers[5];
+        AnimationLayer layers[8]; /* fading from the blend (2) to play (3), and the additive layer */
         uint32_t n = 0;
         if (app->fade < 1.0f) {
             n += motion_layers(app, app->fade_from, app->fade_from_time, 1.0f, layers + n);
@@ -500,6 +634,12 @@ bool app_frame(App* app, const Controls* controls) {
                                            .node_mask = app->additive_mask};
             app->additive_time += step;
         }
+        /* Cycles with root motion stay in place while the character moves. */
+        bool pinned = app->gaits.root_node >= 0 &&
+                      (is_play(app, app->animation) || (app->fade < 1.0f && is_play(app, app->fade_from)));
+        app->pose.pin_node = pinned ? app->gaits.root_node : -1;
+        app->pose.pin_x = app->pin_x;
+        app->pose.pin_z = app->pin_z;
         model_pose_layers(model, &app->pose, layers, n);
     }
     Camera view = fly_camera_to_camera(&app->camera);
@@ -510,7 +650,7 @@ bool app_frame(App* app, const Controls* controls) {
     if (!preset->ssao && !renderer->show_ao) lighting.ao_radius = 0.0f;
     if (!preset->bloom) lighting.bloom_strength = 0.0f;
     if (!renderer_begin_frame(renderer, &view, &lighting)) return false;
-    if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, mat4_identity());
+    if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, app->model_transform);
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
     else if (!app->has_model) demo_scene_draw(renderer, &app->demo, t);

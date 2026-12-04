@@ -30,6 +30,7 @@ void model_pose_init(const Model* model, ModelPose* pose) {
         pose->scale[i] = alloc_array(nodes, sizeof(Vec3));
         pose->animated[i] = alloc_array(nodes, sizeof(bool));
     }
+    pose->pin_node = -1;
     model_pose_update(model, pose, -1, 0.0f);
 }
 
@@ -264,6 +265,10 @@ void model_pose_layers(const Model* model, ModelPose* pose, const AnimationLayer
         const ModelNode* node = &model->nodes[i];
         Mat4 local = animated[i] ? mat4_from_trs(translation[i], rotation[i], scale[i]) : node->rest_local;
         pose->node_world[i] = node->parent >= 0 ? mat4_mul(pose->node_world[node->parent], local) : local;
+        if ((int32_t)i == pose->pin_node) {
+            MAT4_AT(pose->node_world[i], 0, 3) = pose->pin_x;
+            MAT4_AT(pose->node_world[i], 2, 3) = pose->pin_z;
+        }
     }
 
     /* Joint matrices, and a box around each skin's deformed vertices: every
@@ -370,11 +375,161 @@ void animation_sync_advance(const Model* model, int32_t a, int32_t b, float weig
     *time_b = *phase * db;
 }
 
+void animation_mix_weights(const float* shares, uint32_t count, float* weights) {
+    float total = 0.0f;
+    for (uint32_t i = 0; i < count; ++i) total += shares[i];
+    float sum = fmaxf(1.0f - total, 0.0f); /* the pose below every layer */
+    for (uint32_t i = 0; i < count; ++i) {
+        sum += shares[i];
+        /* With nothing below it, sum == shares[i] and the weight is 1: it replaces. */
+        weights[i] = shares[i] > 0.0f ? shares[i] / sum : 0.0f;
+    }
+}
+
 void animation_blend_layer_weights(float fade, float weight, float* weight_a, float* weight_b) {
-    /* b's layer comes last, so nothing scales it down: it gets fade * weight.
-     * a's layer must leave a with fade * (1 - weight) once b's layer has
-     * scaled everything before it by 1 - fade * weight. */
-    float left = 1.0f - fade * weight;
-    *weight_a = fade >= 1.0f || left <= 0.0f ? 1.0f : fade * (1.0f - weight) / left;
-    *weight_b = fade * weight;
+    float shares[2] = {fade * (1.0f - weight), fade * weight}, weights[2];
+    animation_mix_weights(shares, 2, weights);
+    *weight_a = weights[0];
+    *weight_b = weights[1];
+}
+
+#define GAIT_SAMPLES 64
+
+static Vec3 node_position(const ModelPose* pose, uint32_t node) {
+    Mat4 m = pose->node_world[node];
+    return vec3(MAT4_AT(m, 0, 3), MAT4_AT(m, 1, 3), MAT4_AT(m, 2, 3));
+}
+
+static int compare_floats(const void* a, const void* b) {
+    float x = *(const float*)a, y = *(const float*)b;
+    return (x > y) - (x < y);
+}
+
+Gait animation_measure_gait(const Model* model, int32_t animation) {
+    Gait gait = {0.0f, -1};
+    if (animation < 0 || (uint32_t)animation >= model->animation_count) return gait;
+    const Animation* anim = &model->animations[animation];
+    float duration = anim->duration;
+    if (duration <= 0.0f) return gait;
+    ModelPose pose;
+    model_pose_init(model, &pose);
+    /* Its size: the box around its meshes, or around its nodes in the
+     * animation's first frame if bigger (a skeleton without meshes has an
+     * empty box). */
+    model_pose_update(model, &pose, animation, 0.0f);
+    Vec3 lo = pose.bounds_min, hi = pose.bounds_max;
+    for (uint32_t i = 0; i < model->node_count; ++i) {
+        Vec3 p = node_position(&pose, i);
+        lo = vec3(fminf(lo.x, p.x), fminf(lo.y, p.y), fminf(lo.z, p.z));
+        hi = vec3(fmaxf(hi.x, p.x), fmaxf(hi.y, p.y), fmaxf(hi.z, p.z));
+    }
+    Vec3 size = vec3_sub(hi, lo);
+    float extent = fmaxf(vec3_length(size), 1e-6f);
+
+    /* Root motion: the translated node nearest the top of the hierarchy. */
+    int32_t root = -1, root_depth = 0;
+    for (uint32_t c = 0; c < anim->channel_count; ++c) {
+        if (anim->channels[c].path != ANIMATION_TRANSLATION) continue;
+        int32_t depth = 0;
+        for (int32_t n = model->nodes[anim->channels[c].node].parent; n >= 0; n = model->nodes[n].parent) ++depth;
+        if (root < 0 || depth < root_depth) {
+            root = (int32_t)anim->channels[c].node;
+            root_depth = depth;
+        }
+    }
+    if (root >= 0) {
+        /* Its travel from the first frame to (just before) the loop point. */
+        const float end = 1.0f - 1e-3f;
+        model_pose_update(model, &pose, animation, 0.0f);
+        Vec3 start = node_position(&pose, (uint32_t)root);
+        model_pose_update(model, &pose, animation, duration * end);
+        Vec3 travel = vec3_scale(vec3_sub(node_position(&pose, (uint32_t)root), start), 1.0f / end);
+        float horizontal = sqrtf(travel.x * travel.x + travel.z * travel.z);
+        if (horizontal > 0.1f * extent) {
+            gait.root_node = root;
+            gait.speed = (travel.z > 0.0f ? travel.z : horizontal) / duration;
+            model_pose_free(&pose);
+            return gait;
+        }
+    }
+
+    /* In place: watch the joints (every node, without skins) over a cycle. */
+    uint32_t count = model->joint_count ? model->joint_count : model->node_count;
+    Vec3* positions = malloc(sizeof(Vec3) * count * GAIT_SAMPLES);
+    bool* moves = malloc(sizeof(bool) * count);
+    float* speeds = malloc(sizeof(float) * count * GAIT_SAMPLES);
+    if (!positions || !moves || !speeds) FATAL("Out of memory");
+    for (uint32_t s = 0; s < GAIT_SAMPLES; ++s) {
+        model_pose_update(model, &pose, animation, duration * (float)s / (float)GAIT_SAMPLES);
+        for (uint32_t j = 0; j < count; ++j) {
+            uint32_t node = model->joint_count ? model->joint_nodes[j] : j;
+            positions[s * count + j] = node_position(&pose, node);
+        }
+    }
+    /* Feet move: joints that stay put over the cycle (a root bone on the
+     * ground, say) can't tell the speed. */
+    float ground = FLT_MAX, top = -FLT_MAX;
+    for (uint32_t i = 0; i < count * GAIT_SAMPLES; ++i) {
+        ground = fminf(ground, positions[i].y);
+        top = fmaxf(top, positions[i].y);
+    }
+    /* How tall it is: its box, or without meshes, how high its joints reach. */
+    float height = fmaxf(fmaxf(size.y, top - ground), 1e-6f);
+    for (uint32_t j = 0; j < count; ++j) {
+        Vec3 low = positions[j], high = positions[j];
+        for (uint32_t s = 1; s < GAIT_SAMPLES; ++s) {
+            Vec3 p = positions[s * count + j];
+            low = vec3(fminf(low.x, p.x), fminf(low.y, p.y), fminf(low.z, p.z));
+            high = vec3(fmaxf(high.x, p.x), fmaxf(high.y, p.y), fmaxf(high.z, p.z));
+        }
+        moves[j] = vec3_length(vec3_sub(high, low)) > 0.01f * height;
+    }
+    /* If some joints are named like feet, only those: a long arm swinging
+     * low, or a tail, would look like a foot to the test below. */
+    static const char* const foot_names[] = {"foot", "toe", "ankle", "paw", "hoof"};
+    bool named = false;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t j = 0; j < count; ++j) {
+            const char* name = model->nodes[model->joint_count ? model->joint_nodes[j] : j].name;
+            bool foot = false;
+            for (uint32_t k = 0; k < sizeof(foot_names) / sizeof(foot_names[0]); ++k) {
+                foot = foot || contains_ignoring_case(name, foot_names[k]);
+            }
+            if (pass == 0) named = named || (foot && moves[j]);
+            else if (named && !foot) moves[j] = false;
+        }
+    }
+    float foot_ground = FLT_MAX;
+    for (uint32_t i = 0; i < count * GAIT_SAMPLES; ++i) {
+        if (moves[i % count]) foot_ground = fminf(foot_ground, positions[i].y);
+    }
+
+    /* At each moment, the lowest moving joint is the one on the ground (if
+     * it's down there), and while planted it moves backwards at the speed
+     * the body moves forwards. */
+    float dt = duration / (float)GAIT_SAMPLES;
+    uint32_t n = 0;
+    for (uint32_t s = 0; s < GAIT_SAMPLES; ++s) {
+        int32_t contact = -1;
+        for (uint32_t j = 0; j < count; ++j) {
+            if (moves[j] && (contact < 0 || positions[s * count + j].y < positions[s * count + (uint32_t)contact].y)) {
+                contact = (int32_t)j;
+            }
+        }
+        if (contact < 0 || positions[s * count + (uint32_t)contact].y > foot_ground + 0.03f * height) continue;
+        /* Its forward speed, from the frames either side (the cycle loops). */
+        float ahead = positions[((s + 1) % GAIT_SAMPLES) * count + (uint32_t)contact].z;
+        float behind = positions[((s + GAIT_SAMPLES - 1) % GAIT_SAMPLES) * count + (uint32_t)contact].z;
+        speeds[n++] = -(ahead - behind) / (2.0f * dt);
+    }
+    /* The median shrugs off the moments a foot lands or lifts. */
+    if (n > 0) {
+        qsort(speeds, n, sizeof(float), compare_floats);
+        gait.speed = fmaxf(speeds[n / 2], 0.0f);
+    }
+    free(positions);
+    free(moves);
+    free(speeds);
+    model_pose_free(&pose);
+    return gait;
 }

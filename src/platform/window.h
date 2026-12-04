@@ -18,7 +18,8 @@ typedef struct Controls {
     float move_right, move_up, move_forward; /* -1..1 each; touch gives in-between values */
     float look_yaw, look_pitch;              /* radians to turn this frame (+ = right, up) */
     float speed_steps;                       /* change of movement speed, in 20% steps */
-    bool fast;                               /* move 4x faster */
+    bool fast;                               /* move 4x faster (and run, in play mode) */
+    bool analog_move;                        /* move_* come from a stick: how far it's pushed sets the pace */
     bool next_animation;                     /* pressed this frame */
     bool next_quality;                       /* pressed this frame: cycle the quality presets */
     bool next_model;                         /* pressed this frame: the next model in the list */

@@ -21,6 +21,11 @@ typedef struct ModelPose {
     float* weights;       /* morph target weights, laid out like Model.rest_weights */
     Vec3 *skin_min, *skin_max;   /* per skin: model-space box around the deformed vertices */
     Vec3 bounds_min, bounds_max; /* model-space box around everything */
+    /* Root motion: this node's horizontal position (model-space x and z) is
+     * held at pin_x, pin_z, so an animation that walks forward plays in
+     * place, and whoever moves the model moves it instead. -1 = none. */
+    int32_t pin_node;
+    float pin_x, pin_z;
     /* Scratch space: each node's local transform as layers pile up (0), under
      * the layer being added (1) and at an additive layer's reference time
      * (2), and which nodes they animate; the same for morph weights. */
@@ -80,14 +85,35 @@ int32_t model_find_animation(const Model* model, const char* part);
  * Advances *phase by dt seconds of the blend at `weight` (0: all of a, 1:
  * all of b), and returns each animation's time at the new phase.
  */
+void animation_sync_advance(const Model* model, int32_t a, int32_t b, float weight, float dt, float* phase,
+                            float* time_a, float* time_b);
+
 /* MIX layers apply one after the other, so mixing a blend of a and b (b at
  * `weight`) in at `fade` over the pose below, as
  * (1 - fade) * below + fade * ((1 - weight) * a + weight * b),
  * takes these two layer weights, for a then b. */
 void animation_blend_layer_weights(float fade, float weight, float* weight_a, float* weight_b);
 
-void animation_sync_advance(const Model* model, int32_t a, int32_t b, float weight, float dt, float* phase,
-                            float* time_a, float* time_b);
+/* MIX layers apply one after the other: each moves the pose so far towards
+ * its own. To end with `shares[i]` of each layer's animation (and what's
+ * left of 1 for the pose below them all), layer i needs weight
+ * shares[i] / (that remainder + shares[0..i]): every later layer scales it
+ * down by 1 - its weight. */
+void animation_mix_weights(const float* shares, uint32_t count, float* weights);
+
+/* How a cycle (a walk, a run) moves over the ground. */
+typedef struct Gait {
+    float speed;       /* model units per second, along the model's forward (+Z), at normal speed; 0 = unknown */
+    int32_t root_node; /* the node that travels if the animation moves itself forward (root motion), else -1 */
+} Gait;
+
+/* Measures a cycle's ground speed. If the animation moves the model forward
+ * (its topmost translated node travels over a cycle), that travel is the
+ * speed. If it walks in place, the feet tell: a foot on the ground moves
+ * backwards, relative to the body, exactly as fast as the body moves over
+ * the ground. At each moment the foot is the lowest joint that moves (of
+ * those named like feet, if some are), when it is down near the ground. */
+Gait animation_measure_gait(const Model* model, int32_t animation);
 
 /* Allocates a pose and sets it to the rest pose. */
 void model_pose_init(const Model* model, ModelPose* pose);

@@ -6,6 +6,7 @@
 #include "platform/window.h"
 #include "render/model.h"
 #include "render/renderer.h"
+#include "scene/character.h"
 #include "scene/demo_scene.h"
 #include "scene/fly_camera.h"
 
@@ -72,6 +73,8 @@ typedef struct AppOptions {
     float blend_weight;     /* fixed weight of blend[1], 0 to 1; < 0 sweeps it back and forth */
     int additive;           /* animation added on top of the others; -1 = none */
     const char* additive_node; /* limit it to this node and those below; NULL = all */
+    bool play;              /* start in play mode: walk the model around */
+    const char* play_hint;  /* the controls of play mode, for the overlay */
     bool night;             /* no sun, dim sky */
     bool has_sun;           /* sun_direction given */
     Vec3 sun_direction;
@@ -121,6 +124,19 @@ typedef struct App {
     int32_t additive;     /* animation added on top, or -1 */
     float additive_time;
     float* additive_mask; /* per node, or NULL for all */
+
+    /* Play mode, the motion after the blend when the model has walk and run
+     * cycles: the controls walk the model around, and the camera follows. */
+    bool has_gaits;
+    CharacterGaits gaits;
+    Character character;
+    float follow_distance; /* from the camera to the point it looks at, above the character */
+    float model_height;    /* of the model's first frame, and where its feet are */
+    float model_ground;
+    float model_size;      /* its height or length, whichever is more */
+    Vec3 play_lo, play_hi; /* where it can walk: the floor, less a margin */
+    float pin_x, pin_z;    /* where the root stays, for cycles that move it forward (root motion) */
+    Mat4 model_transform;  /* where the model is drawn: wherever play mode left it */
 
     Quality quality;
 

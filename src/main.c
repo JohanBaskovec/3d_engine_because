@@ -50,6 +50,8 @@ static void print_usage(const char* exe) {
            "  --blend-weight X  how much of B, 0 to 1 (default: sweeps back and forth)\n"
            "  --additive N      add animation N on top, as a change from its first frame\n"
            "  --additive-node S only on node S and those below it\n"
+           "  --play            start in play mode: walk the model around (needs walk and\n"
+           "                    run cycles; N reaches it after the blend)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
@@ -114,6 +116,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.additive = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--additive-node") == 0 && i + 1 < argc) {
             opts.additive_node = argv[++i];
+        } else if (strcmp(argv[i], "--play") == 0) {
+            opts.play = true;
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
         } else if (strcmp(argv[i], "--no-oit") == 0) {
@@ -161,6 +165,7 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
 int main(int argc, char** argv) {
     long max_frames = 0;
     AppOptions opts = parse_options(argc, argv, &max_frames);
+    opts.play_hint = "WASD: walk, Shift: run, mouse: look, wheel: zoom";
     opts.model_hint = opts.model_count > 0 ? "M: next model, or drop a file on the window" : NULL;
 
     Window window;

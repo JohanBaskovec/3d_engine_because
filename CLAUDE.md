@@ -19,7 +19,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   NDK and CMake versions named in `android/app/build.gradle.kts`). CI (`.github/workflows/build.yml`)
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
-  blending). Add tests there for new CPU-side math.
+  blending, gait measurement, the play-mode character). Add tests there for new CPU-side math.
 
 ## Running without a display
 

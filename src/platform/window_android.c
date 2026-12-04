@@ -16,7 +16,9 @@
  *               away from that spot to move (forward, back, sideways), more
  *               slowly for small slides
  *   right half  drag to look around
- *   quick tap   right half: next animation; left half: next quality preset
+ *   quick tap   right half: next animation (after the model's own, a blend
+ *               of its walk and run, then play mode: the stick walks the
+ *               model around); left half: next quality preset
  *   hold still  right half: next model; left half: open a file (the system's
  *               file picker), once the finger lifts
  *
@@ -170,6 +172,7 @@ void window_read_controls(Window* window, Controls* out) {
         }
         out->move_right = dx;
         out->move_forward = -dy; /* screen y grows downwards: sliding up moves forward */
+        out->analog_move = true;
     }
 
     float radians_per_pixel = LOOK_RADIANS_PER_WIDTH / width;

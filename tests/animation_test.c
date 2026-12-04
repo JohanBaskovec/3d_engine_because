@@ -1,12 +1,14 @@
 /* Unit tests for animation playback (animation.c): keyframe interpolation,
  * the node hierarchy, skinned bounds, layers (mixed, masked, additive) and
- * synchronised cycles. Runs on the CPU only. */
+ * synchronised cycles, gait measurement, and the walking character
+ * (character.c). Runs on the CPU only. */
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "render/animation.h"
+#include "scene/character.h"
 
 static int failures = 0;
 
@@ -376,6 +378,199 @@ static void test_sync_advance(void) {
     check_near("all a: a's cycle", phase, 0.75f);
 }
 
+static void test_mix_weights(void) {
+    /* 20% of 1, 30% of 2, 50% of 4, applied as three layers, make 2.8. */
+    float times[1] = {0.0f};
+    float v[3][3] = {{1, 0, 0}, {2, 0, 0}, {4, 0, 0}};
+    AnimationSampler samplers[3] = {
+        {times, v[0], 1, 3, ANIMATION_LINEAR}, {times, v[1], 1, 3, ANIMATION_LINEAR}, {times, v[2], 1, 3, ANIMATION_LINEAR}};
+    AnimationChannel channels[3] = {{0, ANIMATION_TRANSLATION, 0}, {0, ANIMATION_TRANSLATION, 1}, {0, ANIMATION_TRANSLATION, 2}};
+    Animation anims[3];
+    for (int i = 0; i < 3; ++i) {
+        anims[i] = (Animation){.duration = 1.0f, .samplers = samplers, .sampler_count = 3, .channels = &channels[i],
+                               .channel_count = 1};
+    }
+    ModelNode node = rest_node(-1);
+    Model model = {.nodes = &node, .node_count = 1, .animations = anims, .animation_count = 3};
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+    float shares[3] = {0.2f, 0.3f, 0.5f}, weights[3];
+    animation_mix_weights(shares, 3, weights);
+    check(weights[0] == 1.0f, "first layer with nothing below replaces", weights[0], 1.0f);
+    AnimationLayer layers[3];
+    for (int i = 0; i < 3; ++i) layers[i] = (AnimationLayer){.animation = i, .weight = weights[i]};
+    model_pose_layers(&model, &pose, layers, 3);
+    check_near("mixed by shares", node_position(&pose, 0).x, 2.8f);
+    /* Shares short of 1 leave the rest to the pose below (rest: x = 0). */
+    float part[2] = {0.25f, 0.25f};
+    animation_mix_weights(part, 2, weights);
+    layers[0].weight = weights[0];
+    layers[1] = (AnimationLayer){.animation = 1, .weight = weights[1]};
+    model_pose_layers(&model, &pose, layers, 2);
+    check_near("shares over the pose below", node_position(&pose, 0).x, 0.25f * 1.0f + 0.25f * 2.0f);
+    model_pose_free(&pose);
+}
+
+static void test_gait(void) {
+    /* A hip at y = 1 bobbing up and down, and a foot below it. Animation 0
+     * walks in place: the foot slides back 1 unit in 0.5 s on the ground
+     * (2 units/s), then lifts and swings forward. Animation 1 moves the hip
+     * forward 3 units a second (root motion). */
+    float bob_times[3] = {0.0f, 0.5f, 1.0f}, bob[9] = {0, 1, 0, 0, 1.1f, 0, 0, 1, 0};
+    float foot_times[4] = {0.0f, 0.5f, 0.75f, 1.0f};
+    float foot[12] = {0, -1, 0.5f, 0, -1, -0.5f, 0, -0.6f, 0, 0, -1, 0.5f};
+    float travel_times[2] = {0.0f, 1.0f}, travel[6] = {0, 1, 0, 0, 1, 3}, sway[6] = {0, 1, 0, 0.05f, 1, 0};
+    /* And an arm, swinging back and forth even lower than the foot. */
+    float arm[9] = {0, -1.05f, 1, 0, -1.05f, -1, 0, -1.05f, 1};
+    AnimationSampler samplers[5] = {{bob_times, bob, 3, 3, ANIMATION_LINEAR},
+                                    {foot_times, foot, 4, 3, ANIMATION_LINEAR},
+                                    {travel_times, travel, 2, 3, ANIMATION_LINEAR},
+                                    {travel_times, sway, 2, 3, ANIMATION_LINEAR},
+                                    {bob_times, arm, 3, 3, ANIMATION_LINEAR}};
+    AnimationChannel walk_channels[3] = {
+        {0, ANIMATION_TRANSLATION, 0}, {1, ANIMATION_TRANSLATION, 1}, {2, ANIMATION_TRANSLATION, 4}};
+    AnimationChannel root_channels[2] = {{0, ANIMATION_TRANSLATION, 2}, {1, ANIMATION_TRANSLATION, 1}};
+    AnimationChannel sway_channels[2] = {{0, ANIMATION_TRANSLATION, 3}, {1, ANIMATION_TRANSLATION, 1}};
+    Animation anims[3] = {{.duration = 1.0f, .samplers = samplers, .sampler_count = 5, .channels = walk_channels,
+                           .channel_count = 3},
+                          {.duration = 1.0f, .samplers = samplers, .sampler_count = 5, .channels = root_channels,
+                           .channel_count = 2},
+                          {.duration = 1.0f, .samplers = samplers, .sampler_count = 5, .channels = sway_channels,
+                           .channel_count = 2}};
+    ModelNode nodes[3] = {rest_node(-1), rest_node(0), rest_node(0)};
+    nodes[0].translation = vec3(0.0f, 1.0f, 0.0f);
+    nodes[2].translation = vec3(0.0f, -1.05f, 1.0f);
+    /* Named like a foot, the foot is the only joint the walk is measured by. */
+    snprintf(nodes[1].name, sizeof(nodes[1].name), "LeftFoot");
+    Model model = {.nodes = nodes, .node_count = 3, .animations = anims, .animation_count = 3};
+    Gait walk = animation_measure_gait(&model, 0);
+    check_near("in-place walk speed, from the planted foot", walk.speed, 2.0f);
+    check(walk.root_node == -1, "a bobbing hip isn't root motion", (float)walk.root_node, -1.0f);
+    Gait moving = animation_measure_gait(&model, 1);
+    check_near("root motion speed", moving.speed, 3.0f);
+    check(moving.root_node == 0, "root motion node", (float)moving.root_node, 0.0f);
+    /* Without names: any joint that moves can be a foot, but not one that
+     * stays put on the ground (a root bone, say). */
+    ModelNode plain[3] = {nodes[0], rest_node(0), rest_node(-1)};
+    plain[2].translation = vec3(0.0f, -0.01f, 0.0f);
+    Animation plain_walk = anims[0];
+    plain_walk.channel_count = 2; /* hip and foot */
+    Model plain_model = {.nodes = plain, .node_count = 3, .animations = &plain_walk, .animation_count = 1};
+    check_near("a still root bone isn't a foot", animation_measure_gait(&plain_model, 0).speed, 2.0f);
+    Gait swaying = animation_measure_gait(&model, 2);
+    check(swaying.root_node == -1, "a small sway isn't root motion", (float)swaying.root_node, -1.0f);
+
+    /* Pinning the root holds it in place horizontally, not vertically. */
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+    pose.pin_node = 0;
+    pose.pin_x = 0.0f;
+    pose.pin_z = 0.0f;
+    model_pose_update(&model, &pose, 1, 0.5f);
+    check_near("pinned root stays", node_position(&pose, 0).z, 0.0f);
+    check_near("pinned root keeps its height", node_position(&pose, 0).y, 1.0f);
+    check_near("children follow the pinned root", node_position(&pose, 1).z, -0.5f);
+    model_pose_free(&pose);
+}
+
+static void test_character(void) {
+    /* Gaits: walk 1 unit/s with a 1 s cycle, run 4 units/s with a 0.5 s cycle. */
+    Animation anims[3] = {{.name = "Idle", .duration = 2.0f}, {.name = "Walk", .duration = 1.0f},
+                          {.name = "Run", .duration = 0.5f}};
+    ModelNode node = rest_node(-1);
+    Model model = {.nodes = &node, .node_count = 1, .animations = anims, .animation_count = 3};
+    CharacterGaits found;
+    check(character_find_gaits(&model, &found), "finds walk and run", 0.0f, 1.0f);
+    check(found.idle == 0 && found.walk == 1 && found.run == 2, "gaits by name", (float)found.idle, 0.0f);
+    CharacterGaits g = {.idle = 0, .walk = 1, .run = 2, .walk_speed = 1.0f, .run_speed = 4.0f, .root_node = -1};
+    Vec3 lo = vec3(-10.0f, 0.0f, -10.0f), hi = vec3(10.0f, 0.0f, 10.0f);
+    int32_t animations[3];
+    float times[3], shares[3];
+
+    /* Standing still: all idle. */
+    Character c = {.heading = VM_PI};
+    character_shares(&c, &g, &model, animations, times, shares);
+    check_near("still: idle", shares[0], 1.0f);
+    check_near("still: no walk", shares[1] + shares[2], 0.0f);
+
+    /* Pushing forward with the camera looking down -Z, already facing -Z:
+     * speeds up by 1.5 x 4 units/s per second towards the walk speed. */
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("accelerates", c.speed, 0.6f);
+    check_near("moves along its heading", c.position.z, -0.06f);
+    check_near("keeps facing -Z", c.heading, VM_PI);
+    character_shares(&c, &g, &model, animations, times, shares);
+    check_near("slow: idle and walk", shares[0], 0.4f);
+    check_near("slow: walk", shares[1], 0.6f);
+    /* Below the walk speed the cycle plays at speed / walk speed (0.6). */
+    check_near("slow walk cycle", c.phase, 0.06f);
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("reaches the speed asked for", c.speed, 1.0f);
+    /* Much slower, the cycle doesn't slow below half rate. */
+    c = (Character){.speed = 0.2f};
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.2f}, 1.0f, VM_PI, 0.1f, lo, hi);
+    check_near("slowest walk cycle", c.phase, 0.05f);
+
+    /* Halfway between walk and run speeds: half and half, in step; the
+     * blended cycle is 0.75 s long and plays at normal rate. */
+    c = (Character){.speed = 2.5f};
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 2.5f, VM_PI, 0.075f, lo, hi);
+    character_shares(&c, &g, &model, animations, times, shares);
+    check_near("between: walk", shares[1], 0.5f);
+    check_near("between: run", shares[2], 0.5f);
+    check_near("between: cycle", c.phase, 0.1f);
+    check_near("in step: walk time", times[1], 0.1f);
+    check_near("in step: run time", times[2], 0.05f);
+
+    /* Twice the run speed: all run, played twice as fast. */
+    c = (Character){.speed = 8.0f};
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 8.0f, VM_PI, 0.05f, lo, hi);
+    character_shares(&c, &g, &model, animations, times, shares);
+    check_near("fast: run", shares[2], 1.0f);
+    check_near("fast: run plays faster", c.phase, 0.2f);
+
+    /* Turning is rate-limited: pushed to the right (+X) while facing +Z, it
+     * turns a fifth of a full turn in 0.1 s, not all the way. */
+    c = (Character){0};
+    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("turns at a limited rate", c.heading, 0.2f * VM_PI);
+    for (int i = 0; i < 10; ++i) character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("ends up facing the push", c.heading, 0.5f * VM_PI);
+    /* The shorter way round: from just left of -Z to just right of it. */
+    c = (Character){.heading = 0.9f * VM_PI};
+    character_update(&c, &g, &model, (Vec2){-sinf(0.1f * VM_PI), cosf(0.1f * VM_PI)}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("turns the short way", c.heading, 1.1f * VM_PI);
+    c = (Character){.heading = -0.9f * VM_PI};
+    character_update(&c, &g, &model, (Vec2){sinf(0.1f * VM_PI), cosf(0.1f * VM_PI)}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("turns the short way back", c.heading, -1.1f * VM_PI);
+
+    /* Letting go: slows down at 3 x 4 units/s per second, and stops. */
+    c = (Character){.speed = 2.0f};
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("decelerates", c.speed, 0.8f);
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    check_near("stops", c.speed, 0.0f);
+
+    /* It can't walk off the floor. */
+    c = (Character){.position = vec3(9.95f, 0.0f, 0.0f), .heading = 0.5f * VM_PI, .speed = 4.0f};
+    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 4.0f, 0.0f, 0.1f, lo, hi);
+    check_near("kept on the floor", c.position.x, 10.0f);
+    check_near("slows to what it covered", c.speed, 0.5f);
+    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 4.0f, 0.0f, 0.1f, lo, hi);
+    check_near("stopped by the edge", c.speed, 0.0f);
+    /* Along the edge, it keeps the part of its speed that gets it anywhere. */
+    c = (Character){.position = vec3(10.0f, 0.0f, 0.0f), .heading = 0.25f * VM_PI, .speed = 2.0f};
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 2.0f, 0.0f, 0.1f, lo, hi);
+    check_near("slides along the edge", c.speed, 0.8f * sqrtf(0.5f) * sqrtf(0.5f));
+
+    /* Drawn at its position, facing its heading. */
+    c = (Character){.position = vec3(1.0f, 0.0f, 2.0f), .heading = 0.5f * VM_PI};
+    Mat4 m = character_transform(&c);
+    Vec4 nose = mat4_mul_vec4(m, (Vec4){0.0f, 0.0f, 1.0f, 1.0f});
+    check_near("model +Z turned to the heading (x)", nose.x, 2.0f);
+    check_near("model +Z turned to the heading (z)", nose.z, 2.0f);
+}
+
 int main(void) {
     test_step_and_linear();
     test_clamp_before_first_key();
@@ -388,6 +583,9 @@ int main(void) {
     test_mix_layers_and_mask();
     test_additive();
     test_sync_advance();
+    test_mix_weights();
+    test_gait();
+    test_character();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

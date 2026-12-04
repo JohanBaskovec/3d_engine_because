@@ -15,6 +15,9 @@ Current state:
   Animations stack in layers: cross-fades when switching, a walk/run blend that keeps the
   feet in step, and additive animations limited to part of the skeleton (a head turning while
   walking)
+- Play mode: walk a model with walk and run cycles around, with a camera that follows it.
+  Idle, walk and run blend by its speed, measured from the animations so the feet keep up with
+  the ground; cycles that move themselves forward (root motion) are held in place
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -151,6 +154,7 @@ ctest --test-dir build
 | `--blend-weight X` | How much of B in the blend, 0 to 1 (default: sweeps from A to B and back every 10 s) |
 | `--additive N`    | Add animation N on top of what plays, as its change from its first frame |
 | `--additive-node NAME` | Limit the additive animation to this node and those below it |
+| `--play`          | Start in play mode: walk the model around (needs animations named walk and run; N reaches it after the blend) |
 
 Give several models to switch between them with M (the demo scene comes first, then the models
 in the order given; it starts on the first model): `./build/engine --floor a.glb b.gltf`.
@@ -170,7 +174,10 @@ shows the same over the picture, with the GPU time split by pass.
 | Space or E / Ctrl or Q | Move up / down              |
 | Shift                  | Move 4× faster              |
 | Mouse wheel            | Change movement speed (shown in the title bar) |
-| N                      | Cross-fade to the next animation (animated models), then to a walk/run blend if it has those |
+| N                      | Cross-fade to the next animation (animated models), then to a walk/run blend and play mode if it has those |
+
+In play mode, W / A / S / D walk the model, relative to where the camera looks, Shift runs,
+the right mouse button turns the camera around it, and the wheel zooms.
 | P                      | Next quality preset (low, medium, high) |
 | M                      | Next model: the demo scene, then those given on the command line |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
@@ -279,12 +286,14 @@ Hold the phone sideways.
 |----------------------------|------------------------------------------------|
 | Left half: slide a finger  | Move, like a joystick centred where the finger came down (slide less to go slower) |
 | Right half: drag           | Look around                                    |
-| Right half: quick tap      | Cross-fade to the next animation (then a walk/run blend) |
+| Right half: quick tap      | Cross-fade to the next animation (then a walk/run blend, then play mode) |
 | Left half: quick tap       | Next quality preset (low, medium, high)        |
 | Right half: hold still, lift | Next model: the demo scene, then the models in the APK, then files opened |
 | Left half: hold still, lift  | Open a model file with the system's file picker (`.glb`) |
 
-The camera flies where it looks: look up and push forward to climb.
+The camera flies where it looks: look up and push forward to climb. In play mode the left
+stick walks the model instead (pushed farther, it runs) and dragging on the right half turns
+the camera around it.
 
 ### When something goes wrong
 
@@ -330,6 +339,7 @@ src/platform/
   error_screen      The error screen, drawn by the CPU (text from stb_easy_font)
 src/scene/
   fly_camera        Free-flying camera controller, driven by Controls
+  character         Play mode's character: speed, turning, and its idle/walk/run blend
   demo_scene        The built-in demo scene
 src/render/
   gpu_context       Instance, validation, device selection, queues
@@ -1018,13 +1028,53 @@ care: to get `(1 − f) · below + f · ((1 − w) · walk + w · run)`, the run
 and the walk layer `f · (1 − w) / (1 − f · w)`, which the run layer then scales back down
 (`animation_blend_layer_weights`).
 
+Several mix layers that share out the pose by fractions ("20% idle, 50% walk, 30% run") get
+their weights from `animation_mix_weights`: a layer's weight is its share divided by the
+shares of everything up to it, itself included, so each layer takes its fraction from what's
+below it without disturbing the ones before.
+
+### Play mode: a character that walks
+
+After the blend, N reaches **play mode** (or start in it with `--play`): the controls move the
+model around the floor, and the camera follows it. `character.c` keeps the character's
+position, heading and speed, and `app.c` turns them into animation.
+
+- **Moving**: the push is relative to the camera (forward is where it looks). The character
+  turns towards it at a limited rate (a full turn a second), so it walks round in an arc, and
+  its speed eases towards the speed asked for: a walk with the keys, a run with Shift, or on a
+  phone, how far the stick is pushed. It moves along its heading, not along the push, so it
+  can't slide sideways. At the edge of the floor it stops, and its legs stop with it.
+- **Matching the feet to the ground**: what keeps a walking character from "ice skating" is
+  playing its walk at the rate its feet would cover the ground at its speed. So the engine
+  measures each cycle's speed (`animation_measure_gait`). A walk made in place has the feet
+  sliding backwards under the body: while a foot is planted it moves back at exactly the speed
+  the character should move forwards. The measurement samples the cycle, finds the lowest of
+  the joints that move (named like feet, if some are: `foot`, `toe`, `ankle`, `paw` or
+  `hoof`) when it is down on the ground, and takes the median of its backward speed. The Fox's
+  walk comes out at 105 units/s and its run at 215.
+- **Blending by speed**: below the walk's speed, walk mixes with idle in proportion (and plays
+  slower, down to half rate: slower looks like slow motion, and while it's mostly idle the
+  slip doesn't show). Between the walk's and the run's speeds, the two blend in step, as
+  above, at normal rate: the blend covers the ground at about the mix of their speeds. Above
+  the run's speed, the run plays faster. `character_shares` gives the three shares, and
+  `animation_mix_weights` the layer weights.
+- **Root motion**: some cycles move the character forward themselves (the root bone travels
+  over the cycle and jumps back when it loops). The measurement notices (the root moves more
+  than a tenth of the model's size) and takes the speed from that travel. In play mode the root
+  is then pinned where it starts, horizontally (`ModelPose.pin_node`), and the character's
+  movement replaces the cycle's own: the cycle stays in step with the ground either way.
+- **The camera** orbits a point above the character, at a distance the mouse wheel changes,
+  and never dips under the floor. Leaving play mode hands it back to the
+  free-flying camera where it is, and the model stays where it was left.
+
 `tests/animation_test.c` checks each interpolation mode (including the spline's tangent
 scaling), looping, the hierarchy, morph weights, cross-fades, mixed, masked and additive
-layers, cycle synchronisation, and the skinned and morphed bounds.
+layers, shares, cycle synchronisation, gait measurement (in place, with root motion, named
+feet, a still root bone), pinning, the character's speed, turning, edges and blend, and the
+skinned and morphed bounds.
 
 Not supported yet: texture coordinate and colour morph targets, more than four joints per
-vertex, and root motion (moving the character by how far the animation's root travels, so
-feet don't slide).
+vertex, and feet that adapt to uneven ground (inverse kinematics).
 
 ## Ideas for next steps
 
@@ -1033,7 +1083,8 @@ feet don't slide).
   per-pixel lists of fragments sorted in a second pass
 - Transparent surfaces that cast tinted shadows
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
-- Driving the walk/run blend from a moving character's speed, with root motion
+- Foot IK for play mode: plant the feet on slopes and steps, and lock them while they're down
+- Turning on the spot and starting/stopping animations, picked by the character's state
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Caching light shadow maps: a light and casters that haven't moved could keep last frame's
   map instead of redrawing it

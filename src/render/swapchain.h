@@ -21,8 +21,6 @@ typedef struct Swapchain {
      * One per swapchain image (not per frame in flight), because we cannot
      * know when the presentation engine is finished with a semaphore. */
     VkSemaphore* render_finished;
-
-    GpuImage depth;
 } Swapchain;
 
 /* Pass the previous swapchain's handle (or VK_NULL_HANDLE) as `old_handle`. */

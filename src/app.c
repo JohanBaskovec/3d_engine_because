@@ -1,6 +1,7 @@
 #include "app.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,8 +22,40 @@ AppOptions app_default_options(void) {
         .ao_radius = -1.0f,
         .ao_power = 2.0f,
         .bloom = 0.04f,
+        .quality = QUALITY_HIGH,
+        .quality_hint = "P to change",
         .anim_speed = 1.0f,
     };
+}
+
+/* Low suits a phone: a quarter of the pixels, two small shadow cascades, and
+ * none of the screen-space extras. High is everything at full resolution. */
+static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, false, false, false},
+    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, true, true, true},
+    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, true, true, true},
+};
+
+const QualityPreset* app_quality_preset(Quality quality) {
+    return &k_quality_presets[(uint32_t)quality < QUALITY_COUNT ? quality : QUALITY_HIGH];
+}
+
+Quality app_quality_from_name(const char* name) {
+    for (int i = 0; i < QUALITY_COUNT; ++i) {
+        if (strcmp(name, k_quality_presets[i].name) == 0) return (Quality)i;
+    }
+    return QUALITY_COUNT;
+}
+
+/* The preset's settings, except those the options turned off or set. */
+static void apply_quality(App* app, Quality quality) {
+    Renderer* renderer = &app->renderer;
+    const QualityPreset* preset = app_quality_preset(quality);
+    app->quality = quality;
+    LOG_INFO("Quality: %s", preset->name);
+    renderer_set_render_scale(renderer, app->opts.render_scale > 0.0f ? app->opts.render_scale : preset->render_scale);
+    renderer_set_shadow_quality(renderer, preset->shadow_cascades, preset->shadow_map_size);
+    renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {
@@ -139,7 +172,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     if (opts->ao_radius >= 0.0f) lighting->ao_radius = opts->ao_radius;
     renderer->show_cascades = opts->show_cascades;
     renderer->show_ao = opts->show_ao;
-    renderer->fxaa = !opts->no_fxaa;
+    apply_quality(app, opts->quality);
     if (opts->env_path && !renderer_load_environment(renderer, opts->env_path)) {
         LOG_WARN("Keeping the procedural sky");
     } else if (opts->env_path) {
@@ -168,6 +201,46 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     app->status_timer = app->start_time;
 }
 
+/* snprintf at the end of what `text` holds, keeping it terminated. */
+#if defined(__GNUC__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void append(char* text, size_t size, const char* format, ...) {
+    size_t n = strlen(text);
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text + n, size - n, format, args);
+    va_end(args);
+}
+
+/* The stats overlay: what the window title shows, and more, for screens
+ * without one (phones). */
+static void update_overlay(App* app, double fps, const float* gpu_ms) {
+    Renderer* renderer = &app->renderer;
+    char text[OVERLAY_TEXT_MAX] = "";
+    append(text, sizeof(text), "%.0f fps (%.1f ms)\n", fps, fps > 0.0 ? 1000.0 / fps : 0.0);
+    if (gpu_ms) {
+        float total = 0.0f;
+        for (int i = 0; i < GPU_TIMER_COUNT; ++i) total += gpu_ms[i];
+        append(text, sizeof(text), "GPU %.1f ms", total);
+        /* Three parts to a line, to fit a phone held upright. */
+        for (int i = 0; i < GPU_TIMER_COUNT; ++i) {
+            append(text, sizeof(text), "%s%s %.1f", i % 3 == 0 ? "\n  " : ", ", renderer_gpu_timer_name((GpuTimer)i),
+                   gpu_ms[i]);
+        }
+        append(text, sizeof(text), "\n");
+    }
+    append(text, sizeof(text), "Quality %s (%s)\n", app_quality_preset(app->quality)->name, app->opts.quality_hint);
+    /* As the user sees it: the images of a phone held sideways are stored turned. */
+    VkExtent2D size = renderer->render_extent;
+    if ((renderer_aspect_ratio(renderer) > 1.0f) != (size.width > size.height)) size = (VkExtent2D){size.height, size.width};
+    append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u\n", size.width, size.height,
+           100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
+    append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
+           renderer->stats_lights);
+    renderer_set_overlay_text(renderer, text);
+}
+
 bool app_frame(App* app, const Controls* controls) {
     Renderer* renderer = &app->renderer;
     Model* model = &app->model;
@@ -178,6 +251,7 @@ bool app_frame(App* app, const Controls* controls) {
     float t = (float)(now - app->start_time);
 
     fly_camera_update(&app->camera, controls, dt);
+    if (controls->next_quality) apply_quality(app, (Quality)((app->quality + 1) % QUALITY_COUNT));
     if (app->posed && controls->next_animation && model->animation_count > 0) {
         /* Cross-fade from the current animation (which keeps playing
          * meanwhile) into the next one. */
@@ -201,7 +275,12 @@ bool app_frame(App* app, const Controls* controls) {
     }
     Camera view = fly_camera_to_camera(&app->camera);
 
-    if (!renderer_begin_frame(renderer, &view, &app->lighting)) return false;
+    /* Ambient occlusion and bloom are switched off through the lighting. */
+    Lighting lighting = app->lighting;
+    const QualityPreset* preset = app_quality_preset(app->quality);
+    if (!preset->ssao && !renderer->show_ao) lighting.ao_radius = 0.0f;
+    if (!preset->bloom) lighting.bloom_strength = 0.0f;
+    if (!renderer_begin_frame(renderer, &view, &lighting)) return false;
     if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, mat4_identity());
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
@@ -215,10 +294,18 @@ bool app_frame(App* app, const Controls* controls) {
         if (app->lighting.auto_exposure) {
             snprintf(exposure, sizeof(exposure), " | exposure %+.1f EV", renderer->stats_exposure_stops);
         }
-        snprintf(app->status, sizeof(app->status), "%.0f fps | %u/%u drawn | %u lights%s | speed %.2f",
-                 app->status_frames / (now - app->status_timer), renderer->stats_drawn, renderer->stats_total,
-                 renderer->stats_lights, exposure, app->camera.move_speed);
+        double fps = app->status_frames / (now - app->status_timer);
+        float gpu_ms[GPU_TIMER_COUNT];
+        bool has_gpu_times = renderer_take_gpu_times(renderer, gpu_ms);
+        float gpu_total = 0.0f;
+        for (int i = 0; i < GPU_TIMER_COUNT; ++i) gpu_total += has_gpu_times ? gpu_ms[i] : 0.0f;
+        char gpu[32] = "";
+        if (has_gpu_times) snprintf(gpu, sizeof(gpu), " | GPU %.1f ms", gpu_total);
+        snprintf(app->status, sizeof(app->status), "%.0f fps%s | %u/%u drawn | %u lights%s | speed %.2f", fps, gpu,
+                 renderer->stats_drawn, renderer->stats_total, renderer->stats_lights, exposure,
+                 app->camera.move_speed);
         app->status_changed = true;
+        if (app->opts.stats) update_overlay(app, fps, has_gpu_times ? gpu_ms : NULL);
         app->status_timer = now;
         app->status_frames = 0;
     }

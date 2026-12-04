@@ -62,7 +62,8 @@ typedef struct ExposurePush {
 } ExposurePush;
 
 typedef struct FinalPush {
-    float texel[2];
+    float texel[2];        /* 1 / the LDR image's size */
+    float output_texel[2]; /* 1 / the swapchain's size */
     uint32_t enabled;
 } FinalPush;
 
@@ -270,9 +271,9 @@ static VkWriteDescriptorSet image_write(VkDescriptorSet set, uint32_t binding, V
     };
 }
 
-void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView hdr_view, VkImageView ao_view,
-                   VkImageView depth_view, VkSampler nearest_sampler, const VkImageView* swapchain_views,
-                   uint32_t swapchain_image_count) {
+void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D output_extent, VkImageView hdr_view,
+                   VkImageView ao_view, VkImageView depth_view, VkSampler nearest_sampler,
+                   const VkImageView* swapchain_views, uint32_t swapchain_image_count) {
     postfx_destroy_targets(ctx, pfx);
 
     /* Bloom chain: half size down to a few pixels. The whole image stays in
@@ -302,7 +303,7 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView 
     pfx->swapchain_image_count = swapchain_image_count;
     for (uint32_t i = 0; i < swapchain_image_count; ++i) {
         pfx->swapchain_framebuffers[i] =
-            framebuffer_create(ctx, pfx->final_pass, swapchain_views[i], VK_NULL_HANDLE, extent);
+            framebuffer_create(ctx, pfx->final_pass, swapchain_views[i], VK_NULL_HANDLE, output_extent);
     }
 
     /* Image infos must outlive the vkUpdateDescriptorSets call. */
@@ -474,7 +475,7 @@ static void begin_fullscreen(VkCommandBuffer cmd, VkRenderPass pass, VkFramebuff
 }
 
 void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, uint32_t image_index,
-                   VkExtent2D extent, const PostFxSettings* settings) {
+                   VkExtent2D extent, VkExtent2D output_extent, const PostFxSettings* settings) {
     bool bloom = settings->bloom_strength > 0.0f && !settings->show_ao;
     bool auto_exposure = settings->auto_exposure && !settings->show_ao;
     if (auto_exposure) record_auto_exposure(pfx, cmd, extent, settings->dt, settings->frame);
@@ -497,15 +498,18 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, ui
                       VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    /* FXAA (or a copy) into the swapchain image. */
+    /* FXAA (or a copy) into the swapchain image, scaling the picture up to
+     * it if it was rendered smaller (with bilinear filtering). */
     gpu_image_barrier_raw(cmd, swapchain_image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1,
                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    begin_fullscreen(cmd, pfx->final_pass, pfx->swapchain_framebuffers[image_index], extent, &pfx->final,
+    begin_fullscreen(cmd, pfx->final_pass, pfx->swapchain_framebuffers[image_index], output_extent, &pfx->final,
                      pfx->final_set);
-    FinalPush fp = {{1.0f / (float)extent.width, 1.0f / (float)extent.height}, settings->fxaa ? 1u : 0u};
+    FinalPush fp = {{1.0f / (float)extent.width, 1.0f / (float)extent.height},
+                    {1.0f / (float)output_extent.width, 1.0f / (float)output_extent.height},
+                    settings->fxaa ? 1u : 0u};
     vkCmdPushConstants(cmd, pfx->final.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(fp), &fp);
     vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRenderPass(cmd);
+    /* The pass stays open: see postfx.h. */
 }

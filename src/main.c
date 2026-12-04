@@ -31,6 +31,11 @@ static void print_usage(const char* exe) {
            "  --show-ao         display the ambient occlusion buffer (debug view)\n"
            "  --bloom X         glow around bright areas (default 0.04; 0 = off)\n"
            "  --no-fxaa         disable anti-aliasing\n"
+           "  --quality Q       low, medium or high (default high; P cycles them)\n"
+           "  --render-scale X  render at X times the window's resolution, 0.25 to 1\n"
+           "                    (default: the quality preset's); the picture is scaled\n"
+           "                    up to the window\n"
+           "  --stats           show frame rate and GPU time per pass over the picture\n"
            "  --floor           put a floor under the model\n"
            "  --animation N     play the model's animation N (default 0; -1 = rest pose)\n"
            "  --anim-time T     start the animation T seconds in\n"
@@ -38,7 +43,7 @@ static void print_usage(const char* exe) {
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
-           "          Esc to quit.\n",
+           "          P for the next quality preset, Esc to quit.\n",
            exe);
 }
 
@@ -88,6 +93,16 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.anim_time = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
+        } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
+            opts.quality = app_quality_from_name(argv[++i]);
+            if (opts.quality == QUALITY_COUNT) {
+                fprintf(stderr, "--quality expects low, medium or high\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--stats") == 0) {
+            opts.stats = true;
+        } else if (strcmp(argv[i], "--render-scale") == 0 && i + 1 < argc) {
+            opts.render_scale = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--show-ao") == 0) {
             opts.show_ao = true;
         } else if (strcmp(argv[i], "--show-cascades") == 0) {
@@ -130,7 +145,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (app->status_changed) {
-            char title[224];
+            char title[sizeof(app->status) + 16];
             snprintf(title, sizeof(title), "engine | %s", app->status);
             window_set_title(&window, title);
             app->status_changed = false;

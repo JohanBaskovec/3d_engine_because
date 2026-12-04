@@ -30,8 +30,10 @@ works, slowly: the demo runs at about 8 fps.
 - **Validation**: pass `--validation`, then check the log for `VUID` or `[error]` lines. A
   feature isn't done until the demo, Sponza, an animated model and a window resize are all
   clean.
-- **Window title**: shows fps, primitives drawn out of queued, lights sent to the GPU, and the
-  auto exposure correction in EV.
+- **Window title**: shows fps, GPU ms per frame, primitives drawn out of queued, lights sent to
+  the GPU, and the auto exposure correction in EV. `--stats` draws more over the picture: GPU
+  ms per pass, the quality preset, the render and shadow map sizes. lavapipe's GPU times are
+  CPU times, so only compare them with each other.
 - **Resizing**: `xdotool windowsize $W 641 359` (try odd sizes and `1 1`). The log prints
   "Swapchain recreated".
 - **Keys**: GLFW ignores `xdotool key --window`. Use `xdotool windowfocus --sync $W`, then
@@ -72,6 +74,12 @@ works, slowly: the demo runs at about 8 fps.
   resolves the queue into `FrameDraw`s, which the shadow, prepass and lighting passes all share,
   then records every pass.
 - **Demo scene**: it is only created and drawn when no model is loaded.
+- **Quality presets** (`app.c`): desktop starts on high, Android on low. High is the reference
+  look: pixel checks run there (it's the default). Presets only turn things off or down; changing
+  one waits for the GPU and recreates targets, so anything sized by the render scale or the
+  shadow map size must be rebuilt by `renderer_set_render_scale` / `renderer_set_shadow_quality`.
+- **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
+  and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should
   read about 0 EV in the title (Sponza: +1.5). Recheck after changing how bright things are.
 - **Matrices**: column-major. Use `MAT4_AT(m, row, col)`. The projection flips Y, and front faces

@@ -7,6 +7,7 @@
 #include "platform/window.h"
 #include "render/gpu_context.h"
 #include "render/model.h"
+#include "render/overlay.h"
 #include "render/pipeline.h"
 #include "render/shadows.h"
 #include "render/skinning.h"
@@ -30,7 +31,7 @@ typedef struct SceneData {
     Mat4 cascade_view_proj[SHADOW_CASCADE_COUNT]; /* world -> shadow map, per cascade */
     Vec4 cascade_splits;     /* view-space distance where each cascade ends */
     Vec4 cascade_texel_size; /* world-space size of a shadow map texel, per cascade */
-    Vec4 shadow;             /* x: on, y: 1 / map size, z: cascade blend band, w: tint cascades */
+    Vec4 shadow;             /* x: cascades in use (0 = off), y: 1 / map size, z: cascade blend band, w: tint cascades */
     Vec4 ao;                 /* x: radius, y: power, z: on */
     Vec4 light_info;         /* x: number of lights in the light buffer */
     Vec4 pre_rotation;       /* xy: cos, sin of the screen rotation drawn into the image (see swapchain.h) */
@@ -108,6 +109,16 @@ typedef struct FrameSkinJob {
     VkDescriptorSet model_set;
 } FrameSkinJob;
 
+/* Parts of a frame the GPU's time is measured for (see renderer_take_gpu_times). */
+typedef enum GpuTimer {
+    GPU_TIMER_SHADOWS,  /* skinning and the shadow cascades */
+    GPU_TIMER_PREPASS,  /* depth and normals */
+    GPU_TIMER_SSAO,     /* ambient occlusion */
+    GPU_TIMER_LIGHTING, /* the lit scene and the sky */
+    GPU_TIMER_POST,     /* bloom, tone mapping, FXAA, the overlay */
+    GPU_TIMER_COUNT
+} GpuTimer;
+
 typedef struct FrameData {
     VkCommandPool command_pool;
     VkCommandBuffer cmd;
@@ -117,6 +128,9 @@ typedef struct FrameData {
     GpuBuffer light_buffer; /* persistently mapped, MAX_LIGHTS GpuLights */
     bool measured_exposure; /* its post-processing ran auto exposure */
     VkDescriptorSet scene_set;
+    /* GPU timestamps: one at the start, then one after each GpuTimer part. */
+    VkQueryPool timestamps; /* VK_NULL_HANDLE if the GPU can't time graphics work */
+    bool timestamps_written; /* its last submission wrote them */
 } FrameData;
 
 /* Samplers are cached per (wrap_u, wrap_v) pair. The first three
@@ -148,8 +162,14 @@ typedef struct Renderer {
     VkFramebuffer prepass_framebuffer;
     VkFramebuffer lighting_framebuffer;
 
-    /* Screen-sized render targets, recreated with the swapchain (which owns
-     * the depth buffer). */
+    /* Screen-sized render targets, recreated with the swapchain and when the
+     * render scale changes. Their size is render_extent: the swapchain's
+     * times render_scale. Drawing fewer pixels is the biggest saving on a
+     * phone; the final pass scales the picture up to the screen. */
+    float render_scale;       /* 1 = full resolution */
+    VkExtent2D render_extent;
+    VkFormat depth_format;
+    GpuImage depth;
     GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */
     GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
     VkSampler nearest_sampler;
@@ -174,6 +194,13 @@ typedef struct Renderer {
     uint32_t stats_total;
     uint32_t stats_lights; /* lights that reached the GPU last frame (the rest were out of view) */
     float stats_exposure_stops; /* auto exposure correction a frame or two ago, + = brighter */
+    /* GPU time per part, summed over the frames since renderer_take_gpu_times. */
+    double gpu_time_sum[GPU_TIMER_COUNT]; /* milliseconds */
+    uint32_t gpu_time_frames;
+    double timestamp_period_ms; /* milliseconds per timestamp tick */
+    uint64_t timestamp_mask;    /* the bits a timestamp actually has */
+
+    Overlay overlay; /* text over the picture, drawn last */
 
     /* The frame being built: begin_frame stores the view, draw_model queues,
      * end_frame records everything (shadows need all casters up front). */
@@ -203,6 +230,12 @@ void renderer_attach_surface(Renderer* r);
 void renderer_shutdown(Renderer* r);
 
 float renderer_aspect_ratio(const Renderer* r);
+/* Draws the scene at `scale` (0.25 to 1) times the screen's resolution in
+ * each direction. Call between frames. */
+void renderer_set_render_scale(Renderer* r, float scale);
+/* Sun shadows: how many cascades (1..SHADOW_CASCADE_COUNT) and their size in
+ * texels (default: all, SHADOW_MAP_SIZE). Waits for the GPU if it changes. */
+void renderer_set_shadow_quality(Renderer* r, uint32_t cascades, uint32_t size);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
 
 /* Replace the environment (skybox + image-based lighting). The renderer
@@ -224,5 +257,13 @@ void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose*
  * renderer_draw_model. Lights don't cast shadows; only the sun does. */
 void renderer_draw_light(Renderer* r, const Light* light);
 void renderer_end_frame(Renderer* r);
+
+/* Average GPU milliseconds per GpuTimer part since the last call. Returns
+ * false (and leaves `ms` alone) if the GPU can't measure them or no frame
+ * finished since. */
+bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]);
+const char* renderer_gpu_timer_name(GpuTimer timer);
+/* Text drawn over the top left of the picture; NULL or "" for none. */
+void renderer_set_overlay_text(Renderer* r, const char* text);
 
 #endif

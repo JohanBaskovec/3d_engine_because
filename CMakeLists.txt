@@ -89,6 +89,7 @@ set(ENGINE_SOURCES
     src/render/shadows.c
     src/render/ssao.c
     src/render/postfx.c
+    src/render/overlay.c
     src/render/skinning.c
     src/render/animation.c
     src/render/renderer.c

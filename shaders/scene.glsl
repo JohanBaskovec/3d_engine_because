@@ -12,7 +12,7 @@ layout(set = 0, binding = 0) uniform SceneData {
     mat4 cascade_view_proj[4]; // world -> each cascade's shadow map
     vec4 cascade_splits;       // view-space distance at which each cascade ends
     vec4 cascade_texel_size;   // world-space size of one shadow map texel, per cascade
-    vec4 shadow;               // x: 1 = on, y: 1 / map size, z: cascade blend band, w: 1 = tint cascades
+    vec4 shadow;               // x: cascades in use (0 = off), y: 1 / map size, z: cascade blend band, w: 1 = tint cascades
     vec4 ao;                   // x: radius (world units), y: power, z: 1 = on
     vec4 light_info;           // x: number of lights in light_buffer
     vec4 pre_rotation;         // xy: cos, sin of the screen rotation (phones; see below)

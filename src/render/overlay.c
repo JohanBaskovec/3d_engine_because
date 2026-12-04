@@ -1,0 +1,133 @@
+#include "render/overlay.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "core/log.h"
+#include "stb/stb_easy_font.h"
+
+/* stb_easy_font writes quads of 4 vertices: x, y, z as floats, then 4 bytes
+ * of colour. It uses about 270 bytes per character. */
+#define FONT_VERTEX_SIZE (3 * sizeof(float) + 4)
+#define FONT_QUAD_SIZE (4 * FONT_VERTEX_SIZE)
+#define FONT_SCRATCH_SIZE (OVERLAY_TEXT_MAX * 300)
+#define MAX_QUADS (FONT_SCRATCH_SIZE / FONT_QUAD_SIZE + 1) /* the text, plus the background */
+
+/* What we draw: two triangles per quad, as there are no quads in Vulkan. */
+typedef struct OverlayVertex {
+    float x, y;       /* in screen pixels, as the user sees the screen: origin top left */
+    uint8_t rgba[4];
+} OverlayVertex;
+
+typedef struct OverlayPush {
+    float to_ndc[2];   /* 2 / screen size: pixels to the -1..1 range */
+    float rotation[2]; /* cos, sin of the pre-rotation */
+} OverlayPush;
+
+static uint8_t* g_scratch; /* stb_easy_font's output, shared by every overlay */
+
+void overlay_create(GpuContext* ctx, Overlay* overlay) {
+    memset(overlay, 0, sizeof(*overlay));
+    if (!g_scratch) g_scratch = malloc(FONT_SCRATCH_SIZE);
+    if (!g_scratch) FATAL("Out of memory for the overlay");
+    for (uint32_t i = 0; i < OVERLAY_FRAMES; ++i) {
+        gpu_buffer_create(ctx, MAX_QUADS * 6 * sizeof(OverlayVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &overlay->vertices[i]);
+    }
+}
+
+void overlay_destroy(GpuContext* ctx, Overlay* overlay) {
+    for (uint32_t i = 0; i < OVERLAY_FRAMES; ++i) gpu_buffer_destroy(ctx, &overlay->vertices[i]);
+    free(g_scratch);
+    g_scratch = NULL;
+}
+
+void overlay_create_pipeline(GpuContext* ctx, Overlay* overlay, VkRenderPass pass) {
+    VkVertexInputBindingDescription binding = {0, sizeof(OverlayVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attributes[2] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(OverlayVertex, x)},
+        /* UNORM: the bytes 0..255 reach the shader as 0..1. */
+        {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(OverlayVertex, rgba)},
+    };
+    VkPushConstantRange push = {.stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .size = sizeof(OverlayPush)};
+    PipelineDesc desc = {
+        .vertex_shader_path = SHADER_DIR "/overlay.vert.spv",
+        .fragment_shader_path = SHADER_DIR "/overlay.frag.spv",
+        .vertex_bindings = &binding,
+        .vertex_binding_count = 1,
+        .vertex_attributes = attributes,
+        .vertex_attribute_count = 2,
+        .push_constant_ranges = &push,
+        .push_constant_range_count = 1,
+        .render_pass = pass,
+        .has_color = true,
+        .alpha_blend = true, /* a see-through background behind the text */
+    };
+    pipeline_create(ctx, &desc, &overlay->pipeline);
+}
+
+void overlay_destroy_pipeline(GpuContext* ctx, Overlay* overlay) { pipeline_destroy(ctx, &overlay->pipeline); }
+
+void overlay_set_text(Overlay* overlay, const char* text) {
+    if (!text) text = "";
+    size_t n = strlen(text);
+    if (n >= OVERLAY_TEXT_MAX) n = OVERLAY_TEXT_MAX - 1;
+    memcpy(overlay->text, text, n);
+    overlay->text[n] = '\0';
+}
+
+/* Appends the two triangles of an axis-aligned rectangle. */
+static OverlayVertex* push_rect(OverlayVertex* v, float x0, float y0, float x1, float y1, const uint8_t rgba[4]) {
+    const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+    for (int i = 0; i < 6; ++i) {
+        v[i].x = corners[i][0];
+        v[i].y = corners[i][1];
+        memcpy(v[i].rgba, rgba, 4);
+    }
+    return v + 6;
+}
+
+void overlay_record(Overlay* overlay, VkCommandBuffer cmd, uint32_t frame, VkExtent2D extent, Vec2 rotation) {
+    if (!overlay->text[0]) return;
+
+    /* Lay the text out on the screen as the user holds it: turned a quarter,
+     * the image's width is the screen's height. */
+    bool quarter = rotation.y != 0.0f;
+    float width = (float)(quarter ? extent.height : extent.width);
+    float height = (float)(quarter ? extent.width : extent.height);
+    float short_side = width < height ? width : height;
+    /* About 30 lines fit on the short side, whatever the screen's density;
+     * whole pixels per font unit keep the strokes crisp. */
+    float scale = (float)(int)(short_side / 360.0f);
+    if (scale < 1.0f) scale = 1.0f;
+    /* Away from the rounded corners of phone screens. */
+    float margin = short_side * 0.04f;
+    float pad = 3.0f * scale;
+
+    int quads = stb_easy_font_print(0.0f, 0.0f, overlay->text, NULL, g_scratch, FONT_SCRATCH_SIZE);
+    float text_w = (float)stb_easy_font_width(overlay->text) * scale;
+    float text_h = (float)stb_easy_font_height(overlay->text) * scale;
+
+    OverlayVertex* begin = overlay->vertices[frame].mapped;
+    OverlayVertex* v = begin;
+    static const uint8_t background[4] = {0, 0, 0, 150};
+    static const uint8_t ink[4] = {235, 235, 235, 255};
+    v = push_rect(v, margin, margin, margin + text_w + 2.0f * pad, margin + text_h + 2.0f * pad, background);
+    float ox = margin + pad, oy = margin + pad;
+    for (int q = 0; q < quads && q < (int)MAX_QUADS - 1; ++q) {
+        /* Each of stb's quads is a rectangle: its first and third corners
+         * are opposite. */
+        float a[2], c[2];
+        memcpy(a, g_scratch + (size_t)q * FONT_QUAD_SIZE, sizeof(a));
+        memcpy(c, g_scratch + (size_t)q * FONT_QUAD_SIZE + 2 * FONT_VERTEX_SIZE, sizeof(c));
+        v = push_rect(v, ox + a[0] * scale, oy + a[1] * scale, ox + c[0] * scale, oy + c[1] * scale, ink);
+    }
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay->pipeline.handle);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &overlay->vertices[frame].handle, &offset);
+    OverlayPush push = {{2.0f / width, 2.0f / height}, {rotation.x, rotation.y}};
+    vkCmdPushConstants(cmd, overlay->pipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(cmd, (uint32_t)(v - begin), 1, 0, 0);
+}

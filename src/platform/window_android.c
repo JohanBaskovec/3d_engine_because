@@ -15,7 +15,7 @@
  *               away from that spot to move (forward, back, sideways), more
  *               slowly for small slides
  *   right half  drag to look around
- *   quick tap   (right half) next animation
+ *   quick tap   right half: next animation; left half: next quality preset
  *
  * The camera flies where it looks, so look up and push forward to climb.
  */
@@ -98,7 +98,11 @@ static void touch_move(Window* window, int32_t id, float x, float y) {
 
 static void touch_up(Window* window, int32_t id) {
     PlatformInput* in = &window->input;
-    if (in->move_stick.active && in->move_stick.id == id) in->move_stick.active = false;
+    if (in->move_stick.active && in->move_stick.id == id) {
+        TouchPointer* p = &in->move_stick;
+        if (!p->moved && window_time() - p->down_time < TAP_SECONDS) in->tapped_left = true;
+        p->active = false;
+    }
     if (in->look_drag.active && in->look_drag.id == id) {
         TouchPointer* p = &in->look_drag;
         if (!p->moved && window_time() - p->down_time < TAP_SECONDS) in->tapped = true;
@@ -164,8 +168,10 @@ void window_read_controls(Window* window, Controls* out) {
     out->look_yaw = in->look_dx * radians_per_pixel;
     out->look_pitch = -in->look_dy * radians_per_pixel;
     out->next_animation = in->tapped;
+    out->next_quality = in->tapped_left;
 
     in->look_dx = 0.0f;
     in->look_dy = 0.0f;
     in->tapped = false;
+    in->tapped_left = false;
 }

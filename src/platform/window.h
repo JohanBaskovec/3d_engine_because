@@ -20,6 +20,7 @@ typedef struct Controls {
     float speed_steps;                       /* change of movement speed, in 20% steps */
     bool fast;                               /* move 4x faster */
     bool next_animation;                     /* pressed this frame */
+    bool next_quality;                       /* pressed this frame: cycle the quality presets */
     bool quit;
 } Controls;
 
@@ -38,7 +39,8 @@ typedef struct PlatformInput {
     TouchPointer move_stick; /* left half of the screen: a virtual joystick */
     TouchPointer look_drag;  /* right half: drag to look around */
     float look_dx, look_dy;  /* drag since the last window_read_controls, in pixels */
-    bool tapped;             /* a quick tap since the last window_read_controls */
+    bool tapped;             /* a quick tap on the right half since the last window_read_controls */
+    bool tapped_left;        /* and on the left half */
 } PlatformInput;
 #else
 typedef struct PlatformInput {
@@ -48,6 +50,7 @@ typedef struct PlatformInput {
     bool has_mouse_position;   /* false until the first cursor event (avoids a jump) */
     bool mouse_captured;       /* cursor hidden and locked to the window */
     bool next_key_was_down;    /* for turning the N key into a single press */
+    bool quality_key_was_down; /* the same for P */
 } PlatformInput;
 #endif
 

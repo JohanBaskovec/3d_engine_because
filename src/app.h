@@ -15,6 +15,24 @@
  * they get a window, options and input, and in how they run the loop.
  */
 
+/* Quality presets: what to give up for speed. Phones start on low, desktops
+ * on high; P (desktop) or a tap on the left half (Android) cycles them. */
+typedef enum Quality { QUALITY_LOW, QUALITY_MEDIUM, QUALITY_HIGH, QUALITY_COUNT } Quality;
+
+typedef struct QualityPreset {
+    const char* name;
+    float render_scale;       /* see renderer_set_render_scale */
+    uint32_t shadow_cascades; /* see renderer_set_shadow_quality */
+    uint32_t shadow_map_size;
+    bool ssao;  /* ambient occlusion */
+    bool bloom;
+    bool fxaa;
+} QualityPreset;
+
+const QualityPreset* app_quality_preset(Quality quality);
+/* QUALITY_COUNT if `name` isn't one. */
+Quality app_quality_from_name(const char* name);
+
 typedef struct AppOptions {
     bool validation;
     const char* model_path; /* NULL = built-in demo scene */
@@ -32,6 +50,10 @@ typedef struct AppOptions {
     bool show_ao;
     float bloom;
     bool no_fxaa;
+    Quality quality;        /* the preset to start with */
+    float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
+    bool stats;             /* frame rate and GPU times over the picture */
+    const char* quality_hint; /* how to change the preset, for the overlay */
     bool floor;             /* put a floor under the model */
     int animation;          /* which of the model's animations plays; -1 = rest pose */
     float anim_time;        /* start this many seconds into it */
@@ -65,13 +87,16 @@ typedef struct App {
     float fade_from_time;
     float fade;           /* 0..1 through a cross-fade; 1 = none */
 
+    Quality quality;
+
     double start_time, last_time;
     long frame_count;
 
-    /* "N fps | drawn | lights | exposure | speed", refreshed about once a second. */
+    /* "N fps | GPU ms | drawn | lights | exposure | speed", refreshed about
+     * once a second. */
     double status_timer;
     long status_frames;
-    char status[192];
+    char status[224];
     bool status_changed; /* set when status is refreshed; the caller clears it */
 } App;
 

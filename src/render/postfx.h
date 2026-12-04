@@ -77,9 +77,11 @@ void postfx_destroy_pipelines(GpuContext* ctx, PostFx* pfx);
  * swapchain image) and points the descriptors at them and at the renderer's
  * HDR, AO and depth images. Only while no frame is in flight, and after
  * postfx_create_pipelines. */
-void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView hdr_view, VkImageView ao_view,
-                   VkImageView depth_view, VkSampler nearest_sampler, const VkImageView* swapchain_views,
-                   uint32_t swapchain_image_count);
+/* `extent` is the size the scene is rendered at, `output_extent` the
+ * swapchain's: the final pass scales from one to the other. */
+void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D output_extent, VkImageView hdr_view,
+                   VkImageView ao_view, VkImageView depth_view, VkSampler nearest_sampler,
+                   const VkImageView* swapchain_views, uint32_t swapchain_image_count);
 void postfx_destroy_targets(GpuContext* ctx, PostFx* pfx);
 /* The auto exposure correction (in stops, + = brighter) applied by frame
  * `frame`'s tone mapping. Only once that frame has finished on the GPU, and
@@ -87,8 +89,10 @@ void postfx_destroy_targets(GpuContext* ctx, PostFx* pfx);
 float postfx_exposure_stops(const PostFx* pfx, uint32_t frame);
 /* Expects the HDR and AO images readable by compute and fragment shaders,
  * and depth in DEPTH_STENCIL_READ_ONLY_OPTIMAL, readable by compute shaders.
- * Leaves the swapchain image in COLOR_ATTACHMENT_OPTIMAL. */
+ * Leaves the final pass open on the swapchain image (in
+ * COLOR_ATTACHMENT_OPTIMAL), so the caller can draw over the picture (the
+ * stats overlay) before ending it with vkCmdEndRenderPass. */
 void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, uint32_t image_index,
-                   VkExtent2D extent, const PostFxSettings* settings);
+                   VkExtent2D extent, VkExtent2D output_extent, const PostFxSettings* settings);
 
 #endif

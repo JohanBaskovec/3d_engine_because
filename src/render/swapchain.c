@@ -30,18 +30,6 @@ static VkPresentModeKHR choose_present_mode(GpuContext* ctx) {
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
-static VkFormat choose_depth_format(GpuContext* ctx) {
-    const VkFormat candidates[] = {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT};
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        VkFormatProperties props;
-        vkGetPhysicalDeviceFormatProperties(ctx->physical_device, candidates[i], &props);
-        /* Sampled too: ambient occlusion reads the depth buffer. */
-        VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-        if ((props.optimalTilingFeatures & needed) == needed) return candidates[i];
-    }
-    FATAL("No supported depth format");
-}
-
 void swapchain_create(Swapchain* sc, GpuContext* ctx, const Window* window, VkSwapchainKHR old_handle) {
     memset(sc, 0, sizeof(*sc));
 
@@ -130,15 +118,10 @@ void swapchain_create(Swapchain* sc, GpuContext* ctx, const Window* window, VkSw
         VK_CHECK(vkCreateImageView(ctx->device, &view_info, NULL, &sc->views[i]));
         VK_CHECK(vkCreateSemaphore(ctx->device, &sem_info, NULL, &sc->render_finished[i]));
     }
-
-    gpu_image_create(ctx, sc->extent, 1, choose_depth_format(ctx),
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                     VK_IMAGE_ASPECT_DEPTH_BIT, &sc->depth);
 }
 
 void swapchain_destroy(Swapchain* sc, GpuContext* ctx) {
     if (!sc->handle) return;
-    gpu_image_destroy(ctx, &sc->depth);
     for (uint32_t i = 0; i < sc->image_count; ++i) {
         vkDestroyImageView(ctx->device, sc->views[i], NULL);
         vkDestroySemaphore(ctx->device, sc->render_finished[i], NULL);

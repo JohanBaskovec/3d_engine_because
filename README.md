@@ -28,13 +28,17 @@ Current state:
   and metering the scene rather than the sky)
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
+- Quality presets (low, medium, high) switchable while running: render resolution, shadow
+  cascades and their size, SSAO, bloom and FXAA. The picture can be rendered at a fraction of
+  the screen's resolution and scaled up
+- GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
 - Transparent primitives sorted back to front
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass, and
   coloured lights (try `--night`)
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
-  on screen and saved to a text file. GitHub Actions builds the APK on every push and
-  publishes it as a release for `v*` tags
+  on screen and saved to a text file. It starts on the low preset with the stats overlay on.
+  GitHub Actions builds the APK on every push and publishes it as a release for `v*` tags
 
 ## Building
 
@@ -126,14 +130,18 @@ ctest --test-dir build
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
+| `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
+| `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
+| `--stats`         | Show the frame rate, GPU time per pass and the preset over the picture |
 | `--floor`         | Put a floor under the model (about ten times its size) |
 | `--animation N`   | Play the model's animation N (default 0; -1 = rest pose) |
 | `--anim-time T`   | Start the animation T seconds in                     |
 | `--anim-speed X`  | Animation playback speed (default 1; 0 = frozen)     |
 
-The window title shows the frame rate, how many primitives were drawn out of those queued (the
-rest were outside the view), how many lights besides the sun reached the GPU, and the auto
-exposure's correction in stops (EV; +1 is twice as bright).
+The window title shows the frame rate, the GPU's time per frame, how many primitives were drawn
+out of those queued (the rest were outside the view), how many lights besides the sun reached
+the GPU, and the auto exposure's correction in stops (EV; +1 is twice as bright). `--stats`
+shows the same over the picture, with the GPU time split by pass.
 
 ### Controls
 
@@ -145,6 +153,7 @@ exposure's correction in stops (EV; +1 is twice as bright).
 | Shift                  | Move 4× faster              |
 | Mouse wheel            | Change movement speed (shown in the title bar) |
 | N                      | Cross-fade to the next animation (animated models) |
+| P                      | Next quality preset (low, medium, high) |
 | Esc                    | Quit                        |
 
 ## Android
@@ -230,6 +239,7 @@ Hold the phone sideways.
 | Left half: slide a finger  | Move, like a joystick centred where the finger came down (slide less to go slower) |
 | Right half: drag           | Look around                                    |
 | Right half: quick tap      | Cross-fade to the next animation               |
+| Left half: quick tap       | Next quality preset (low, medium, high)        |
 
 The camera flies where it looks: look up and push forward to climb.
 
@@ -278,7 +288,7 @@ src/scene/
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
-  swapchain         Swapchain images and depth buffer, recreated on resize
+  swapchain         Swapchain images, recreated on resize
   pipeline          Graphics pipeline builder, with cull mode / front face variants
   render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
@@ -286,13 +296,14 @@ src/render/
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
+  overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
   animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
   skinning          GPU skinning and morph targets (compute), per-frame posed vertex buffers
   light             Point, spot and directional lights (Light)
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
-  renderer          Frame loop, synchronization, samplers, draw calls
+  renderer          Frame loop, synchronization, samplers, draw calls, GPU timing
 tests/              Unit tests (CTest)
 third_party/        cgltf, stb_image and stb_easy_font (single-header libraries)
 tools/              Helper scripts
@@ -345,7 +356,8 @@ takes per-pixel methods such as weighted blended order-independent transparency.
 
 ## How a frame works
 
-1. Wait on the frame's fence, so the GPU is done with this frame's command buffer and uniform buffer.
+1. Wait on the frame's fence, so the GPU is done with this frame's command buffer and uniform
+   buffer, then read the GPU timestamps that frame recorded.
 2. Acquire a swapchain image. If the swapchain is out of date, recreate it and skip this frame.
 3. `renderer_draw_model` calls only queue the model and its transform: the passes below need
    every model before the first can start.
@@ -372,7 +384,11 @@ takes per-pixel methods such as weighted blended order-independent transparency.
    7. **Tone mapping**: one full-screen triangle mixes in the bloom, applies the exposure and
       maps the HDR target to an 8-bit image (`tonemap.frag`).
    8. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
-      (`fxaa.frag`).
+      (`fxaa.frag`), scaling the picture up to it if it was rendered smaller.
+   9. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
+
+   A timestamp is written at the start and after the shadows, the prepass, SSAO, lighting and
+   post-processing.
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -386,7 +402,8 @@ its world-space bounding box is entirely behind one of them. Whole models are te
 The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) and the auto
 exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
-recreated along with the swapchain when the window is resized.
+recreated along with the swapchain when the window is resized, and when the render scale
+changes. Their size is the window's times the render scale.
 
 ## How render passes and barriers work
 
@@ -584,7 +601,9 @@ directional light comes from, so the sun's light isn't counted twice.
 - **Cascades**: the camera's view, up to the shadow distance, is cut into 4 slices (split
   halfway between even and logarithmic spacing). Each slice gets a 2048² layer of one depth
   array image, rendered with an orthographic projection looking along the sun. Close
-  shadows get fine detail and distant ones coarser detail.
+  shadows get fine detail and distant ones coarser detail. The quality presets use fewer
+  and smaller cascades (low: 2 of 1024²): the shader gets the count in `scene.shadow.x`, and
+  the unused layers are never drawn or read.
 - **Stable fitting**: each cascade covers the bounding sphere of its slice, whose size
   doesn't change as the camera turns, and its position is snapped to whole texels. Without
   this, shadow edges would shimmer and crawl whenever the camera moves.
@@ -598,7 +617,7 @@ directional light comes from, so the sun's light isn't counted twice.
   depth comparisons for soft edges. In the last 10% of a cascade the result fades into the
   next cascade, and past the shadow distance into no shadow, so there are no visible seams.
 
-`--show-cascades` tints the four cascades red, green, blue and yellow.
+`--show-cascades` tints the cascades red, green, blue and yellow.
 
 ## How ambient occlusion works
 
@@ -684,6 +703,50 @@ colour to an 8-bit image, with its luma in alpha. For each pixel, FXAA:
 The result is decoded back to linear, since the sRGB swapchain encodes it again on write.
 `--no-fxaa` copies the image unchanged.
 
+## How quality presets and GPU timing work
+
+A phone's GPU has a small fraction of a desktop's power, but its screen has as many pixels
+(2400×1080 is common). Most of the frame's cost grows with the number of pixels shaded, so the
+biggest saving is to shade fewer.
+
+**Render scale**: the screen-sized targets (depth, normals, HDR, AO, bloom, LDR) are created at
+the window's size times the render scale, and every pass up to tone mapping works at that size.
+Only the final pass draws at the swapchain's size: it reads the LDR image with bilinear
+filtering at `gl_FragCoord / output size`, which scales the picture up. At 0.5, a quarter of
+the pixels are shaded; the picture is softer but keeps its framing. FXAA's neighbour offsets
+stay in LDR texels, so it still finds the edges of the small image.
+
+**Presets** (`app.c`) trade other costs too:
+
+| Preset | Render scale | Shadow cascades | SSAO | Bloom | FXAA |
+|--------|--------------|-----------------|------|-------|------|
+| low    | 0.5          | 2 × 1024²       | off  | off   | off  |
+| medium | 0.75         | 3 × 1024²       | on   | on    | on   |
+| high   | 1            | 4 × 2048²       | on   | on    | on   |
+
+Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
+depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
+limit. Options still apply on top: `--no-fxaa` or `--bloom 0` turn things off whatever the
+preset, and `--render-scale` replaces the preset's scale. A preset change waits for the GPU to
+go idle, then recreates the targets and, for a new shadow map size, the shadow image (and
+points the descriptor sets at it).
+
+**GPU timing**: `vkCmdWriteTimestamp` stores the GPU's clock into a query once all earlier
+commands reach a pipeline stage (`BOTTOM_OF_PIPE`: finished). Each frame writes one at the
+start and one after each part, into its own query pool, and reads them back after its fence
+has signalled, so the CPU never waits. The difference between two timestamps, times
+`timestampPeriod` (nanoseconds per tick), is that part's time; the counter only has
+`timestampValidBits` bits, so differences are masked to undo wrap-around. The app averages them
+over a second. On a tiling GPU the passes overlap, so the split is approximate; the total is
+right.
+
+**The overlay** (`overlay.c`) turns the text into rectangles with `stb_easy_font` every frame,
+two triangles each, plus a see-through background, into a per-frame vertex buffer. It's drawn
+with alpha blending in the final pass, after FXAA, in pixels of the screen as the user holds
+it; the vertex shader turns the positions by the pre-rotation like `camera_to_image_ndc`, so the
+text reads upright on a phone held sideways. The text scale is a whole number of pixels per
+font unit, about 30 lines to the short side of the screen.
+
 ## How animation works
 
 glTF animation moves nodes. An animation is a set of **channels**, each driving the
@@ -748,7 +811,9 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 - Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
 - Lens effects on top of bloom: lens dirt, flares
 - Hot-reloading of shaders
-- A mobile quality preset: lower resolution rendering, fewer shadow cascades, cheaper AO
+- Adaptive resolution: lower the render scale when frames take too long, raise it when there's
+  headroom
+- Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1)
 - Loading a model on Android (from the APK's assets, or a file the user picks)
 - Gyroscope look on phones, and gamepad support on both platforms
 - Subpasses for tile-based mobile GPUs: e.g. the lighting pass reading the prepass's results

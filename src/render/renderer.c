@@ -9,6 +9,7 @@
 
 _Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
 _Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
+_Static_assert(OVERLAY_FRAMES == FRAMES_IN_FLIGHT, "the overlay keeps a vertex buffer per frame in flight");
 
 typedef struct MeshPushConstants {
     Mat4 model;
@@ -27,8 +28,94 @@ static VkImageAspectFlags depth_aspect(VkFormat format) {
  * Setup
  * ------------------------------------------------------------------------- */
 
+/* GPU timing. vkCmdWriteTimestamp records the GPU's clock once all the work
+ * before it reaches a pipeline stage; the difference between two is how long
+ * the commands between them took. The counter ticks every timestampPeriod
+ * nanoseconds and only has timestampValidBits bits, so it wraps around.
+ *
+ * On a phone's tiling GPU the passes overlap and the driver may reorder work
+ * between them, so the split between parts is approximate; the total is
+ * right. */
+#define TIMESTAMP_COUNT (GPU_TIMER_COUNT + 1)
+
+static void init_timestamps(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(ctx->physical_device, &count, NULL);
+    VkQueueFamilyProperties* families = calloc(count, sizeof(*families));
+    if (!families) FATAL("Out of memory");
+    vkGetPhysicalDeviceQueueFamilyProperties(ctx->physical_device, &count, families);
+    uint32_t bits = ctx->graphics_family < count ? families[ctx->graphics_family].timestampValidBits : 0;
+    free(families);
+    if (bits == 0 || ctx->properties.limits.timestampPeriod <= 0.0f) {
+        LOG_INFO("GPU timing: not supported");
+        return;
+    }
+    r->timestamp_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+    r->timestamp_period_ms = (double)ctx->properties.limits.timestampPeriod * 1e-6;
+    VkQueryPoolCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = TIMESTAMP_COUNT,
+    };
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        VK_CHECK(vkCreateQueryPool(ctx->device, &info, NULL, &r->frames[i].timestamps));
+    }
+}
+
+/* After the frame's fence: adds the times its last submission measured. */
+static void read_timestamps(Renderer* r, FrameData* f) {
+    if (!f->timestamps_written) return;
+    f->timestamps_written = false;
+    uint64_t ticks[TIMESTAMP_COUNT];
+    /* No WAIT flag: the fence says they're done. Anything else (VK_NOT_READY)
+     * just skips a frame. */
+    VkResult result = vkGetQueryPoolResults(r->ctx.device, f->timestamps, 0, TIMESTAMP_COUNT, sizeof(ticks), ticks,
+                                            sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) return;
+    for (uint32_t i = 0; i < GPU_TIMER_COUNT; ++i) {
+        /* Masking the difference handles a counter that wrapped around. */
+        uint64_t elapsed = (ticks[i + 1] - ticks[i]) & r->timestamp_mask;
+        r->gpu_time_sum[i] += (double)elapsed * r->timestamp_period_ms;
+    }
+    ++r->gpu_time_frames;
+}
+
+/* Marks the end of `timer`'s part (or, for -1, the start of the frame). */
+static void write_timestamp(Renderer* r, FrameData* f, int timer) {
+    if (!f->timestamps) return;
+    if (timer < 0) {
+        /* Queries must be reset before they're written again (in Vulkan 1.1,
+         * on the GPU and outside a render pass). */
+        vkCmdResetQueryPool(f->cmd, f->timestamps, 0, TIMESTAMP_COUNT);
+        vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f->timestamps, 0);
+        return;
+    }
+    /* BOTTOM_OF_PIPE: once everything recorded so far has finished. */
+    vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->timestamps, (uint32_t)timer + 1);
+    if (timer == GPU_TIMER_COUNT - 1) f->timestamps_written = true;
+}
+
+bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
+    if (r->gpu_time_frames == 0) return false;
+    for (uint32_t i = 0; i < GPU_TIMER_COUNT; ++i) {
+        ms[i] = (float)(r->gpu_time_sum[i] / r->gpu_time_frames);
+        r->gpu_time_sum[i] = 0.0;
+    }
+    r->gpu_time_frames = 0;
+    return true;
+}
+
+const char* renderer_gpu_timer_name(GpuTimer timer) {
+    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "prepass", "ssao", "lighting", "post"};
+    return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
+}
+
+void renderer_set_overlay_text(Renderer* r, const char* text) { overlay_set_text(&r->overlay, text); }
+
 static void create_frames(Renderer* r) {
     GpuContext* ctx = &r->ctx;
+    init_timestamps(r);
     VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = ctx->graphics_family,
@@ -214,21 +301,42 @@ static void create_nearest_sampler(Renderer* r) {
 
 /* Screen-sized targets and everything that points at them. Only call while
  * no frame is in flight. */
+static VkFormat choose_depth_format(GpuContext* ctx) {
+    const VkFormat candidates[] = {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    for (size_t i = 0; i < ARRAY_COUNT(candidates); ++i) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(ctx->physical_device, candidates[i], &props);
+        /* Sampled too: ambient occlusion reads the depth buffer. */
+        VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if ((props.optimalTilingFeatures & needed) == needed) return candidates[i];
+    }
+    FATAL("No supported depth format");
+}
+
+static uint32_t scaled_size(uint32_t size, float scale) {
+    uint32_t scaled = (uint32_t)((float)size * scale + 0.5f);
+    return scaled > 0 ? scaled : 1;
+}
+
 static void create_targets(Renderer* r) {
     GpuContext* ctx = &r->ctx;
-    VkExtent2D extent = r->swapchain.extent;
+    VkExtent2D extent = {scaled_size(r->swapchain.extent.width, r->render_scale),
+                         scaled_size(r->swapchain.extent.height, r->render_scale)};
+    r->render_extent = extent;
+    gpu_image_create(ctx, extent, 1, r->depth_format,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_DEPTH_BIT, &r->depth);
     gpu_image_create(ctx, extent, 1, HDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_target);
     gpu_image_create(ctx, extent, 1, NORMAL_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->normal_target);
     r->prepass_framebuffer =
-        framebuffer_create(ctx, r->prepass_pass, r->normal_target.view, r->swapchain.depth.view, extent);
-    r->lighting_framebuffer =
-        framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->swapchain.depth.view, extent);
-    ssao_resize(ctx, &r->ssao, extent, r->swapchain.depth.view, r->normal_target.view, r->nearest_sampler);
+        framebuffer_create(ctx, r->prepass_pass, r->normal_target.view, r->depth.view, extent);
+    r->lighting_framebuffer = framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->depth.view, extent);
+    ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
 
-    postfx_resize(ctx, &r->postfx, extent, r->hdr_target.view, r->ssao.result.view, r->swapchain.depth.view,
-                  r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
+    postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
+                  r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
     VkDescriptorImageInfo ao_info = {.sampler = r->nearest_sampler, .imageView = r->ssao.result.view,
                                      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -251,13 +359,27 @@ static void destroy_targets(Renderer* r) {
     vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
     gpu_image_destroy(&r->ctx, &r->hdr_target);
     gpu_image_destroy(&r->ctx, &r->normal_target);
+    gpu_image_destroy(&r->ctx, &r->depth);
+}
+
+void renderer_set_render_scale(Renderer* r, float scale) {
+    scale = scale < 0.25f ? 0.25f : scale > 1.0f ? 1.0f : scale;
+    if (scale == r->render_scale) return;
+    r->render_scale = scale;
+    /* With no targets or no swapchain (Android, in the background), the next
+     * swapchain brings targets at this scale. */
+    if (!r->hdr_target.handle || !r->swapchain.handle) return;
+    vkDeviceWaitIdle(r->ctx.device);
+    destroy_targets(r);
+    create_targets(r);
+    LOG_INFO("Rendering at %ux%u (%.0f%%)", r->render_extent.width, r->render_extent.height, scale * 100.0f);
 }
 
 /* Render passes and the pipelines built against them. They depend on the
  * attachment formats only, so they survive resizes. */
 static void create_pipelines(Renderer* r) {
     r->pipelines_format = r->swapchain.format;
-    VkFormat depth_format = r->swapchain.depth.format;
+    VkFormat depth_format = r->depth_format;
     /* Prepass: both targets start from scratch and are kept for SSAO and
      * the lighting pass. */
     AttachmentDesc normal = {NORMAL_FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
@@ -332,6 +454,7 @@ static void create_pipelines(Renderer* r) {
     pipeline_create(&r->ctx, &sky, &r->skybox_pipeline);
 
     postfx_create_pipelines(&r->ctx, &r->postfx, r->swapchain.format);
+    overlay_create_pipeline(&r->ctx, &r->overlay, r->postfx.final_pass);
 
     shadow_map_create_pipelines(&r->ctx, &r->shadows, set_layouts);
 }
@@ -341,10 +464,32 @@ static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->blend_pipeline);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
+    overlay_destroy_pipeline(&r->ctx, &r->overlay);
     postfx_destroy_pipelines(&r->ctx, &r->postfx);
     shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
     vkDestroyRenderPass(r->ctx.device, r->prepass_pass, NULL);
     vkDestroyRenderPass(r->ctx.device, r->lighting_pass, NULL);
+}
+
+void renderer_set_shadow_quality(Renderer* r, uint32_t cascades, uint32_t size) {
+    if (cascades == r->shadows.cascades && size == r->shadows.size) return;
+    /* A new size is a new image, and the frames in flight may be using the old one. */
+    vkDeviceWaitIdle(r->ctx.device);
+    if (!shadow_map_set_quality(&r->ctx, &r->shadows, cascades, size)) return;
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        VkDescriptorImageInfo info = {
+            .sampler = r->shadows.sampler,
+            .imageView = r->shadows.image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = r->frames[i].scene_set,
+                                      .dstBinding = SCENE_SHADOW_BINDING,
+                                      .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      .pImageInfo = &info};
+        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+    }
 }
 
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v) {
@@ -395,6 +540,8 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     r->window = window;
     gpu_context_init(&r->ctx, window, enable_validation);
     swapchain_create(&r->swapchain, &r->ctx, window, VK_NULL_HANDLE);
+    r->depth_format = choose_depth_format(&r->ctx);
+    r->render_scale = 1.0f;
     create_frames(r);
     shadow_map_create(&r->ctx, &r->shadows);
     create_descriptors(r);
@@ -402,6 +549,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
+    overlay_create(&r->ctx, &r->overlay);
     create_pipelines(r);
     create_targets(r);
     texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
@@ -437,6 +585,7 @@ void renderer_shutdown(Renderer* r) {
     ssao_destroy(ctx, &r->ssao);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
+    overlay_destroy(ctx, &r->overlay);
     vkDestroySampler(ctx->device, r->nearest_sampler, NULL);
     environment_destroy(ctx, &r->environment);
     gpu_image_destroy(ctx, &r->brdf_lut);
@@ -460,6 +609,7 @@ void renderer_shutdown(Renderer* r) {
         FrameData* f = &r->frames[i];
         gpu_buffer_destroy(ctx, &f->scene_buffer);
         gpu_buffer_destroy(ctx, &f->light_buffer);
+        if (f->timestamps) vkDestroyQueryPool(ctx->device, f->timestamps, NULL);
         vkDestroyFence(ctx->device, f->in_flight, NULL);
         vkDestroySemaphore(ctx->device, f->image_available, NULL);
         vkDestroyCommandPool(ctx->device, f->command_pool, NULL);
@@ -556,7 +706,7 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
     }
     s.cascade_splits = vec4(splits[0], splits[1], splits[2], splits[3]);
     s.cascade_texel_size = vec4(texels[0], texels[1], texels[2], texels[3]);
-    s.shadow = vec4(shadows_on ? 1.0f : 0.0f, 1.0f / SHADOW_MAP_SIZE, CASCADE_BLEND_BAND,
+    s.shadow = vec4(shadows_on ? (float)r->shadows.cascades : 0.0f, 1.0f / (float)r->shadows.size, CASCADE_BLEND_BAND,
                     r->show_cascades ? 1.0f : 0.0f);
     s.ao = vec4(lighting->ao_radius, lighting->ao_power, lighting->ao_radius > 0.0f ? 1.0f : 0.0f, 0.0f);
     return s;
@@ -577,6 +727,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
     /* Wait until the GPU has finished with this frame's command buffer and uniforms. */
     VK_CHECK(vkWaitForFences(ctx->device, 1, &f->in_flight, VK_TRUE, UINT64_MAX));
     if (f->measured_exposure) r->stats_exposure_stops = postfx_exposure_stops(&r->postfx, r->frame_index);
+    read_timestamps(r, f);
 
     VkResult acquire = vkAcquireNextImageKHR(ctx->device, r->swapchain.handle, UINT64_MAX, f->image_available,
                                              VK_NULL_HANDLE, &r->image_index);
@@ -931,7 +1082,7 @@ static const VkPipelineStageFlags k_depth_stages =
 /* Depth prepass: depth and view-space normals of every opaque surface. */
 static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
     FrameData* f = &r->frames[r->frame_index];
-    GpuImage* depth = &r->swapchain.depth;
+    GpuImage* depth = &r->depth;
 
     /* Both targets are shared by the frames in flight: wait for the previous
      * frame to finish reading them, then discard their contents. */
@@ -948,8 +1099,8 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
         {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}, /* a normal facing the camera */
         {.depthStencil = {1.0f, 0}},
     };
-    render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->swapchain.extent, clears, 2);
-    set_viewport(cmd, r->swapchain.extent);
+    render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->render_extent, clears, 2);
+    set_viewport(cmd, r->render_extent);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
                             NULL);
     draw_queue_pass(r, cmd, DRAW_PREPASS);
@@ -971,7 +1122,7 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
 /* Lighting pass: sky, then the queued models, into the HDR target. */
 static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
     FrameData* f = &r->frames[r->frame_index];
-    GpuImage* depth = &r->swapchain.depth;
+    GpuImage* depth = &r->depth;
 
     /* The previous frame's bloom and tone mapping may still be reading it. */
     image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -980,8 +1131,8 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-    render_pass_begin(cmd, r->lighting_pass, r->lighting_framebuffer, r->swapchain.extent, NULL, 0);
-    set_viewport(cmd, r->swapchain.extent);
+    render_pass_begin(cmd, r->lighting_pass, r->lighting_framebuffer, r->render_extent, NULL, 0);
+    set_viewport(cmd, r->render_extent);
 
     /* All mesh and sky pipelines have compatible layouts, so set 0 stays
      * bound when switching between them. */
@@ -1041,7 +1192,7 @@ void renderer_end_frame(Renderer* r) {
     bool has_bounds = frame_bounds(r, &scene_min, &scene_max);
     bool shadows_on = lighting->shadow_distance > 0.0f && lighting->sun_intensity > 0.0f && has_bounds;
     ShadowCascades cascades;
-    shadow_compute_cascades(&r->frame_camera, renderer_aspect_ratio(r), lighting->sun_direction,
+    shadow_compute_cascades(&r->shadows, &r->frame_camera, renderer_aspect_ratio(r), lighting->sun_direction,
                             lighting->shadow_distance > 0.0f ? lighting->shadow_distance : r->frame_camera.far_z,
                             has_bounds, scene_min, scene_max, &cascades);
 
@@ -1059,11 +1210,16 @@ void renderer_end_frame(Renderer* r) {
     };
     VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
 
+    write_timestamp(r, f, -1);
     record_skinning(r, f->cmd);
     shadow_record(r, f->cmd, &cascades, shadows_on);
+    write_timestamp(r, f, GPU_TIMER_SHADOWS);
     record_prepass(r, f->cmd);
+    write_timestamp(r, f, GPU_TIMER_PREPASS);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
+    write_timestamp(r, f, GPU_TIMER_SSAO);
     record_lighting_pass(r, f->cmd);
+    write_timestamp(r, f, GPU_TIMER_LIGHTING);
     double now = window_time();
     float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;
     r->last_frame_time = now;
@@ -1077,8 +1233,12 @@ void renderer_end_frame(Renderer* r) {
         .show_ao = r->show_ao,
     };
     f->measured_exposure = post.auto_exposure && !post.show_ao;
-    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->image_index, r->swapchain.extent,
-                  &post);
+    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->image_index, r->render_extent,
+                  r->swapchain.extent, &post);
+    /* The final pass is still open: the overlay goes over the picture. */
+    overlay_record(&r->overlay, f->cmd, r->frame_index, r->swapchain.extent, pre_rotation(r));
+    vkCmdEndRenderPass(f->cmd);
+    write_timestamp(r, f, GPU_TIMER_POST);
 
     image_barrier(f->cmd, r->swapchain.images[r->image_index], VK_IMAGE_ASPECT_COLOR_BIT,
                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, 0,

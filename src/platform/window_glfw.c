@@ -116,6 +116,7 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   Shift                   : move 4x faster
  *   Mouse wheel             : change movement speed
  *   N                       : next animation
+ *   P                       : next quality preset
  *   Esc                     : quit
  */
 void window_read_controls(Window* window, Controls* out) {
@@ -140,5 +141,8 @@ void window_read_controls(Window* window, Controls* out) {
     bool next = key(handle, GLFW_KEY_N);
     out->next_animation = next && !in->next_key_was_down;
     in->next_key_was_down = next;
+    bool quality = key(handle, GLFW_KEY_P);
+    out->next_quality = quality && !in->quality_key_was_down;
+    in->quality_key_was_down = quality;
     out->quit = key(handle, GLFW_KEY_ESCAPE);
 }

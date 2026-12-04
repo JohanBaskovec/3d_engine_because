@@ -54,6 +54,9 @@ static void handle_command(struct android_app* android, int32_t command) {
                 s->app = calloc(1, sizeof(App));
                 if (!s->app) FATAL("Out of memory");
                 AppOptions opts = app_default_options();
+                opts.stats = true; /* no window title to show them in */
+                opts.quality = QUALITY_LOW;
+                opts.quality_hint = "tap the left half to change";
                 app_init(s->app, &s->window, &opts);
             } else {
                 renderer_attach_surface(&s->app->renderer);

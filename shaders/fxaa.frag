@@ -8,7 +8,8 @@
 
 layout(set = 0, binding = 0) uniform sampler2D ldr_image; // sRGB-encoded rgb, luma in alpha; bilinear
 layout(push_constant) uniform Push {
-    vec2 texel; // 1 / image size
+    vec2 texel;        // 1 / image size
+    vec2 output_texel; // 1 / swapchain size (larger when the scene is rendered at a lower resolution)
     uint enabled;
 } pc;
 
@@ -107,7 +108,7 @@ vec3 srgb_to_linear(vec3 c) {
 }
 
 void main() {
-    vec2 uv = gl_FragCoord.xy * pc.texel;
+    vec2 uv = gl_FragCoord.xy * pc.output_texel;
     vec3 color = pc.enabled != 0u ? fxaa(uv) : textureLod(ldr_image, uv, 0.0).rgb;
     // The swapchain is sRGB: give it linear values and let the hardware encode.
     out_color = vec4(srgb_to_linear(color), 1.0);

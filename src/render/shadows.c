@@ -26,18 +26,11 @@ static bool format_supports(GpuContext* ctx, VkFormat format, VkFormatFeatureFla
     return (props.optimalTilingFeatures & features) == features;
 }
 
-void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
-    memset(out, 0, sizeof(*out));
-    /* D16 is guaranteed to work as a sampled depth attachment; D32 is more
-     * precise and nearly universal. */
-    VkFormatFeatureFlags needed =
-        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-    out->format = format_supports(ctx, VK_FORMAT_D32_SFLOAT, needed) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D16_UNORM;
-    /* Linear filtering of a comparison sampler blends four depth tests:
-     * free 2x2 percentage-closer filtering, where the format allows it. */
-    bool linear = format_supports(ctx, out->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-
-    gpu_image_create_array(ctx, (VkExtent2D){SHADOW_MAP_SIZE, SHADOW_MAP_SIZE}, SHADOW_CASCADE_COUNT, out->format,
+/* The depth array image, a view per layer and a framebuffer per layer, all
+ * at sm->size. */
+static void create_layers(GpuContext* ctx, ShadowMap* out) {
+    VkExtent2D extent = {out->size, out->size};
+    gpu_image_create_array(ctx, extent, SHADOW_CASCADE_COUNT, out->format,
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                            VK_IMAGE_ASPECT_DEPTH_BIT, &out->image);
     for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
@@ -55,13 +48,36 @@ void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
     }
     /* Each cascade is its own pass into its own layer: a framebuffer holds
      * one view per attachment, so there is one framebuffer per layer. */
+    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
+        out->framebuffers[i] = framebuffer_create(ctx, out->render_pass, VK_NULL_HANDLE, out->layer_views[i], extent);
+    }
+}
+
+static void destroy_layers(GpuContext* ctx, ShadowMap* sm) {
+    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
+        vkDestroyFramebuffer(ctx->device, sm->framebuffers[i], NULL);
+        vkDestroyImageView(ctx->device, sm->layer_views[i], NULL);
+    }
+    gpu_image_destroy(ctx, &sm->image);
+}
+
+void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
+    memset(out, 0, sizeof(*out));
+    out->cascades = SHADOW_CASCADE_COUNT;
+    out->size = SHADOW_MAP_SIZE;
+    /* D16 is guaranteed to work as a sampled depth attachment; D32 is more
+     * precise and nearly universal. */
+    VkFormatFeatureFlags needed =
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    out->format = format_supports(ctx, VK_FORMAT_D32_SFLOAT, needed) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D16_UNORM;
+    /* Linear filtering of a comparison sampler blends four depth tests:
+     * free 2x2 percentage-closer filtering, where the format allows it. */
+    bool linear = format_supports(ctx, out->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+
     AttachmentDesc depth = {out->format, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     out->render_pass = render_pass_create(ctx, NULL, &depth);
-    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
-        out->framebuffers[i] = framebuffer_create(ctx, out->render_pass, VK_NULL_HANDLE, out->layer_views[i],
-                                                  (VkExtent2D){SHADOW_MAP_SIZE, SHADOW_MAP_SIZE});
-    }
+    create_layers(ctx, out);
 
     VkSamplerCreateInfo sampler = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -79,18 +95,30 @@ void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
         .maxLod = 0.0f,
     };
     VK_CHECK(vkCreateSampler(ctx->device, &sampler, NULL, &out->sampler));
-    LOG_INFO("Shadow maps: %u cascades of %ux%u, %s%s", SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE,
+    LOG_INFO("Shadow maps: %u cascades of %ux%u, %s%s", out->cascades, out->size, out->size,
              out->format == VK_FORMAT_D32_SFLOAT ? "D32" : "D16", linear ? "" : " (no linear filtering)");
+}
+
+bool shadow_map_set_quality(GpuContext* ctx, ShadowMap* sm, uint32_t cascades, uint32_t size) {
+    if (cascades < 1) cascades = 1;
+    if (cascades > SHADOW_CASCADE_COUNT) cascades = SHADOW_CASCADE_COUNT;
+    if (size < 256) size = 256;
+    if (size > ctx->properties.limits.maxImageDimension2D) size = ctx->properties.limits.maxImageDimension2D;
+    bool resized = size != sm->size;
+    if (cascades != sm->cascades || resized) LOG_INFO("Shadow maps: %u cascades of %ux%u", cascades, size, size);
+    sm->cascades = cascades;
+    if (resized) {
+        destroy_layers(ctx, sm);
+        sm->size = size;
+        create_layers(ctx, sm);
+    }
+    return resized;
 }
 
 void shadow_map_destroy(GpuContext* ctx, ShadowMap* sm) {
     vkDestroySampler(ctx->device, sm->sampler, NULL);
-    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
-        vkDestroyFramebuffer(ctx->device, sm->framebuffers[i], NULL);
-        vkDestroyImageView(ctx->device, sm->layer_views[i], NULL);
-    }
+    destroy_layers(ctx, sm);
     vkDestroyRenderPass(ctx->device, sm->render_pass, NULL);
-    gpu_image_destroy(ctx, &sm->image);
 }
 
 void shadow_map_create_pipelines(GpuContext* ctx, ShadowMap* sm, const VkDescriptorSetLayout set_layouts[2]) {
@@ -132,8 +160,10 @@ static Vec3 transform_point(Mat4 m, Vec3 p) {
     return vec3(r.x, r.y, r.z);
 }
 
-void shadow_compute_cascades(const Camera* camera, float aspect, Vec3 sun_direction, float distance,
-                             bool has_scene_bounds, Vec3 scene_min, Vec3 scene_max, ShadowCascades* out) {
+void shadow_compute_cascades(const ShadowMap* sm, const Camera* camera, float aspect, Vec3 sun_direction,
+                             float distance, bool has_scene_bounds, Vec3 scene_min, Vec3 scene_max,
+                             ShadowCascades* out) {
+    const int count = (int)sm->cascades;
     memset(out, 0, sizeof(*out));
     float near_z = camera->near_z;
     float far_z = distance < camera->far_z ? distance : camera->far_z;
@@ -161,12 +191,12 @@ void shadow_compute_cascades(const Camera* camera, float aspect, Vec3 sun_direct
     float tan_x = tan_y * aspect;
 
     float slice_near = near_z;
-    for (int i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
-        float f = (float)(i + 1) / SHADOW_CASCADE_COUNT;
+    for (int i = 0; i < count; ++i) {
+        float f = (float)(i + 1) / (float)count;
         float log_split = near_z * powf(far_z / near_z, f);
         float even_split = near_z + (far_z - near_z) * f;
         float slice_far = CASCADE_SPLIT_LAMBDA * log_split + (1.0f - CASCADE_SPLIT_LAMBDA) * even_split;
-        if (i == SHADOW_CASCADE_COUNT - 1) slice_far = far_z;
+        if (i == count - 1) slice_far = far_z;
 
         /* Bounding sphere of the frustum slice. Its size depends only on the
          * slice's shape, not on where the camera looks, so the cascade
@@ -190,7 +220,7 @@ void shadow_compute_cascades(const Camera* camera, float aspect, Vec3 sun_direct
 
         /* Snap the centre to whole texels: moving the camera then slides the
          * cascade by whole texels, so shadow edges don't crawl. */
-        float texel = 2.0f * radius / SHADOW_MAP_SIZE;
+        float texel = 2.0f * radius / (float)sm->size;
         Vec3 c = transform_point(out->light_view, center);
         c.x = floorf(c.x / texel) * texel;
         c.y = floorf(c.y / texel) * texel;
@@ -209,6 +239,14 @@ void shadow_compute_cascades(const Camera* camera, float aspect, Vec3 sun_direct
         out->box_max[i] = (Vec2){c.x + radius, c.y + radius};
         out->far_z[i] = far_plane_z;
         slice_near = slice_far;
+    }
+    for (int i = count; i < SHADOW_CASCADE_COUNT; ++i) {
+        out->view_proj[i] = out->view_proj[count - 1];
+        out->split_far[i] = out->split_far[count - 1];
+        out->texel_size[i] = out->texel_size[count - 1];
+        out->box_min[i] = out->box_min[count - 1];
+        out->box_max[i] = out->box_max[count - 1];
+        out->far_z[i] = out->far_z[count - 1];
     }
 }
 
@@ -245,10 +283,10 @@ void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* casca
                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-    VkViewport viewport = {.width = (float)SHADOW_MAP_SIZE, .height = (float)SHADOW_MAP_SIZE, .maxDepth = 1.0f};
-    VkRect2D scissor = {{0, 0}, {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE}};
+    VkViewport viewport = {.width = (float)sm->size, .height = (float)sm->size, .maxDepth = 1.0f};
+    VkRect2D scissor = {{0, 0}, {sm->size, sm->size}};
 
-    for (int c = 0; c < SHADOW_CASCADE_COUNT; ++c) {
+    for (int c = 0; c < (int)sm->cascades; ++c) {
         VkClearValue clear = {.depthStencil = {1.0f, 0}};
         render_pass_begin(cmd, sm->render_pass, sm->framebuffers[c], scissor.extent, &clear, 1);
         {

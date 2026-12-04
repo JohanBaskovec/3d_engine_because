@@ -41,11 +41,12 @@ float sample_cascade(int c, vec3 world_pos) {
 // avoids "shadow acne" from the surface shadowing itself.
 float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
     cascade = -1;
-    if (scene.shadow.x == 0.0) return 1.0;
+    int count = int(scene.shadow.x); // cascades in use: fewer on low quality
+    if (count == 0) return 1.0;
     float view_depth = -(scene.view * vec4(world_pos, 1.0)).z;
     int c = 0;
-    while (c < 4 && view_depth > scene.cascade_splits[c]) ++c;
-    if (c == 4) return 1.0; // beyond the shadow distance
+    while (c < count && view_depth > scene.cascade_splits[c]) ++c;
+    if (c == count) return 1.0; // beyond the shadow distance
     cascade = c;
 
     const float normal_offset = 1.5; // in texels
@@ -57,7 +58,7 @@ float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
     float t = (view_depth - begin) / (scene.cascade_splits[c] - begin);
     float band_start = 1.0 - scene.shadow.z;
     if (t > band_start) {
-        float next = c < 3 ? sample_cascade(c + 1, world_pos + ng * scene.cascade_texel_size[c + 1] * normal_offset)
+        float next = c + 1 < count ? sample_cascade(c + 1, world_pos + ng * scene.cascade_texel_size[c + 1] * normal_offset)
                            : 1.0;
         lit = mix(lit, next, smoothstep(band_start, 1.0, t));
     }

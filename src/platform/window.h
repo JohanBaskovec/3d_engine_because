@@ -23,6 +23,7 @@ typedef struct Controls {
     bool next_animation;                     /* pressed this frame */
     bool next_quality;                       /* pressed this frame: cycle the quality presets */
     bool next_model;                         /* pressed this frame: the next model in the list */
+    bool toggle_fog;                         /* pressed this frame: volumetric fog on or off */
     /* A file the user chose this frame (dropped on the window, or picked
      * with Android's file picker), or NULL. Valid until the next
      * window_read_controls. */
@@ -46,11 +47,13 @@ typedef struct TouchPointer {
 typedef struct PlatformInput {
     TouchPointer move_stick; /* left half of the screen: a virtual joystick */
     TouchPointer look_drag;  /* right half: drag to look around */
+    TouchPointer second_look; /* a second finger on the right half, for a two-finger tap */
     float look_dx, look_dy;  /* drag since the last window_read_controls, in pixels */
     bool tapped;             /* a quick tap on the right half since the last window_read_controls */
     bool tapped_left;        /* and on the left half */
     bool held;               /* a finger held still on the right half, then lifted */
     bool held_left;          /* and on the left half (window_android_take_picker_request) */
+    bool tapped_two;         /* a quick tap with two fingers on the right half */
 } PlatformInput;
 #else
 typedef struct PlatformInput {
@@ -62,6 +65,7 @@ typedef struct PlatformInput {
     bool next_key_was_down;    /* for turning the N key into a single press */
     bool quality_key_was_down; /* the same for P */
     bool model_key_was_down;   /* and for M */
+    bool fog_key_was_down;     /* and for F */
 } PlatformInput;
 #endif
 

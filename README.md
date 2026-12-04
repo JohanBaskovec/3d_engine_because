@@ -35,12 +35,15 @@ Current state:
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
-  cascades and their size, light shadows, SSAO, bloom, FXAA and OIT. The picture can be rendered at a fraction of
+  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT and the fog's steps. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
 - Order-independent transparency (weighted blended OIT): transparent surfaces that cross or
   interleave blend without being sorted (or, with `--no-oit` and on the low preset, sorted
   back to front)
+- Volumetric fog: the air scatters light from the sun, the lights and the sky towards the
+  camera, and the shadow maps leave the air behind objects dark, which draws light shafts
+  (`--fog`, or F, or a two-finger tap on a phone)
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass, and
   coloured lights (try `--night`)
@@ -143,6 +146,8 @@ ctest --test-dir build
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
 | `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
+| `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
+| `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
 | `--stats`         | Show the frame rate, GPU time per pass and the preset over the picture |
@@ -179,6 +184,7 @@ shows the same over the picture, with the GPU time split by pass.
 In play mode, W / A / S / D walk the model, relative to where the camera looks, Shift runs,
 the right mouse button turns the camera around it, and the wheel zooms.
 | P                      | Next quality preset (low, medium, high) |
+| F                      | Volumetric fog on or off |
 | M                      | Next model: the demo scene, then those given on the command line |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
 | Esc                    | Quit                        |
@@ -288,6 +294,7 @@ Hold the phone sideways.
 | Right half: drag           | Look around                                    |
 | Right half: quick tap      | Cross-fade to the next animation (then a walk/run blend, then play mode) |
 | Left half: quick tap       | Next quality preset (low, medium, high)        |
+| Right half: two-finger tap | Volumetric fog on or off (not on the low preset) |
 | Right half: hold still, lift | Next model: the demo scene, then the models in the APK, then files opened |
 | Left half: hold still, lift  | Open a model file with the system's file picker (`.glb`) |
 
@@ -351,6 +358,7 @@ src/render/
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
+  fog               Volumetric fog: the march, its upsample and its composite
   oit               Weighted blended order-independent transparency: targets, composite
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
@@ -435,6 +443,8 @@ blended primitives go through weighted blended order-independent transparency in
       view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer, at half resolution then blurred back up to full (`ssao.c`).
+   3b. **Fog** (with `--fog` or F, not on low): two compute dispatches march the air in front of
+      every surface at half resolution, then average it back up to full (`fog.c`).
    4. **Transparency** (OIT, only when a blended primitive is in view): every blended
       primitive, in any order, adds to two accumulation targets, tested against the prepass
       depth (`mesh_oit.frag`, `oit.c`).
@@ -442,7 +452,7 @@ blended primitives go through weighted blended order-independent transparency in
       opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
       pixel is shaded once), and finally the transparent layers: a full-screen triangle that
       blends the OIT result over the picture, or without OIT every blended primitive, farthest
-      first.
+      first. Last, with fog, a full-screen triangle blends it over everything.
    6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
    7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
@@ -454,7 +464,7 @@ blended primitives go through weighted blended order-independent transparency in
    10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
    A timestamp is written at the start and after the shadows (with deformation), the prepass,
-   SSAO, lighting (with transparency), auto exposure, bloom, tone mapping and FXAA (with the
+   SSAO, fog, lighting (with transparency), auto exposure, bloom, tone mapping and FXAA (with the
    overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
@@ -466,7 +476,7 @@ Primitives are frustum-culled in the prepass and the lighting pass: the six plan
 camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
 its world-space bounding box is entirely behind one of them. Whole models are tested first.
 
-The screen-sized targets (depth, normals, OIT accumulation, HDR colour, AO, bloom, LDR colour)
+The screen-sized targets (depth, normals, OIT accumulation, HDR colour, AO, fog, bloom, LDR colour)
 and the auto
 exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
@@ -795,6 +805,68 @@ Point and spot lights get shadow maps too, from a second depth array image of 16
   hardware 2×2 comparison, give soft edges. A light far from any shadow layer costs one
   branch per pixel.
 
+## How volumetric fog works
+
+Air with fog or dust in it takes a little of the light passing through it out of its way and
+sends it off in other directions. Two things follow, and fog effects need both: what's behind
+the air dims (fog hides distant things), and light arriving from the side is turned towards
+the camera (fog glows where light passes through it). Where an object blocks the light, the air
+in its shadow has nothing to send on, so it stays dark: the bright and dark streaks are light
+shafts.
+
+**The medium**: the air here is uniform. Per unit of distance it scatters a fraction σ (the
+density) of the light passing through it, so over a distance d a fraction e^(−σd) gets through
+(the transmittance). `--fog AMOUNT` sets σ to AMOUNT divided by the shadow distance, which fits
+the scene: the same amount looks about as thick in a room as on a plain.
+
+**Marching** (`fog.comp`): for each pixel, a ray goes from the camera to the surface that the
+depth buffer shows (or to the shadow distance, for the sky and for anything farther). It is cut
+into steps. At each step's point the shader adds up the light arriving there:
+
+- the sun's colour, if the cascade shadow map says the sun reaches the point (one depth
+  comparison per step);
+- each point and spot light's colour with its inverse-square falloff, spot cone and shadow map;
+- the sky's light, roughly the same from every direction (from the irradiance map). Where the
+  sun's shadow covers the point, it's usually under something that hides most of the sky too
+  (a roof, an arcade), so there only a third of it counts. Without that, the sky lights the
+  air under a roof as much as in the open, and indoors the fog looks flat.
+
+Scattered light doesn't go off evenly in every direction: tiny droplets mostly send it
+onwards, nearly the way it was going. The **phase function** says how much goes each way: here
+Henyey–Greenstein, with anisotropy g (`--fog-anisotropy`, 0.6 by default; 0 is even, nearer 1
+more forwards). So looking towards the sun, the haze glows around it, and the shafts are
+brightest seen from inside them.
+
+Each step's light L reaches the camera dimmed by the air between, the transmittance T so far:
+the step adds `T · L · (1 − e^(−σ·step))`, then T is multiplied by `e^(−σ·step)`. Integrating the
+step exactly like that (Hillaire, 2015), rather than adding `σ · step · L`, keeps the result
+right however thick a step is. The march stores the light it collected and the final T.
+
+A step that lands right next to a light would count it at 1/d² of that point for its whole
+length: a bright speck that the upsample smears into a blob. A step can't resolve distances
+shorter than about half its length, so no light counts as closer than that.
+
+**Cheaper than it looks**: the march runs at half resolution, with 32 steps on high and 16 on
+medium (low has no fog). Steps a fixed distance apart leave bands at each step; instead each
+texel of a 4×4 tile starts its steps at a different fraction of a step (a Bayer dither pattern).
+`fog_upsample.comp` averages each pixel's 4×4 neighbourhood of half-resolution texels, which is
+exactly one tile: every pixel then has the samples of 16 different offsets, as if it had taken
+16 times the steps, and the pattern is gone. As in the SSAO blur, texels whose depth is far
+from the pixel's are left out, so the fog in front of a near object doesn't spill onto the
+background beside it, and the reads are `textureGather`s of 2×2 blocks.
+
+**Compositing** (`fog_composite.frag`): at the end of the lighting pass a full-screen triangle
+blends the result over everything: `colour · T + scattered light`, with premultiplied blending
+(`src + dst · (1 − src alpha)`, the shader writing `1 − T` as alpha). Transparent surfaces were
+drawn before it, and the fog in front of them was measured to the opaque surface behind: a
+little too much fog on them, which is hard to see since fog changes slowly with distance. It
+goes into the HDR target before auto exposure and bloom, so the bright haze is measured and
+glows like everything else.
+
+Try `--fog 1.5 --sun 0.2,0.2,-1` on the demo scene (looking towards a low sun), or on Sponza
+`--fog 1.5 --camera -9,1.6,-0.3,95,8 --sun 1,0.7,0.1`. On the LightsPunctualLamp test model,
+`--fog 0.1 --night` is plenty: its studio lights are very bright and right by the camera.
+
 ## How ambient occlusion works
 
 `ssao.comp` estimates, for each pixel, how much of the hemisphere above the surface is
@@ -918,11 +990,11 @@ stay in LDR texels, so it still finds the edges of the small image.
 
 **Presets** (`app.c`) trade other costs too:
 
-| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT |
-|--------|--------------|-----------------|---------------|------|-------|------|-----|
-| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) |
-| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  |
-| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  |
+| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog steps |
+|--------|--------------|-----------------|---------------|------|-------|------|-----|-----------|
+| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog |
+| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 |
+| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
@@ -1079,6 +1151,10 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
 ## Ideas for next steps
 
 - Light probes for indirect light that SSAO can't see
+- Fog that varies: denser near the ground (height fog), or a 3D noise that drifts; and a
+  froxel grid (fog stored in cells of the view frustum), which transparent surfaces could read
+  too
+- Reusing last frame's fog (temporal reprojection) to take fewer steps
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
 - Transparent surfaces that cast tinted shadows

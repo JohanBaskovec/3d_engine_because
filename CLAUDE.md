@@ -108,6 +108,10 @@ works, slowly: the demo runs at about 8 fps.
   the sun's render pass and pipelines. Test scenes with no point or spot lights must stay
   pixel-identical; a test with one needs a scene where something stands between it and a
   surface (the Lamp's stand, or a few boxes around a light in a hand-written glTF).
+- **Fog** (`fog.c`): off unless `--fog` or F, so pixel checks run without it and stay
+  comparable. It marches the depth buffer at half resolution and composites at the end of the
+  lighting pass, so anything that changes the depth buffer or the lighting pass's last draws
+  should also be checked with `--fog 1.5` on Sponza (shafts with `--sun 1,0.7,0.1`).
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

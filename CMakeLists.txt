@@ -91,6 +91,7 @@ set(ENGINE_SOURCES
     src/render/shadows.c
     src/render/ssao.c
     src/render/oit.c
+    src/render/fog.c
     src/render/postfx.c
     src/render/overlay.c
     src/render/skinning.c

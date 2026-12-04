@@ -45,6 +45,7 @@ typedef struct PipelineDesc {
     bool depth_equal_ok;   /* LESS_OR_EQUAL instead: redraw what a depth prepass laid down */
     bool depth_write;
     bool alpha_blend;      /* standard "over" blending: src * a + dst * (1 - a) */
+    bool premultiplied_blend; /* the same with the colour already multiplied by alpha: src + dst * (1 - a) */
     /* Weighted blended OIT's accumulation (see oit.h): two colour attachments
      * whose colour channels add up (src + dst) and whose alpha channel
      * multiplies (dst * (1 - src alpha)). */

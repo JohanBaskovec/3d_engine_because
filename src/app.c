@@ -29,6 +29,7 @@ AppOptions app_default_options(void) {
         .blend = {-1, -1},
         .blend_weight = -1.0f,
         .additive = -1,
+        .fog_anisotropy = 0.6f,
     };
 }
 
@@ -36,9 +37,10 @@ AppOptions app_default_options(void) {
  * none of the screen-space extras, light shadows or OIT's extra targets.
  * High is everything at full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false},
-    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true},
-    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true},
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0},
+    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2},
+    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true,
+                      FOG_DEFAULT_STEPS},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -63,6 +65,7 @@ static void apply_quality(App* app, Quality quality) {
     renderer_set_light_shadow_size(renderer, app->opts.no_light_shadows ? 0 : preset->light_shadow_size);
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
     renderer->use_oit = preset->oit && !app->opts.no_oit;
+    renderer->fog_steps = preset->fog_steps;
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {
@@ -423,6 +426,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     renderer->show_cascades = opts->show_cascades;
     renderer->show_ao = opts->show_ao;
     apply_quality(app, opts->quality);
+    app->fog = opts->fog;
     if (opts->env_path) {
         app->has_environment = renderer_load_environment(renderer, opts->env_path);
         if (!app->has_environment) LOG_WARN("Keeping the procedural sky");
@@ -477,8 +481,11 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     if ((renderer_aspect_ratio(renderer) > 1.0f) != (size.width > size.height)) size = (VkExtent2D){size.height, size.width};
     append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u, ", size.width, size.height,
            100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
-    if (renderer->shadows.local_size) append(text, sizeof(text), "lights %u\n", renderer->shadows.local_size);
-    else append(text, sizeof(text), "lights off\n");
+    if (renderer->shadows.local_size) append(text, sizeof(text), "lights %u", renderer->shadows.local_size);
+    else append(text, sizeof(text), "lights off");
+    if (app->fog > 0.0f && renderer->fog_steps > 0) append(text, sizeof(text), ", fog %u steps", renderer->fog_steps);
+    else if (app->fog > 0.0f) append(text, sizeof(text), ", no fog on %s", app_quality_preset(app->quality)->name);
+    append(text, sizeof(text), "\n");
     append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
            renderer->stats_lights);
     if (app->path_count > 0 || app->opts.model_hint) {
@@ -583,6 +590,10 @@ bool app_frame(App* app, const Controls* controls) {
         app_show_model(app, (app->current + 1) % (app->path_count + 1));
     }
     if (controls->next_quality) apply_quality(app, (Quality)((app->quality + 1) % QUALITY_COUNT));
+    if (controls->toggle_fog) {
+        app->fog = app->fog > 0.0f ? 0.0f : app->opts.fog > 0.0f ? app->opts.fog : 1.0f;
+        LOG_INFO("Fog: %s", app->fog > 0.0f ? "on" : "off");
+    }
     if (app->posed && controls->next_animation && model->animation_count > 0) {
         /* Cross-fade from the current motion (which keeps playing
          * meanwhile) into the next one. */
@@ -649,6 +660,10 @@ bool app_frame(App* app, const Controls* controls) {
     const QualityPreset* preset = app_quality_preset(app->quality);
     if (!preset->ssao && !renderer->show_ao) lighting.ao_radius = 0.0f;
     if (!preset->bloom) lighting.bloom_strength = 0.0f;
+    /* The fog's amount is relative to the shadow distance, which fits the
+     * scene: the same amount looks about as thick in a room as in a valley. */
+    lighting.fog_density = lighting.shadow_distance > 0.0f ? app->fog / lighting.shadow_distance : 0.0f;
+    lighting.fog_anisotropy = app->opts.fog_anisotropy;
     if (!renderer_begin_frame(renderer, &view, &lighting)) return false;
     if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, app->model_transform);
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());

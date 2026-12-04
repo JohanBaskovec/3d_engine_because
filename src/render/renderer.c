@@ -107,7 +107,7 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 }
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
-    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "prepass", "ssao",    "lighting",
+    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "prepass", "ssao", "fog", "lighting",
                                                        "exposure", "bloom",  "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
@@ -373,6 +373,7 @@ static void create_targets(Renderer* r) {
     r->lighting_framebuffer = framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->depth.view, extent);
     ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
     oit_resize(ctx, &r->oit, extent, r->depth.view, r->nearest_sampler);
+    fog_resize(ctx, &r->fog, extent, r->depth.view, r->nearest_sampler);
 
     postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
@@ -486,6 +487,7 @@ static void create_pipelines(Renderer* r) {
     desc.oit_accumulate = true;
     pipeline_create(&r->ctx, &desc, &r->oit_pipeline);
     oit_create_pipelines(&r->ctx, &r->oit, r->lighting_pass);
+    fog_create_pipelines(&r->ctx, &r->fog, r->lighting_pass);
 
     /* The skybox is a full-screen triangle drawn before everything else, so
      * it needs no depth at all. It keeps the same layout as the mesh
@@ -513,6 +515,7 @@ static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->blend_pipeline);
     pipeline_destroy(&r->ctx, &r->oit_pipeline);
     oit_destroy_pipelines(&r->ctx, &r->oit);
+    fog_destroy_pipelines(&r->ctx, &r->fog);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
     overlay_destroy_pipeline(&r->ctx, &r->overlay);
@@ -619,6 +622,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     create_nearest_sampler(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     oit_create(&r->ctx, r->depth_format, &r->oit);
+    fog_create(&r->ctx, r->scene_set_layout, &r->fog);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
     overlay_create(&r->ctx, &r->overlay);
@@ -630,6 +634,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     renderer_set_sky_environment(r, vec3(0.4f, 1.0f, 0.6f));
     r->fxaa = true;
     r->use_oit = true;
+    r->fog_steps = FOG_DEFAULT_STEPS;
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
 }
@@ -657,6 +662,7 @@ void renderer_shutdown(Renderer* r) {
     destroy_pipelines(r);
     ssao_destroy(ctx, &r->ssao);
     oit_destroy(ctx, &r->oit);
+    fog_destroy(ctx, &r->fog);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
     overlay_destroy(ctx, &r->overlay);
@@ -784,6 +790,12 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
     s.shadow = vec4(shadows_on ? (float)r->shadows.cascades : 0.0f, 1.0f / (float)r->shadows.size, CASCADE_BLEND_BAND,
                     r->show_cascades ? 1.0f : 0.0f);
     s.ao = vec4(lighting->ao_radius, lighting->ao_power, lighting->ao_radius > 0.0f ? 1.0f : 0.0f, 0.0f);
+    /* The fog reaches as far as the sun's shadows, where it can draw shafts. */
+    float fog_distance = lighting->fog_distance > 0.0f       ? lighting->fog_distance
+                         : lighting->shadow_distance > 0.0f ? lighting->shadow_distance
+                                                            : camera->far_z;
+    s.fog = vec4(lighting->fog_density, fmaxf(-0.95f, fminf(0.95f, lighting->fog_anisotropy)), fog_distance,
+                 (float)r->fog_steps);
     return s;
 }
 
@@ -1265,8 +1277,9 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
 }
 
 /* Lighting pass: sky, then the queued models, into the HDR target. With
- * `oit`, the transparent ones are already in the OIT targets: composite them. */
-static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit) {
+ * `oit`, the transparent ones are already in the OIT targets: composite them.
+ * With `fog`, the fog goes over everything. */
+static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit, bool fog) {
     FrameData* f = &r->frames[r->frame_index];
     GpuImage* depth = &r->depth;
 
@@ -1292,6 +1305,9 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit) {
     draw_queue_pass(r, cmd, DRAW_OPAQUE);
     if (oit) oit_composite(&r->oit, cmd);
     else draw_queue_pass(r, cmd, DRAW_BLENDED);
+    /* Over transparent surfaces too, though the fog was measured to the
+     * opaque surface behind them: close enough, as fog changes slowly. */
+    if (fog) fog_composite(&r->fog, cmd);
     vkCmdEndRenderPass(cmd);
 
     /* The pass stores depth (see create_pipelines), which counts as a write:
@@ -1379,11 +1395,14 @@ void renderer_end_frame(Renderer* r) {
     write_timestamp(r, f, GPU_TIMER_PREPASS);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
     write_timestamp(r, f, GPU_TIMER_SSAO);
+    bool fog = lighting->fog_density > 0.0f && r->fog_steps > 0;
+    if (fog) fog_record(&r->fog, f->cmd, f->scene_set);
+    write_timestamp(r, f, GPU_TIMER_FOG);
     /* With nothing transparent in view, OIT would only cost a clear and a
      * full-screen pass: skip it. */
     bool oit = r->use_oit && blended_in_view(r);
     if (oit) record_oit_pass(r, f->cmd);
-    record_lighting_pass(r, f->cmd, oit);
+    record_lighting_pass(r, f->cmd, oit, fog);
     write_timestamp(r, f, GPU_TIMER_LIGHTING);
     double now = window_time();
     float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;

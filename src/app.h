@@ -30,6 +30,7 @@ typedef struct QualityPreset {
     bool bloom;
     bool fxaa;
     bool oit;   /* order-independent transparency, else blended surfaces are sorted */
+    uint32_t fog_steps; /* volumetric fog's steps per ray (see renderer.fog_steps); 0 = no fog */
 } QualityPreset;
 
 const QualityPreset* app_quality_preset(Quality quality);
@@ -60,6 +61,9 @@ typedef struct AppOptions {
     bool no_fxaa;
     bool no_oit;            /* sort blended surfaces instead of weighted blended OIT */
     bool no_light_shadows;  /* no shadows from spot and point lights */
+    float fog;              /* volumetric fog to start with: about how many times light dims by e over the
+                               shadow distance (0 = off; F or a two-finger tap turns it on at 1) */
+    float fog_anisotropy;   /* how much the fog scatters forwards, -1..1 */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
     bool stats;             /* frame rate and GPU times over the picture */
@@ -139,6 +143,7 @@ typedef struct App {
     Mat4 model_transform;  /* where the model is drawn: wherever play mode left it */
 
     Quality quality;
+    float fog;     /* the amount shown (see AppOptions.fog); 0 = off */
 
     double start_time, last_time;
     long frame_count;

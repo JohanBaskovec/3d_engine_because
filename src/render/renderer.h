@@ -13,6 +13,7 @@
 #include "render/skinning.h"
 #include "render/postfx.h"
 #include "render/oit.h"
+#include "render/fog.h"
 #include "render/ssao.h"
 #include "render/swapchain.h"
 #include "render/texture.h"
@@ -39,6 +40,7 @@ typedef struct SceneData {
     Mat4 local_shadow_view_proj[LOCAL_SHADOW_LAYERS]; /* world -> each local shadow layer (see shadows.h) */
     Vec4 local_shadow;       /* x: 1 / layer size */
     Vec4 oit;                /* x: 1 / how far the scene reaches from the camera (OIT weights) */
+    Vec4 fog;                /* x: density (per unit of distance), y: anisotropy, z: march distance, w: steps */
 } SceneData;
 
 /* Matches `Light` in scene.glsl (std430). */
@@ -85,6 +87,13 @@ typedef struct Lighting {
     /* Glow around bright areas: how much of the blurred image is mixed in
      * (0 = off). */
     float bloom_strength;
+    /* Volumetric fog (see fog.h): the fraction of light the air scatters
+     * per unit of distance (0 = off), how much of it carries on forwards
+     * (anisotropy, -1..1; 0 = evenly every way), and how far from the camera
+     * it reaches (0 = as far as the sun's shadows). */
+    float fog_density;
+    float fog_anisotropy;
+    float fog_distance;
 } Lighting;
 
 /* A renderer_draw_model call, recorded at the end of the frame. */
@@ -119,6 +128,7 @@ typedef enum GpuTimer {
     GPU_TIMER_SHADOWS,  /* skinning and the shadow cascades */
     GPU_TIMER_PREPASS,  /* depth and normals */
     GPU_TIMER_SSAO,     /* ambient occlusion */
+    GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
     GPU_TIMER_LIGHTING, /* the lit scene and the sky */
     GPU_TIMER_EXPOSURE, /* auto exposure: luminance histogram and adaptation */
     GPU_TIMER_BLOOM,
@@ -185,6 +195,7 @@ typedef struct Renderer {
     VkSampler environment_sampler; /* trilinear, clamped, no anisotropy (see create_nearest_sampler) */
     Ssao ssao;
     Oit oit;       /* weighted blended order-independent transparency */
+    Fog fog;       /* volumetric fog */
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
@@ -198,6 +209,7 @@ typedef struct Renderer {
     bool show_ao;            /* debug: display the ambient occlusion buffer */
     bool fxaa;               /* smooth jagged edges (on by default) */
     bool use_oit;            /* blended materials by weighted blended OIT, else sorted (on by default) */
+    uint32_t fog_steps;      /* steps of the fog's march (0 = no fog, whatever the lighting says) */
     double last_frame_time;  /* window_time() at the last end_frame, 0 = none */
 
     /* Primitives drawn in the lighting pass last frame, and how many were

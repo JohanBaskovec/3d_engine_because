@@ -126,6 +126,7 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   N                       : next animation
  *   P                       : next quality preset
  *   M                       : next model (of those given on the command line)
+ *   F                       : volumetric fog on or off
  *   Esc                     : quit
  */
 void window_read_controls(Window* window, Controls* out) {
@@ -156,6 +157,9 @@ void window_read_controls(Window* window, Controls* out) {
     bool model = key(handle, GLFW_KEY_M);
     out->next_model = model && !in->model_key_was_down;
     in->model_key_was_down = model;
+    bool fog = key(handle, GLFW_KEY_F);
+    out->toggle_fog = fog && !in->fog_key_was_down;
+    in->fog_key_was_down = fog;
     out->quit = key(handle, GLFW_KEY_ESCAPE);
 
     if (window->opened_path[0]) {

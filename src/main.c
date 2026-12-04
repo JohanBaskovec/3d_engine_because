@@ -50,6 +50,9 @@ static void print_usage(const char* exe) {
            "  --blend-weight X  how much of B, 0 to 1 (default: sweeps back and forth)\n"
            "  --additive N      add animation N on top, as a change from its first frame\n"
            "  --additive-node S only on node S and those below it\n"
+           "  --fog AMOUNT      volumetric fog, about how many times light dims by e over\n"
+           "                    the shadow distance (1: haze, 3: thick); F toggles it\n"
+           "  --fog-anisotropy G  how much it scatters forwards, -1..1 (default 0.6)\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
            "                    run cycles; N reaches it after the blend)\n"
            "\n"
@@ -116,6 +119,10 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.additive = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--additive-node") == 0 && i + 1 < argc) {
             opts.additive_node = argv[++i];
+        } else if (strcmp(argv[i], "--fog") == 0 && i + 1 < argc) {
+            opts.fog = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--fog-anisotropy") == 0 && i + 1 < argc) {
+            opts.fog_anisotropy = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--play") == 0) {
             opts.play = true;
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {

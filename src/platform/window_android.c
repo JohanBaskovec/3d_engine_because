@@ -16,6 +16,7 @@
  *               away from that spot to move (forward, back, sideways), more
  *               slowly for small slides
  *   right half  drag to look around
+ *   two-finger tap  right half: volumetric fog on or off
  *   quick tap   right half: next animation (after the model's own, a blend
  *               of its walk and run, then play mode: the stick walks the
  *               model around); left half: next quality preset
@@ -79,7 +80,17 @@ static void touch_down(Window* window, int32_t id, float x, float y) {
     float width, height;
     screen_size(window, &width, &height);
     TouchPointer* p = x < 0.5f * width ? &in->move_stick : &in->look_drag;
-    if (p->active) return; /* that half already has a finger: ignore the extra one */
+    if (p->active) {
+        /* A second finger on the right half may be a two-finger tap; the
+         * first finger's lift then isn't a tap of its own. Other extra
+         * fingers are ignored. */
+        if (p == &in->look_drag && !in->second_look.active) {
+            p->moved = true;
+            in->second_look = (TouchPointer){.active = true, .id = id, .start_x = x, .start_y = y, .x = x, .y = y,
+                                             .down_time = window_time()};
+        }
+        return;
+    }
     *p = (TouchPointer){.active = true, .id = id, .start_x = x, .start_y = y, .x = x, .y = y,
                         .down_time = window_time()};
 }
@@ -88,8 +99,8 @@ static void touch_move(Window* window, int32_t id, float x, float y) {
     PlatformInput* in = &window->input;
     float width, height;
     screen_size(window, &width, &height);
-    TouchPointer* pointers[2] = {&in->move_stick, &in->look_drag};
-    for (int i = 0; i < 2; ++i) {
+    TouchPointer* pointers[3] = {&in->move_stick, &in->look_drag, &in->second_look};
+    for (int i = 0; i < 3; ++i) {
         TouchPointer* p = pointers[i];
         if (!p->active || p->id != id) continue;
         if (p == &in->look_drag) {
@@ -109,6 +120,11 @@ static void touch_up(Window* window, int32_t id) {
         double held_for = window_time() - p->down_time;
         if (!p->moved && held_for < TAP_SECONDS) in->tapped_left = true;
         if (!p->moved && held_for >= HOLD_SECONDS) in->held_left = true;
+        p->active = false;
+    }
+    if (in->second_look.active && in->second_look.id == id) {
+        TouchPointer* p = &in->second_look;
+        if (!p->moved && window_time() - p->down_time < TAP_SECONDS) in->tapped_two = true;
         p->active = false;
     }
     if (in->look_drag.active && in->look_drag.id == id) {
@@ -147,6 +163,7 @@ bool window_android_handle_input(Window* window, const AInputEvent* event) {
         case AMOTION_EVENT_ACTION_CANCEL:
             window->input.move_stick.active = false;
             window->input.look_drag.active = false;
+            window->input.second_look.active = false;
             break;
         default: break;
     }
@@ -181,6 +198,7 @@ void window_read_controls(Window* window, Controls* out) {
     out->next_animation = in->tapped;
     out->next_quality = in->tapped_left;
     out->next_model = in->held;
+    out->toggle_fog = in->tapped_two;
     if (window->opened_path[0]) {
         memcpy(window->open_path, window->opened_path, sizeof(window->open_path));
         window->opened_path[0] = '\0';
@@ -192,6 +210,7 @@ void window_read_controls(Window* window, Controls* out) {
     in->tapped = false;
     in->tapped_left = false;
     in->held = false;
+    in->tapped_two = false;
 }
 
 bool window_android_take_picker_request(Window* window) {

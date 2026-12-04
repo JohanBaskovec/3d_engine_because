@@ -11,8 +11,10 @@ Current state:
 - Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
   factors, alpha masking and blending, and double-sided materials
 - glTF animation: keyframed node transforms (step, linear and cubic spline), skinned
-  characters and morph targets (blend shapes), deformed on the GPU by a compute shader, with
-  cross-fades when switching animations
+  characters and morph targets (blend shapes), deformed on the GPU by a compute shader.
+  Animations stack in layers: cross-fades when switching, a walk/run blend that keeps the
+  feet in step, and additive animations limited to part of the skeleton (a head turning while
+  walking)
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -140,8 +142,12 @@ ctest --test-dir build
 | `--stats`         | Show the frame rate, GPU time per pass and the preset over the picture |
 | `--floor`         | Put a floor under the model (about ten times its size) |
 | `--animation N`   | Play the model's animation N (default 0; -1 = rest pose) |
-| `--anim-time T`   | Start the animation T seconds in                     |
+| `--anim-time T`   | Start the animation (or the blend, or the additive one) T seconds in |
 | `--anim-speed X`  | Animation playback speed (default 1; 0 = frozen)     |
+| `--blend A,B`     | Start on a blend of the cycles A and B (a walk and a run), in step; without it, N reaches a blend of the animations named walk and run, if there are |
+| `--blend-weight X` | How much of B in the blend, 0 to 1 (default: sweeps from A to B and back every 10 s) |
+| `--additive N`    | Add animation N on top of what plays, as its change from its first frame |
+| `--additive-node NAME` | Limit the additive animation to this node and those below it |
 
 Give several models to switch between them with M (the demo scene comes first, then the models
 in the order given; it starts on the first model): `./build/engine --floor a.glb b.gltf`.
@@ -161,7 +167,7 @@ shows the same over the picture, with the GPU time split by pass.
 | Space or E / Ctrl or Q | Move up / down              |
 | Shift                  | Move 4× faster              |
 | Mouse wheel            | Change movement speed (shown in the title bar) |
-| N                      | Cross-fade to the next animation (animated models) |
+| N                      | Cross-fade to the next animation (animated models), then to a walk/run blend if it has those |
 | P                      | Next quality preset (low, medium, high) |
 | M                      | Next model: the demo scene, then those given on the command line |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
@@ -270,7 +276,7 @@ Hold the phone sideways.
 |----------------------------|------------------------------------------------|
 | Left half: slide a finger  | Move, like a joystick centred where the finger came down (slide less to go slower) |
 | Right half: drag           | Look around                                    |
-| Right half: quick tap      | Cross-fade to the next animation               |
+| Right half: quick tap      | Cross-fade to the next animation (then a walk/run blend) |
 | Left half: quick tap       | Next quality preset (low, medium, high)        |
 | Right half: hold still, lift | Next model: the demo scene, then the models in the APK, then files opened |
 | Left half: hold still, lift  | Open a model file with the system's file picker (`.glb`) |
@@ -335,7 +341,8 @@ src/render/
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
-  animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
+  animation         Playing animations: keyframe interpolation, layers (mix, additive, masks),
+                    synchronised cycles, node and joint matrices (ModelPose)
   skinning          GPU skinning and morph targets (compute), per-frame posed vertex buffers
   light             Point, spot and directional lights (Light)
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
@@ -882,7 +889,7 @@ node's rest transform. A `ModelPose` holds one instance's state; `model_pose_upd
    animation's channels overwrite the parts they drive. During a **cross-fade** this is done
    for both animations, and the results are mixed: translations, scales and weights linearly,
    rotations with slerp. Pressing N fades into the next animation over 0.3 s, while the old
-   one keeps playing underneath.
+   one keeps playing underneath. (Cross-fades are one use of layers: see below.)
 2. Walk the nodes in order: world = parent's world × local.
 3. For every joint of every skin: joint matrix = joint node's world × its inverse bind matrix.
    The inverse bind matrix takes a vertex from the mesh's bind pose into the joint's space, so
@@ -911,19 +918,56 @@ lies inside the union of those boxes, each transformed by its joint's matrix: a 
 always contains the deformed mesh and stays close to it whatever the pose. Morphed meshes
 grow their box by each target's box of offsets, times its weight.
 
+### Layers and blending
+
+`model_pose_layers` builds a pose from a list of **layers**, applied in order on top of the
+rest pose. Each layer is an animation at a time, with a weight and a mode:
+
+- **Mix** moves the pose so far towards the layer's animation by its weight: translations,
+  scales and morph weights by linear interpolation, rotations by slerp. At weight 1 it
+  replaces it. A cross-fade is two mix layers: the old animation at 1, then the new one at the
+  fade's progress (`model_pose_blend`).
+- **Additive** adds the animation's *change* from a reference pose, normally its first frame:
+  translation and morph weights add their difference, scale multiplies by its ratio, and
+  rotation applies the turn from the reference rotation to the animated one, in the bone's
+  own frame (after the rotation below it), so the bone turns the way it turned in the
+  animation wherever the layers below have put it. Weight 0.5 adds half the change. Games
+  author animations for this (aiming offsets, breathing, flinches); any animation works if
+  its first frame is a neutral pose.
+- A **node mask** scales a layer's weight node by node. `model_node_mask` sets it to 1 for a
+  node and everything below it, so a layer can drive only the upper body or the head.
+
+Try `--animation 1 --additive 0 --additive-node b_Neck_04` on the Fox: it walks while its head
+does the Survey animation's looking around.
+
+**Blending cycles**: a walk and a run can't simply be mixed at the same time in seconds: their
+cycles have different lengths, so their feet drift out of step and the mix stumbles. Instead
+both play at the same **phase**, the fraction of their cycle done, and the phase advances at
+the rate of the blended cycle, whose duration is the weighted mix of the two
+(`animation_sync_advance`). Their feet move together whatever the weight, as long as both
+cycles start on the same foot. With the weight following a character's speed, that is how
+games blend locomotion. Here N reaches the blend after the model's own animations (the Fox
+has Walk and Run), and its weight sweeps from walk to run and back every 10 s.
+
+Mix layers apply one after the other, so mixing a blend in during a cross-fade takes some
+care: to get `(1 − f) · below + f · ((1 − w) · walk + w · run)`, the run layer gets `f · w`
+and the walk layer `f · (1 − w) / (1 − f · w)`, which the run layer then scales back down
+(`animation_blend_layer_weights`).
+
 `tests/animation_test.c` checks each interpolation mode (including the spline's tangent
-scaling), looping, the hierarchy, morph weights, cross-fades and the skinned and morphed
-bounds.
+scaling), looping, the hierarchy, morph weights, cross-fades, mixed, masked and additive
+layers, cycle synchronisation, and the skinned and morphed bounds.
 
 Not supported yet: texture coordinate and colour morph targets, more than four joints per
-vertex, and blending more than two animations (such as a walk/run blend driven by speed).
+vertex, and root motion (moving the character by how far the animation's root travels, so
+feet don't slide).
 
 ## Ideas for next steps
 
 - Light probes for indirect light that SSAO can't see
 - Order-independent transparency (weighted blended OIT) for crossing transparent surfaces
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
-- Animation blend trees and additive animations (e.g. a walk/run mix driven by speed)
+- Driving the walk/run blend from a moving character's speed, with root motion
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Caching light shadow maps: a light and casters that haven't moved could keep last frame's
   map instead of redrawing it

@@ -18,7 +18,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
 - Android: `cd android && ANDROID_HOME=... ./gradlew assembleRelease lintRelease` (needs the
   NDK and CMake versions named in `android/app/build.gradle.kts`). CI (`.github/workflows/build.yml`)
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
-- Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds,
+- Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending). Add tests there for new CPU-side math.
 
 ## Running without a display

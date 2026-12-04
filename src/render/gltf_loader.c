@@ -452,6 +452,7 @@ static void add_hierarchy_node(LoadContext* lc, const cgltf_node* node, int32_t 
     uint32_t id = lc->node_count++;
     lc->node_map[index] = id;
     ModelNode* n = &lc->nodes[id];
+    snprintf(n->name, sizeof(n->name), "%s", node->name ? node->name : "");
     n->parent = parent;
     n->translation = node->has_translation ? vec3(node->translation[0], node->translation[1], node->translation[2])
                                            : vec3(0.0f, 0.0f, 0.0f);

@@ -127,6 +127,7 @@ typedef struct ModelLight {
 
 /* A node of the model's hierarchy. Parents always come before their children. */
 typedef struct ModelNode {
+    char name[64];  /* as in the file, possibly empty */
     int32_t parent; /* -1 for roots */
     /* Rest pose. Animations replace parts of the TRS; nodes given as a plain
      * matrix (never animated) use rest_local as is. */

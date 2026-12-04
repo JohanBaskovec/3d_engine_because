@@ -212,6 +212,15 @@ static inline Vec4 quat_normalize(Vec4 q) {
     return (Vec4){q.x / len, q.y / len, q.z / len, q.w / len};
 }
 
+/* a * b: the rotation b, then a (as matrices: A * B). */
+static inline Vec4 quat_mul(Vec4 a, Vec4 b) {
+    return (Vec4){a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                  a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+/* The opposite rotation, for a unit quaternion. */
+static inline Vec4 quat_conjugate(Vec4 q) { return (Vec4){-q.x, -q.y, -q.z, q.w}; }
+
 /* Spherical interpolation along the shorter arc (q and -q are the same
  * rotation). Falls back to normalized lerp when the two are nearly equal. */
 static inline Vec4 quat_slerp(Vec4 a, Vec4 b, float t) {

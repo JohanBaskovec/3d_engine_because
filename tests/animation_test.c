@@ -1,5 +1,6 @@
 /* Unit tests for animation playback (animation.c): keyframe interpolation,
- * the node hierarchy and skinned bounds. Runs on the CPU only. */
+ * the node hierarchy, skinned bounds, layers (mixed, masked, additive) and
+ * synchronised cycles. Runs on the CPU only. */
 
 #include <math.h>
 #include <stdio.h>
@@ -237,6 +238,144 @@ static void test_cross_fade(void) {
     model_pose_free(&pose);
 }
 
+static void test_node_mask_and_find(void) {
+    /* 0 is a root with child 1, whose child is 2; 3 is another root. */
+    ModelNode nodes[4] = {rest_node(-1), rest_node(0), rest_node(1), rest_node(-1)};
+    snprintf(nodes[1].name, sizeof(nodes[1].name), "Spine");
+    Animation anims[2] = {{.name = "Survey"}, {.name = "Fox_Walk"}};
+    Model model = {.nodes = nodes, .node_count = 4, .animations = anims, .animation_count = 2};
+    float mask[4];
+    model_node_mask(&model, 1, mask);
+    check(mask[0] == 0.0f && mask[1] == 1.0f && mask[2] == 1.0f && mask[3] == 0.0f, "mask of node 1", mask[0],
+          0.0f);
+    model_node_mask(&model, 0, mask);
+    check(mask[2] == 1.0f && mask[3] == 0.0f, "mask of node 0", mask[3], 0.0f);
+    check(model_find_node(&model, "Spine") == 1, "find node", (float)model_find_node(&model, "Spine"), 1.0f);
+    check(model_find_node(&model, "Tail") == -1, "missing node", (float)model_find_node(&model, "Tail"), -1.0f);
+    check(model_find_animation(&model, "walk") == 1, "find animation ignoring case",
+          (float)model_find_animation(&model, "walk"), 1.0f);
+    check(model_find_animation(&model, "run") == -1, "missing animation", (float)model_find_animation(&model, "run"),
+          -1.0f);
+}
+
+/* Two nodes, a root and its child; animation 0 puts both at local x = 2,
+ * animation 1 at local x = 4. */
+static void test_mix_layers_and_mask(void) {
+    float times[1] = {0.0f};
+    float two[3] = {2, 0, 0}, four[3] = {4, 0, 0};
+    AnimationSampler samplers[2] = {{times, two, 1, 3, ANIMATION_LINEAR}, {times, four, 1, 3, ANIMATION_LINEAR}};
+    AnimationChannel a_channels[2] = {{0, ANIMATION_TRANSLATION, 0}, {1, ANIMATION_TRANSLATION, 0}};
+    AnimationChannel b_channels[2] = {{0, ANIMATION_TRANSLATION, 0}, {1, ANIMATION_TRANSLATION, 0}};
+    Animation anims[2] = {{.duration = 1.0f, .samplers = &samplers[0], .sampler_count = 1, .channels = a_channels,
+                           .channel_count = 2},
+                          {.duration = 1.0f, .samplers = &samplers[1], .sampler_count = 1, .channels = b_channels,
+                           .channel_count = 2}};
+    ModelNode nodes[2] = {rest_node(-1), rest_node(0)};
+    Model model = {.nodes = nodes, .node_count = 2, .animations = anims, .animation_count = 2};
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+
+    /* b mixed in at 0.5, but only on the child. */
+    float mask[2] = {0.0f, 1.0f};
+    AnimationLayer layers[2] = {{.animation = 0, .weight = 1.0f}, {.animation = 1, .weight = 0.5f, .node_mask = mask}};
+    model_pose_layers(&model, &pose, layers, 2);
+    check_near("masked-out root keeps the layer below", node_position(&pose, 0).x, 2.0f);
+    check_near("masked-in child is mixed", node_position(&pose, 1).x, 2.0f + 3.0f);
+    /* A layer under weight 1 mixes with the rest pose. */
+    AnimationLayer half = {.animation = 1, .weight = 0.25f};
+    model_pose_layers(&model, &pose, &half, 1);
+    check_near("lone layer mixes with rest", node_position(&pose, 0).x, 1.0f);
+
+    /* Fading a blend of a and b (b at 0.25) in at 0.5 over the rest pose:
+     * 0.5 * (0.75 * 2 + 0.25 * 4) = 1.25. */
+    AnimationLayer fade[2] = {{.animation = 0}, {.animation = 1}};
+    animation_blend_layer_weights(0.5f, 0.25f, &fade[0].weight, &fade[1].weight);
+    model_pose_layers(&model, &pose, fade, 2);
+    check_near("blend faded in", node_position(&pose, 0).x, 1.25f);
+    /* Over another animation (b at 1, a below it): 0.5 * 4 + 0.5 * 2.5. */
+    AnimationLayer over[3] = {{.animation = 1, .weight = 1.0f}, {.animation = 0}, {.animation = 1}};
+    animation_blend_layer_weights(0.5f, 0.25f, &over[1].weight, &over[2].weight);
+    model_pose_layers(&model, &pose, over, 3);
+    check_near("blend faded over another", node_position(&pose, 0).x, 3.25f);
+    /* Fully faded in: just the blend. */
+    animation_blend_layer_weights(1.0f, 0.25f, &over[1].weight, &over[2].weight);
+    model_pose_layers(&model, &pose, over, 3);
+    check_near("blend fully in", node_position(&pose, 0).x, 2.5f);
+    model_pose_free(&pose);
+}
+
+static void test_additive(void) {
+    /* Animation 0 (the base) puts node 0 at x = 2, turned 90 degrees about X.
+     * Animation 1 (additive, 2 s long, sampled at 1 s) moves node 0 up by
+     * 1.5 and turns it a further 90 degrees about Y in its own frame, and
+     * triples node 1's scale (2 to 6), all relative to its first frame. */
+    float s = sinf(VM_PI / 4.0f), c = cosf(VM_PI / 4.0f);
+    float one_key[1] = {0.0f}, two_keys[2] = {0.0f, 2.0f};
+    float base_t[3] = {2, 0, 0}, base_r[4] = {s, 0, 0, c};
+    float add_t[6] = {1, 0, 0, 1, 3, 0};
+    /* 90 degrees about Y, then 270: halfway (by slerp) is 180, a change of 90. */
+    float s3 = sinf(3.0f * VM_PI / 4.0f), c3 = cosf(3.0f * VM_PI / 4.0f);
+    float add_r[8] = {0, s, 0, c, 0, s3, 0, c3};
+    float add_s[6] = {2, 2, 2, 10, 10, 10};
+    AnimationSampler samplers[5] = {{one_key, base_t, 1, 3, ANIMATION_LINEAR},
+                                    {one_key, base_r, 1, 4, ANIMATION_LINEAR},
+                                    {two_keys, add_t, 2, 3, ANIMATION_LINEAR},
+                                    {two_keys, add_r, 2, 4, ANIMATION_LINEAR},
+                                    {two_keys, add_s, 2, 3, ANIMATION_LINEAR}};
+    AnimationChannel base_channels[2] = {{0, ANIMATION_TRANSLATION, 0}, {0, ANIMATION_ROTATION, 1}};
+    AnimationChannel add_channels[3] = {
+        {0, ANIMATION_TRANSLATION, 0}, {0, ANIMATION_ROTATION, 1}, {1, ANIMATION_SCALE, 2}};
+    Animation anims[2] = {{.duration = 1.0f, .samplers = &samplers[0], .sampler_count = 2, .channels = base_channels,
+                           .channel_count = 2},
+                          {.duration = 2.0f, .samplers = &samplers[2], .sampler_count = 3, .channels = add_channels,
+                           .channel_count = 3}};
+    ModelNode nodes[2] = {rest_node(-1), rest_node(-1)};
+    nodes[1].scale = vec3(1.5f, 1.5f, 1.5f);
+    Model model = {.nodes = nodes, .node_count = 2, .animations = anims, .animation_count = 2};
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+
+    AnimationLayer layers[2] = {{.animation = 0, .weight = 1.0f},
+                                {.animation = 1, .time = 1.0f, .weight = 1.0f, .mode = ANIMATION_LAYER_ADDITIVE}};
+    model_pose_layers(&model, &pose, layers, 2);
+    Vec3 p = node_position(&pose, 0);
+    check_near("additive keeps the base's x", p.x, 2.0f);
+    check_near("additive adds the change in y", p.y, 1.5f);
+    /* Base * turn: +X turns about Y to -Z, which the base's X turn takes to +Y. */
+    check_near("additive turn in the node's frame", MAT4_AT(pose.node_world[0], 1, 0), 1.0f);
+    check_near("additive scale multiplies", MAT4_AT(pose.node_world[1], 0, 0), 1.5f * 3.0f);
+
+    layers[1].weight = 0.5f;
+    model_pose_layers(&model, &pose, layers, 2);
+    check_near("half additive", node_position(&pose, 0).y, 0.75f);
+    check_near("half additive scale", MAT4_AT(pose.node_world[1], 0, 0), 1.5f * 2.0f);
+    /* Half the turn, 45 degrees: +X to (cos 45, 0, -sin 45), then to (cos 45, sin 45, 0). */
+    check_near("half additive turn", MAT4_AT(pose.node_world[0], 1, 0), sinf(VM_PI / 4.0f));
+
+    /* At its reference time, an additive layer changes nothing. */
+    layers[1].weight = 1.0f;
+    layers[1].time = 0.0f;
+    model_pose_layers(&model, &pose, layers, 2);
+    check_near("additive at reference time", node_position(&pose, 0).y, 0.0f);
+    check_near("no turn at reference time", MAT4_AT(pose.node_world[0], 2, 1), 1.0f); /* base: +Y to +Z */
+    model_pose_free(&pose);
+}
+
+static void test_sync_advance(void) {
+    Animation anims[2] = {{.duration = 1.0f}, {.duration = 3.0f}};
+    Model model = {.animations = anims, .animation_count = 2};
+    float phase = 0.0f, ta, tb;
+    /* Halfway between the two, a cycle takes 2 s. */
+    animation_sync_advance(&model, 0, 1, 0.5f, 0.5f, &phase, &ta, &tb);
+    check_near("phase after a quarter cycle", phase, 0.25f);
+    check_near("time in a", ta, 0.25f);
+    check_near("time in b", tb, 0.75f);
+    animation_sync_advance(&model, 0, 1, 0.5f, 2.0f, &phase, &ta, &tb);
+    check_near("phase wraps", phase, 0.25f);
+    animation_sync_advance(&model, 0, 1, 0.0f, 0.5f, &phase, &ta, &tb);
+    check_near("all a: a's cycle", phase, 0.75f);
+}
+
 int main(void) {
     test_step_and_linear();
     test_clamp_before_first_key();
@@ -245,6 +384,10 @@ int main(void) {
     test_hierarchy_and_skin();
     test_weights_and_morph_bounds();
     test_cross_fade();
+    test_node_mask_and_find();
+    test_mix_layers_and_mask();
+    test_additive();
+    test_sync_advance();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

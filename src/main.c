@@ -42,6 +42,12 @@ static void print_usage(const char* exe) {
            "  --animation N     play the model's animation N (default 0; -1 = rest pose)\n"
            "  --anim-time T     start the animation T seconds in\n"
            "  --anim-speed X    animation playback speed (default 1; 0 = frozen)\n"
+           "  --blend A,B       start on a blend of cycles A and B (e.g. walk and run) at\n"
+           "                    the same phase; without it, N reaches a blend of the\n"
+           "                    animations named walk and run, if there are\n"
+           "  --blend-weight X  how much of B, 0 to 1 (default: sweeps back and forth)\n"
+           "  --additive N      add animation N on top, as a change from its first frame\n"
+           "  --additive-node S only on node S and those below it\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
@@ -95,6 +101,17 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.anim_speed = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--anim-time") == 0 && i + 1 < argc) {
             opts.anim_time = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--blend") == 0 && i + 1 < argc) {
+            if (sscanf(argv[++i], "%d,%d", &opts.blend[0], &opts.blend[1]) != 2) {
+                fprintf(stderr, "--blend expects A,B (two animation numbers)\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--blend-weight") == 0 && i + 1 < argc) {
+            opts.blend_weight = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--additive") == 0 && i + 1 < argc) {
+            opts.additive = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--additive-node") == 0 && i + 1 < argc) {
+            opts.additive_node = argv[++i];
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
         } else if (strcmp(argv[i], "--no-light-shadows") == 0) {

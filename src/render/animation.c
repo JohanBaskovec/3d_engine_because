@@ -1,5 +1,6 @@
 #include "render/animation.h"
 
+#include <ctype.h>
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -19,10 +20,11 @@ void model_pose_init(const Model* model, ModelPose* pose) {
     pose->node_world = alloc_array(nodes, sizeof(Mat4));
     pose->joint_matrices = alloc_array(model->joint_count, sizeof(Mat4));
     pose->weights = alloc_array(model->weight_count, sizeof(float));
-    pose->blend_weights = alloc_array(model->weight_count, sizeof(float));
+    pose->layer_weights = alloc_array(model->weight_count, sizeof(float));
+    pose->reference_weights = alloc_array(model->weight_count, sizeof(float));
     pose->skin_min = alloc_array(model->skin_count, sizeof(Vec3));
     pose->skin_max = alloc_array(model->skin_count, sizeof(Vec3));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         pose->translation[i] = alloc_array(nodes, sizeof(Vec3));
         pose->rotation[i] = alloc_array(nodes, sizeof(Vec4));
         pose->scale[i] = alloc_array(nodes, sizeof(Vec3));
@@ -35,10 +37,11 @@ void model_pose_free(ModelPose* pose) {
     free(pose->node_world);
     free(pose->joint_matrices);
     free(pose->weights);
-    free(pose->blend_weights);
+    free(pose->layer_weights);
+    free(pose->reference_weights);
     free(pose->skin_min);
     free(pose->skin_max);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         free(pose->translation[i]);
         free(pose->rotation[i]);
         free(pose->scale[i]);
@@ -183,31 +186,76 @@ uint32_t model_draw_weights(const Model* model, const ModelPose* pose, const Mod
     return node->weight_count < prim->morph_target_count ? node->weight_count : prim->morph_target_count;
 }
 
-void model_pose_blend(const Model* model, ModelPose* pose, int32_t from, float from_time, int32_t to, float to_time,
-                      float blend) {
+/* Adds one layer onto the pose so far (scratch set 0). */
+static void apply_layer(const Model* model, ModelPose* pose, const AnimationLayer* layer) {
+    Vec3* translation = pose->translation[0];
+    Vec4* rotation = pose->rotation[0];
+    Vec3* scale = pose->scale[0];
+    bool* animated = pose->animated[0];
+    float* weights = pose->weights;
+    if (layer->weight <= 0.0f) return;
+    if (layer->mode == ANIMATION_LAYER_MIX && layer->weight >= 1.0f && !layer->node_mask) {
+        /* Replaces everything: no need to mix. */
+        evaluate(model, layer->animation, layer->time, translation, rotation, scale, weights, animated);
+        return;
+    }
+    evaluate(model, layer->animation, layer->time, pose->translation[1], pose->rotation[1], pose->scale[1],
+             pose->layer_weights, pose->animated[1]);
+    bool additive = layer->mode == ANIMATION_LAYER_ADDITIVE;
+    if (additive) {
+        evaluate(model, layer->animation, layer->reference_time, pose->translation[2], pose->rotation[2],
+                 pose->scale[2], pose->reference_weights, pose->animated[2]);
+    }
+    for (uint32_t i = 0; i < model->node_count; ++i) {
+        float w = layer->weight * (layer->node_mask ? layer->node_mask[i] : 1.0f);
+        if (w <= 0.0f) continue;
+        const ModelNode* node = &model->nodes[i];
+        uint32_t w0 = node->first_weight, w1 = node->first_weight + node->weight_count;
+        if (!additive) {
+            if (w >= 1.0f) {
+                translation[i] = pose->translation[1][i];
+                rotation[i] = pose->rotation[1][i];
+                scale[i] = pose->scale[1][i];
+                animated[i] = pose->animated[1][i];
+                for (uint32_t k = w0; k < w1; ++k) weights[k] = pose->layer_weights[k];
+            } else {
+                translation[i] = vec3_lerp(translation[i], pose->translation[1][i], w);
+                rotation[i] = quat_slerp(rotation[i], pose->rotation[1][i], w);
+                scale[i] = vec3_lerp(scale[i], pose->scale[1][i], w);
+                animated[i] = animated[i] || pose->animated[1][i];
+                for (uint32_t k = w0; k < w1; ++k) weights[k] += (pose->layer_weights[k] - weights[k]) * w;
+            }
+            continue;
+        }
+        /* Additive: the change from the reference pose to the animated one.
+         * Morph weights and translations change by a difference, scales by a
+         * ratio, and rotations by the turn that takes the reference rotation
+         * to the animated one, applied in the node's own frame (after the
+         * rotation so far), so it turns the bone the way it turned in the
+         * animation, wherever the pose below has put it. */
+        for (uint32_t k = w0; k < w1; ++k) weights[k] += (pose->layer_weights[k] - pose->reference_weights[k]) * w;
+        if (!pose->animated[1][i]) continue; /* no change */
+        Vec3 t = pose->translation[1][i], t_ref = pose->translation[2][i];
+        translation[i] = vec3_add(translation[i], vec3_scale(vec3_sub(t, t_ref), w));
+        Vec4 turn = quat_mul(quat_conjugate(quat_normalize(pose->rotation[2][i])), quat_normalize(pose->rotation[1][i]));
+        rotation[i] = quat_normalize(quat_mul(rotation[i], quat_slerp(vec4(0.0f, 0.0f, 0.0f, 1.0f), turn, w)));
+        Vec3 sc = pose->scale[1][i], sc_ref = pose->scale[2][i];
+        Vec3 ratio = vec3(sc_ref.x != 0.0f ? sc.x / sc_ref.x : 1.0f, sc_ref.y != 0.0f ? sc.y / sc_ref.y : 1.0f,
+                          sc_ref.z != 0.0f ? sc.z / sc_ref.z : 1.0f);
+        Vec3 factor = vec3_lerp(vec3(1.0f, 1.0f, 1.0f), ratio, w);
+        scale[i] = vec3(scale[i].x * factor.x, scale[i].y * factor.y, scale[i].z * factor.z);
+        animated[i] = true;
+    }
+}
+
+void model_pose_layers(const Model* model, ModelPose* pose, const AnimationLayer* layers, uint32_t layer_count) {
     /* Local transforms: set 0 ends up holding the result. */
     Vec3* translation = pose->translation[0];
     Vec4* rotation = pose->rotation[0];
     Vec3* scale = pose->scale[0];
     bool* animated = pose->animated[0];
-    if (blend >= 1.0f) {
-        evaluate(model, to, to_time, translation, rotation, scale, pose->weights, animated);
-    } else {
-        evaluate(model, from, from_time, translation, rotation, scale, pose->weights, animated);
-        if (blend > 0.0f) {
-            evaluate(model, to, to_time, pose->translation[1], pose->rotation[1], pose->scale[1],
-                     pose->blend_weights, pose->animated[1]);
-            for (uint32_t i = 0; i < model->node_count; ++i) {
-                translation[i] = vec3_lerp(translation[i], pose->translation[1][i], blend);
-                rotation[i] = quat_slerp(rotation[i], pose->rotation[1][i], blend);
-                scale[i] = vec3_lerp(scale[i], pose->scale[1][i], blend);
-                animated[i] = animated[i] || pose->animated[1][i];
-            }
-            for (uint32_t w = 0; w < model->weight_count; ++w) {
-                pose->weights[w] += (pose->blend_weights[w] - pose->weights[w]) * blend;
-            }
-        }
-    }
+    evaluate(model, -1, 0.0f, translation, rotation, scale, pose->weights, animated);
+    for (uint32_t l = 0; l < layer_count; ++l) apply_layer(model, pose, &layers[l]);
 
     /* World (model-space) transforms; parents come first. A node keeps its
      * rest matrix unless something animates it (glTF nodes given as matrices
@@ -261,6 +309,72 @@ void model_pose_blend(const Model* model, ModelPose* pose, int32_t from, float f
     pose->bounds_max = hi;
 }
 
+void model_pose_blend(const Model* model, ModelPose* pose, int32_t from, float from_time, int32_t to, float to_time,
+                      float blend) {
+    AnimationLayer layers[2] = {{.animation = from, .time = from_time, .weight = 1.0f},
+                                {.animation = to, .time = to_time, .weight = blend}};
+    model_pose_layers(model, pose, layers, 2);
+}
+
 void model_pose_update(const Model* model, ModelPose* pose, int32_t animation, float time) {
-    model_pose_blend(model, pose, animation, time, -1, 0.0f, 0.0f);
+    AnimationLayer layer = {.animation = animation, .time = time, .weight = 1.0f};
+    model_pose_layers(model, pose, &layer, 1);
+}
+
+void model_node_mask(const Model* model, uint32_t node, float* mask) {
+    /* Parents come before children, so one pass finds every descendant. */
+    for (uint32_t i = 0; i < model->node_count; ++i) {
+        int32_t parent = model->nodes[i].parent;
+        mask[i] = i == node || (parent >= 0 && mask[parent] > 0.0f) ? 1.0f : 0.0f;
+    }
+}
+
+int32_t model_find_node(const Model* model, const char* name) {
+    for (uint32_t i = 0; i < model->node_count; ++i) {
+        if (strcmp(model->nodes[i].name, name) == 0) return (int32_t)i;
+    }
+    return -1;
+}
+
+static bool contains_ignoring_case(const char* text, const char* part) {
+    size_t n = strlen(part);
+    for (; *text; ++text) {
+        size_t k = 0;
+        while (k < n && text[k] && tolower((unsigned char)text[k]) == tolower((unsigned char)part[k])) ++k;
+        if (k == n) return true;
+    }
+    return n == 0;
+}
+
+int32_t model_find_animation(const Model* model, const char* part) {
+    for (uint32_t i = 0; i < model->animation_count; ++i) {
+        if (contains_ignoring_case(model->animations[i].name, part)) return (int32_t)i;
+    }
+    return -1;
+}
+
+static float animation_duration(const Model* model, int32_t animation) {
+    if (animation < 0 || (uint32_t)animation >= model->animation_count) return 0.0f;
+    return model->animations[animation].duration;
+}
+
+void animation_sync_advance(const Model* model, int32_t a, int32_t b, float weight, float dt, float* phase,
+                            float* time_a, float* time_b) {
+    float da = animation_duration(model, a), db = animation_duration(model, b);
+    float cycle = da + (db - da) * weight;
+    if (cycle > 0.0f) {
+        *phase += dt / cycle;
+        *phase -= floorf(*phase); /* back into [0, 1) */
+    }
+    *time_a = *phase * da;
+    *time_b = *phase * db;
+}
+
+void animation_blend_layer_weights(float fade, float weight, float* weight_a, float* weight_b) {
+    /* b's layer comes last, so nothing scales it down: it gets fade * weight.
+     * a's layer must leave a with fade * (1 - weight) once b's layer has
+     * scaled everything before it by 1 - fade * weight. */
+    float left = 1.0f - fade * weight;
+    *weight_a = fade >= 1.0f || left <= 0.0f ? 1.0f : fade * (1.0f - weight) / left;
+    *weight_b = fade * weight;
 }

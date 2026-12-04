@@ -26,6 +26,9 @@ AppOptions app_default_options(void) {
         .quality = QUALITY_HIGH,
         .quality_hint = "P to change",
         .anim_speed = 1.0f,
+        .blend = {-1, -1},
+        .blend_weight = -1.0f,
+        .additive = -1,
     };
 }
 
@@ -84,6 +87,7 @@ static void frame_model(FlyCamera* cam, Vec3 lo, Vec3 hi) {
 }
 
 #define CROSS_FADE_SECONDS 0.3f
+#define BLEND_SWEEP_SECONDS 10.0f
 
 /* Only the sun casts shadows, so a model's own directional light (the first,
  * if it has several) takes its place, at its rest-pose direction. */
@@ -135,6 +139,80 @@ static void add_path(App* app, const char* path) {
     app->paths[app->path_count++] = copy;
 }
 
+static bool is_blend(const App* app, int32_t motion) {
+    return app->blend_a >= 0 && motion == (int32_t)app->model.animation_count;
+}
+
+/* The MIX layers of a motion, mixed in at `fade` over what's below them
+ * (1: replacing it). */
+static uint32_t motion_layers(const App* app, int32_t motion, float time, float fade, AnimationLayer* out) {
+    if (!is_blend(app, motion)) {
+        out[0] = (AnimationLayer){.animation = motion, .time = time, .weight = fade};
+        return 1;
+    }
+    const Model* model = &app->model;
+    float weight_a, weight_b;
+    animation_blend_layer_weights(fade, app->blend_weight, &weight_a, &weight_b);
+    out[0] = (AnimationLayer){
+        .animation = app->blend_a, .time = time * model->animations[app->blend_a].duration, .weight = weight_a};
+    out[1] = (AnimationLayer){
+        .animation = app->blend_b, .time = time * model->animations[app->blend_b].duration, .weight = weight_b};
+    return 2;
+}
+
+/* Moves a motion's time on by dt (seconds at normal speed). */
+static void motion_advance(const App* app, int32_t motion, float dt, float* time) {
+    if (!is_blend(app, motion)) {
+        *time += dt;
+        return;
+    }
+    float time_a, time_b;
+    animation_sync_advance(&app->model, app->blend_a, app->blend_b, app->blend_weight, dt, time, &time_a, &time_b);
+}
+
+static const char* motion_name(const App* app, int32_t motion) {
+    if (motion < 0 || motion > (int32_t)app->model.animation_count) return "rest pose";
+    return is_blend(app, motion) ? "blend" : app->model.animations[motion].name;
+}
+
+/* The blend of two cycles (walk and run, say) and the additive layer, for
+ * the model just loaded. The blend is one more motion that N cycles to,
+ * after the model's own animations. */
+static void setup_blending(App* app, bool first) {
+    const AppOptions* opts = &app->opts;
+    const Model* model = &app->model;
+    int32_t count = (int32_t)model->animation_count;
+    bool given = first && opts->blend[0] >= 0 && opts->blend[1] >= 0;
+    app->blend_a = given ? opts->blend[0] : model_find_animation(model, "walk");
+    app->blend_b = given ? opts->blend[1] : model_find_animation(model, "run");
+    if (app->blend_a < 0 || app->blend_a >= count || app->blend_b < 0 || app->blend_b >= count ||
+        app->blend_a == app->blend_b) {
+        if (given) app_show_message(app, "--blend: this model has no animations %d and %d", opts->blend[0], opts->blend[1]);
+        app->blend_a = app->blend_b = -1;
+    }
+    app->blend_clock = 0.0f;
+    app->blend_weight = opts->blend_weight >= 0.0f ? fminf(opts->blend_weight, 1.0f) : 0.0f;
+    if (given && app->blend_a >= 0) {
+        app->animation = count;
+        app->anim_time = 0.0f;
+        motion_advance(app, app->animation, opts->anim_time, &app->anim_time);
+    }
+
+    app->additive = first && opts->additive < count ? opts->additive : -1;
+    app->additive_time = first ? opts->anim_time : 0.0f;
+    app->additive_mask = NULL;
+    if (app->additive >= 0 && opts->additive_node) {
+        int32_t node = model_find_node(model, opts->additive_node);
+        if (node < 0) {
+            app_show_message(app, "--additive-node: no node named '%s'", opts->additive_node);
+        } else {
+            app->additive_mask = malloc(sizeof(float) * model->node_count);
+            if (!app->additive_mask) FATAL("Out of memory");
+            model_node_mask(model, (uint32_t)node, app->additive_mask);
+        }
+    }
+}
+
 /* Model number `index` (0 = the demo scene), with its camera, animation and
  * lighting. `first` is the model shown at startup, which the options can
  * place the camera for and start the animation of. */
@@ -162,6 +240,7 @@ static void scene_load(App* app, uint32_t index, bool first) {
     app->anim_time = first ? opts->anim_time : 0.0f;
     app->fade_from = -1;
     app->fade = 1.0f;
+    setup_blending(app, first);
     Vec3 bounds_min = model->bounds_min, bounds_max = model->bounds_max;
     if (app->posed) {
         model_pose_init(model, &app->pose);
@@ -237,6 +316,8 @@ static void scene_unload(App* app) {
     vkDeviceWaitIdle(renderer->ctx.device); /* frames in flight may still use it */
     if (app->posed) model_pose_free(&app->pose);
     app->posed = false;
+    free(app->additive_mask);
+    app->additive_mask = NULL;
     if (app->has_model) model_destroy(renderer, &app->model);
     else demo_scene_destroy(renderer, &app->demo);
     app->has_model = false;
@@ -340,6 +421,20 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
         append(text, sizeof(text), "\n%s (%u of %u)", name, app->current + 1, app->path_count + 1);
         if (app->opts.model_hint) append(text, sizeof(text), "\n  %s", app->opts.model_hint);
     }
+    if (app->posed && app->model.animation_count > 0) {
+        const Model* model = &app->model;
+        if (is_blend(app, app->animation)) {
+            append(text, sizeof(text), "\n%s %.0f%% + %s %.0f%%", model->animations[app->blend_a].name,
+                   100.0f * (1.0f - app->blend_weight), model->animations[app->blend_b].name,
+                   100.0f * app->blend_weight);
+        } else {
+            append(text, sizeof(text), "\nAnimation: %s", motion_name(app, app->animation));
+        }
+        if (app->additive >= 0) {
+            append(text, sizeof(text), "\n  + %s (additive%s%s)", model->animations[app->additive].name,
+                   app->additive_mask ? ", from " : "", app->additive_mask ? app->opts.additive_node : "");
+        }
+    }
     if (app->message[0] && window_time() < app->message_until) append(text, sizeof(text), "\n%s", app->message);
     renderer_set_overlay_text(renderer, text);
 }
@@ -361,25 +456,50 @@ bool app_frame(App* app, const Controls* controls) {
     fly_camera_update(&app->camera, controls, dt);
     if (controls->next_quality) apply_quality(app, (Quality)((app->quality + 1) % QUALITY_COUNT));
     if (app->posed && controls->next_animation && model->animation_count > 0) {
-        /* Cross-fade from the current animation (which keeps playing
+        /* Cross-fade from the current motion (which keeps playing
          * meanwhile) into the next one. */
         app->fade_from = app->animation;
         app->fade_from_time = app->anim_time;
         app->fade = 0.0f;
-        app->animation = (app->animation + 1) % (int32_t)model->animation_count;
+        int32_t motions = (int32_t)model->animation_count + (app->blend_a >= 0 ? 1 : 0);
+        app->animation = (app->animation + 1) % motions;
         app->anim_time = 0.0f;
-        LOG_INFO("Playing animation %d: '%s'", app->animation, model->animations[app->animation].name);
+        if (is_blend(app, app->animation)) {
+            app->blend_clock = 0.0f; /* start the sweep from all a */
+            LOG_INFO("Playing a blend of '%s' and '%s'", model->animations[app->blend_a].name,
+                     model->animations[app->blend_b].name);
+        } else {
+            LOG_INFO("Playing animation %d: '%s'", app->animation, model->animations[app->animation].name);
+        }
     }
     if (app->posed) {
+        /* The blend weight sweeps from all a to all b and back over 10 s,
+         * like a character speeding up to a run and slowing down again. */
+        float step = dt * app->opts.anim_speed;
+        if (app->blend_a >= 0 && app->opts.blend_weight < 0.0f) {
+            app->blend_clock += step;
+            app->blend_weight = 0.5f - 0.5f * cosf(2.0f * VM_PI * app->blend_clock / BLEND_SWEEP_SECONDS);
+        }
+        AnimationLayer layers[5];
+        uint32_t n = 0;
         if (app->fade < 1.0f) {
-            model_pose_blend(model, &app->pose, app->fade_from, app->fade_from_time, app->animation, app->anim_time,
-                             app->fade);
-            app->fade_from_time += dt * app->opts.anim_speed;
+            n += motion_layers(app, app->fade_from, app->fade_from_time, 1.0f, layers + n);
+            n += motion_layers(app, app->animation, app->anim_time, app->fade, layers + n);
+            motion_advance(app, app->fade_from, step, &app->fade_from_time);
             app->fade += dt / CROSS_FADE_SECONDS;
         } else {
-            model_pose_update(model, &app->pose, app->animation, app->anim_time);
+            n += motion_layers(app, app->animation, app->anim_time, 1.0f, layers + n);
         }
-        app->anim_time += dt * app->opts.anim_speed;
+        motion_advance(app, app->animation, step, &app->anim_time);
+        if (app->additive >= 0) {
+            layers[n++] = (AnimationLayer){.animation = app->additive,
+                                           .time = app->additive_time,
+                                           .weight = 1.0f,
+                                           .mode = ANIMATION_LAYER_ADDITIVE,
+                                           .node_mask = app->additive_mask};
+            app->additive_time += step;
+        }
+        model_pose_layers(model, &app->pose, layers, n);
     }
     Camera view = fly_camera_to_camera(&app->camera);
 

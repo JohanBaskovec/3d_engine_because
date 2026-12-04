@@ -66,6 +66,10 @@ typedef struct AppOptions {
     int animation;          /* which of the model's animations plays; -1 = rest pose */
     float anim_time;        /* start this many seconds into it */
     float anim_speed;       /* playback speed (0 = frozen) */
+    int blend[2];           /* two cycles to blend (e.g. walk, run), and start on; -1: found by name */
+    float blend_weight;     /* fixed weight of blend[1], 0 to 1; < 0 sweeps it back and forth */
+    int additive;           /* animation added on top of the others; -1 = none */
+    const char* additive_node; /* limit it to this node and those below; NULL = all */
     bool night;             /* no sun, dim sky */
     bool has_sun;           /* sun_direction given */
     Vec3 sun_direction;
@@ -99,14 +103,22 @@ typedef struct App {
     char message[160];
     double message_until;
 
-    /* Animated models get a pose, updated every frame. */
+    /* Animated models get a pose, updated every frame. What plays is a
+     * "motion": one of the model's animations, or (numbered animation_count)
+     * the blend of two cycles at the same phase. */
     ModelPose pose;
     bool posed;
-    int32_t animation;
-    float anim_time;
-    int32_t fade_from;    /* animation being faded out */
+    int32_t animation;    /* the motion playing; -1 = rest pose */
+    float anim_time;      /* seconds into it, or for the blend, its phase (0 to 1) */
+    int32_t fade_from;    /* motion being faded out */
     float fade_from_time;
     float fade;           /* 0..1 through a cross-fade; 1 = none */
+    int32_t blend_a, blend_b; /* the blend's two cycles, or -1 if the model has no such pair */
+    float blend_weight;   /* how much of blend_b, now */
+    float blend_clock;    /* drives the sweep */
+    int32_t additive;     /* animation added on top, or -1 */
+    float additive_time;
+    float* additive_mask; /* per node, or NULL for all */
 
     Quality quality;
 

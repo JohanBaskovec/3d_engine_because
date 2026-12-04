@@ -21,14 +21,73 @@ typedef struct ModelPose {
     float* weights;       /* morph target weights, laid out like Model.rest_weights */
     Vec3 *skin_min, *skin_max;   /* per skin: model-space box around the deformed vertices */
     Vec3 bounds_min, bounds_max; /* model-space box around everything */
-    /* Scratch space: each node's local transform under the two animations
-     * being blended, and which nodes they animate. */
-    Vec3* translation[2];
-    Vec4* rotation[2];
-    Vec3* scale[2];
-    bool* animated[2];
-    float* blend_weights;
+    /* Scratch space: each node's local transform as layers pile up (0), under
+     * the layer being added (1) and at an additive layer's reference time
+     * (2), and which nodes they animate; the same for morph weights. */
+    Vec3* translation[3];
+    Vec4* rotation[3];
+    Vec3* scale[3];
+    bool* animated[3];
+    float* layer_weights;
+    float* reference_weights;
 } ModelPose;
+
+/*
+ * Layers: a pose made of several animations, applied in order on top of the
+ * rest pose.
+ *
+ * - A MIX layer moves the pose so far towards its animation by its weight
+ *   (lerp, slerp for rotations). At weight 1 it replaces it. A cross-fade is
+ *   two MIX layers: the old animation at 1, the new one at the fade's progress.
+ * - An ADDITIVE layer adds its animation's change since `reference_time` (its
+ *   first frame, usually): an animation of a head turning, added on top of a
+ *   walk, turns the walking head. Weight 1 adds all of it, 0.5 half.
+ *
+ * `node_mask` (one value per node, or NULL for all of them) scales the weight
+ * node by node, to limit a layer to part of a skeleton: see model_node_mask.
+ */
+typedef enum AnimationLayerMode {
+    ANIMATION_LAYER_MIX,
+    ANIMATION_LAYER_ADDITIVE,
+} AnimationLayerMode;
+
+typedef struct AnimationLayer {
+    int32_t animation; /* -1 for the rest pose */
+    float time;        /* seconds into the animation (it loops) */
+    float weight;      /* 0 to 1 */
+    AnimationLayerMode mode;
+    float reference_time;   /* ADDITIVE: the pose that counts as no change */
+    const float* node_mask; /* per node, 0 to 1; NULL for every node */
+} AnimationLayer;
+
+/* Poses the model with these layers, applied in order. */
+void model_pose_layers(const Model* model, ModelPose* pose, const AnimationLayer* layers, uint32_t layer_count);
+
+/* Fills mask (node_count values) with 1 for `node` and everything below it
+ * in the hierarchy, 0 elsewhere. */
+void model_node_mask(const Model* model, uint32_t node, float* mask);
+
+/* The node with this name, or -1. */
+int32_t model_find_node(const Model* model, const char* name);
+
+/* The first animation whose name contains `part`, ignoring case, or -1. */
+int32_t model_find_animation(const Model* model, const char* part);
+
+/*
+ * Blending two cycles, such as a walk and a run: they only mix well if their
+ * feet move together, so both play at the same phase (fraction of their
+ * cycle), and the blended cycle takes the weighted mix of their durations.
+ * Advances *phase by dt seconds of the blend at `weight` (0: all of a, 1:
+ * all of b), and returns each animation's time at the new phase.
+ */
+/* MIX layers apply one after the other, so mixing a blend of a and b (b at
+ * `weight`) in at `fade` over the pose below, as
+ * (1 - fade) * below + fade * ((1 - weight) * a + weight * b),
+ * takes these two layer weights, for a then b. */
+void animation_blend_layer_weights(float fade, float weight, float* weight_a, float* weight_b);
+
+void animation_sync_advance(const Model* model, int32_t a, int32_t b, float weight, float dt, float* phase,
+                            float* time_a, float* time_b);
 
 /* Allocates a pose and sets it to the rest pose. */
 void model_pose_init(const Model* model, ModelPose* pose);

@@ -1,6 +1,8 @@
 # engine
 
-A small 3D engine written in C11 on top of Vulkan 1.3, built for fun and learning.
+A small 3D engine written in C11 on top of Vulkan 1.1, built for fun and learning. It sticks to
+Vulkan 1.1 so it can run on older phones too (many Android devices stop there); newer versions
+make some things more convenient, but don't change what ends up on screen.
 
 Current state:
 
@@ -37,10 +39,10 @@ Requirements:
 
 - A C11 compiler (GCC, Clang or MSVC)
 - CMake ≥ 3.20
-- Vulkan 1.3 headers and loader, plus `glslc` or `glslangValidator` (both ship with the
+- Vulkan headers and loader (1.1 or newer), plus `glslc` or `glslangValidator` (both ship with the
   [LunarG Vulkan SDK](https://vulkan.lunarg.com/))
 - GLFW 3.3+
-- A GPU driver with Vulkan 1.3 support (validation layers are optional, but very useful)
+- A GPU driver with Vulkan 1.1 support (validation layers are optional, but very useful)
 
 On Ubuntu/Debian:
 
@@ -156,7 +158,8 @@ src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
   swapchain         Swapchain images and depth buffer, recreated on resize
-  pipeline          Graphics pipeline builder (dynamic rendering, no render passes)
+  pipeline          Graphics pipeline builder, with cull mode / front face variants
+  render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
@@ -187,9 +190,10 @@ Everything the renderer draws is a `Model`:
   metallic-roughness, normal, occlusion, emissive) and a small uniform buffer with the matching
   factors and the alpha cutoff, plus the alpha mode and double-sidedness. A missing texture is
   replaced by a neutral default (white, or a flat normal map), so the shader never needs
-  special cases. Cull mode and
-  front face are dynamic state, so one pipeline handles both single- and double-sided materials,
-  and mirrored transforms too.
+  special cases. Vulkan 1.1 bakes the cull mode and front face into the pipeline, so each mesh
+  pipeline is built four times (single- or double-sided, normal or mirrored winding) and every
+  draw picks its variant: double-sided materials turn culling off, and transforms with a negative
+  scale, which mirror the geometry and so reverse its winding on screen, swap the front face.
 - **Textures** owned by the model.
 
 Models are put together on the CPU with a `ModelBuilder` (`add_texture`, `add_material`,
@@ -247,7 +251,9 @@ takes per-pixel methods such as weighted blended order-independent transparency.
    8. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
       (`fxaa.frag`).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
-   (there is one of these per swapchain image) and the fence.
+   (there is one of these per swapchain image) and the fence. The wait only holds back colour
+   output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
+   swapchain image is even acquired.
 7. Present.
 
 Primitives are frustum-culled in the prepass and the lighting pass: the six planes of the
@@ -258,6 +264,48 @@ The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) and
 exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
 recreated along with the swapchain when the window is resized.
+
+## How render passes and barriers work
+
+Every pass that draws triangles runs inside a **render pass**. A `VkRenderPass` describes the
+attachments a pass draws into (their formats, and what happens to their contents at the start
+and the end) without naming any images; a `VkFramebuffer` binds actual image views to it, at
+one size. Pipelines are built against a render pass and work with any pass whose attachment
+formats match. So the engine has one render pass per kind of target (prepass, lighting, a
+shadow cascade, tone mapping, the swapchain) and framebuffers for the actual images: the
+screen-sized ones are rebuilt on resize, there's one per swapchain image and one per shadow
+cascade layer (`render_pass.c`).
+
+What happens to an attachment's contents is set by its load and store ops:
+
+- **Load**: `CLEAR` (the prepass's depth and normals, each shadow cascade), `LOAD` (the
+  lighting pass's depth, laid down by the prepass), or `DONT_CARE` when every pixel gets
+  overwritten anyway (the HDR target under the sky, the full-screen post-processing passes).
+  On phones, whose GPUs render the screen in small tiles kept in on-chip memory, not loading
+  saves a full read of the image from memory.
+- **Store**: `STORE` to keep the result. `DONT_CARE` would let the GPU throw it away. The
+  lighting pass only tests depth, but stores it anyway: auto exposure reads depth afterwards,
+  and Vulkan 1.1 has no "leave it as it is" store op.
+
+Render passes can also change image layouts and synchronise with the work around them
+(subpass dependencies). The engine doesn't use that: every attachment stays in the layout it
+was in before the pass, and all the synchronisation is done by **pipeline barriers** recorded
+between passes. A barrier says "these stages of the work before me, writing in these ways, must
+be done (and their writes visible) before these stages of the work after me read or write in
+these ways", and can change an image's layout at the same time. For example, after the prepass:
+
+```c
+image_barrier(cmd, depth, ...,
+              /* wait for */  EARLY | LATE_FRAGMENT_TESTS, DEPTH_STENCIL_ATTACHMENT_WRITE,
+              /* before */    EARLY | LATE_FRAGMENT_TESTS | COMPUTE_SHADER,
+                              DEPTH_STENCIL_ATTACHMENT_READ | SHADER_READ,
+              DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+```
+
+The stages are the pipeline's steps (vertex input, vertex shader, fragment tests, fragment
+shader, colour output, compute, transfer, host...); being precise about them lets the GPU
+overlap as much as possible. A stage of 0 in the helpers means "nothing": no earlier work to
+wait for, or no later work that waits.
 
 ## How shading works
 
@@ -521,3 +569,6 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 - Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
 - Lens effects on top of bloom: lens dirt, flares
 - Hot-reloading of shaders
+- An Android build (the engine already sticks to Vulkan 1.1 for it)
+- Subpasses for tile-based mobile GPUs: e.g. the lighting pass reading the prepass's results
+  straight from on-chip memory instead of storing and reloading them

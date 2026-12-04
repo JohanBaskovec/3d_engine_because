@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-A small 3D engine in C11 on Vulkan 1.3, built for fun and learning. `README.md` is the main
+A small 3D engine in C11 on Vulkan 1.1, built for fun and learning. `README.md` is the main
 documentation: features, options, controls, source layout, conventions, and a "How X works"
 section per technique. Read it before changing a subsystem.
 
@@ -50,6 +50,11 @@ works, slowly: the demo runs at about 8 fps.
 
 ## Invariants that are easy to break
 
+- **Vulkan 1.1 only** (for older Android devices): no 1.2/1.3 features or extensions such as
+  dynamic rendering, synchronization2 or dynamic cull mode. The instance requests 1.1, so the
+  validation layers report anything newer. Draw passes use `render_pass.c` (attachments keep one
+  layout; the explicit barriers do every transition), and mesh pipelines pick a face variant per
+  draw (`pipeline_face_variant`). A new render target needs a render pass and framebuffers.
 - **Shared GPU structs**: `SceneData` (std140, vec4 and mat4 members only) and `GpuLight`
   (std430) exist in both C (`renderer.h`) and GLSL (`scene.glsl`). Change both together.
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`

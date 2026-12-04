@@ -88,7 +88,7 @@ static void write_environment_descriptors(Renderer* r) {
         infos[i] = (VkDescriptorImageInfo){
             .sampler = sampler,
             .imageView = images[i]->view,
-            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL, /* baked maps stay in GENERAL (see environment.c) */
         };
     }
     for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {

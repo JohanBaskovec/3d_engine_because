@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fullscreen, and drawing behind the camera cutout too: by default
+         Android keeps landscape apps out of the cutout's whole edge, which
+         leaves a black strip down one side of the picture. -->
+    <style name="EngineTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

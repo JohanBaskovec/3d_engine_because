@@ -24,7 +24,7 @@
             android:exported="true"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
-            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            android:theme="@style/EngineTheme">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="engine" />

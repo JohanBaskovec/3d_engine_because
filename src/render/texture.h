@@ -16,6 +16,9 @@ void texture_create(GpuContext* ctx, const void* pixels, uint32_t width, uint32_
 /* Records blits that fill mips 1..n from mip 0, for all layers. Expects every
  * mip in TRANSFER_DST_OPTIMAL; leaves them all SHADER_READ_ONLY_OPTIMAL. */
 void texture_record_mip_chain(VkCommandBuffer cmd, const GpuImage* image);
+/* The same for an image that stays in VK_IMAGE_LAYOUT_GENERAL: level 0 and
+ * the others in GENERAL before, all of them in GENERAL after. */
+void texture_record_mip_chain_general(VkCommandBuffer cmd, const GpuImage* image);
 bool texture_format_can_mipmap(GpuContext* ctx, VkFormat format);
 
 /* Colour textures (albedo, base colour) should be sRGB; data textures

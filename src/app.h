@@ -24,6 +24,7 @@ typedef struct QualityPreset {
     float render_scale;       /* see renderer_set_render_scale */
     uint32_t shadow_cascades; /* see renderer_set_shadow_quality */
     uint32_t shadow_map_size;
+    uint32_t light_shadow_size; /* spot and point light shadows (see renderer_set_light_shadow_size); 0 = off */
     bool ssao;  /* ambient occlusion */
     bool bloom;
     bool fxaa;
@@ -55,6 +56,7 @@ typedef struct AppOptions {
     bool show_ao;
     float bloom;
     bool no_fxaa;
+    bool no_light_shadows;  /* no shadows from spot and point lights */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
     bool stats;             /* frame rate and GPU times over the picture */

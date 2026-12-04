@@ -94,7 +94,14 @@ works, slowly: the demo runs at about 8 fps.
 - **Quality presets** (`app.c`): desktop starts on high, Android on low. High is the reference
   look: pixel checks run there (it's the default). Presets only turn things off or down; changing
   one waits for the GPU and recreates targets, so anything sized by the render scale or the
-  shadow map size must be rebuilt by `renderer_set_render_scale` / `renderer_set_shadow_quality`.
+  shadow map size must be rebuilt by `renderer_set_render_scale` / `renderer_set_shadow_quality`
+  / `renderer_set_light_shadow_size`.
+- **Light shadows**: point and spot lights share 16 layers of one depth array (`LOCAL_SHADOW_*`
+  in `shadows.h`; a point light takes 6), handed out each frame by `assign_local_shadows`. Their
+  matrices are in `SceneData`, and `GpuLight.shadow.x` is a light's first layer or −1. They use
+  the sun's render pass and pipelines. Test scenes with no point or spot lights must stay
+  pixel-identical; a test with one needs a scene where something stands between it and a
+  surface (the Lamp's stand, or a few boxes around a light in a hand-written glTF).
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

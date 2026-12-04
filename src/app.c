@@ -30,11 +30,12 @@ AppOptions app_default_options(void) {
 }
 
 /* Low suits a phone: a quarter of the pixels, two small shadow cascades, and
- * none of the screen-space extras. High is everything at full resolution. */
+ * none of the screen-space extras or light shadows. High is everything at
+ * full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, false, false, false},
-    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, true, true, true},
-    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, true, true, true},
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false},
+    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true},
+    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -56,6 +57,7 @@ static void apply_quality(App* app, Quality quality) {
     LOG_INFO("Quality: %s", preset->name);
     renderer_set_render_scale(renderer, app->opts.render_scale > 0.0f ? app->opts.render_scale : preset->render_scale);
     renderer_set_shadow_quality(renderer, preset->shadow_cascades, preset->shadow_map_size);
+    renderer_set_light_shadow_size(renderer, app->opts.no_light_shadows ? 0 : preset->light_shadow_size);
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
 }
 
@@ -327,8 +329,10 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     /* As the user sees it: the images of a phone held sideways are stored turned. */
     VkExtent2D size = renderer->render_extent;
     if ((renderer_aspect_ratio(renderer) > 1.0f) != (size.width > size.height)) size = (VkExtent2D){size.height, size.width};
-    append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u\n", size.width, size.height,
+    append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u, ", size.width, size.height,
            100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
+    if (renderer->shadows.local_size) append(text, sizeof(text), "lights %u\n", renderer->shadows.local_size);
+    else append(text, sizeof(text), "lights off\n");
     append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
            renderer->stats_lights);
     if (app->path_count > 0 || app->opts.model_hint) {

@@ -61,6 +61,42 @@ static void destroy_layers(GpuContext* ctx, ShadowMap* sm) {
     gpu_image_destroy(ctx, &sm->image);
 }
 
+/* With local shadows off, the shaders never read the image, but the
+ * descriptor must still point at one: keep a tiny one. */
+#define LOCAL_SHADOW_OFF_SIZE 16
+
+/* The same for the local lights' layers, at sm->local_size. */
+static void create_local_layers(GpuContext* ctx, ShadowMap* out) {
+    uint32_t size = out->local_size ? out->local_size : LOCAL_SHADOW_OFF_SIZE;
+    VkExtent2D extent = {size, size};
+    gpu_image_create_array(ctx, extent, 1, LOCAL_SHADOW_LAYERS, out->format,
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_ASPECT_DEPTH_BIT, &out->local_image);
+    for (uint32_t i = 0; i < LOCAL_SHADOW_LAYERS; ++i) {
+        VkImageViewCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = out->local_image.handle,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = out->format,
+            .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                 .levelCount = 1,
+                                 .baseArrayLayer = i,
+                                 .layerCount = 1},
+        };
+        VK_CHECK(vkCreateImageView(ctx->device, &info, NULL, &out->local_layer_views[i]));
+        out->local_framebuffers[i] =
+            framebuffer_create(ctx, out->render_pass, VK_NULL_HANDLE, out->local_layer_views[i], extent);
+    }
+}
+
+static void destroy_local_layers(GpuContext* ctx, ShadowMap* sm) {
+    for (uint32_t i = 0; i < LOCAL_SHADOW_LAYERS; ++i) {
+        vkDestroyFramebuffer(ctx->device, sm->local_framebuffers[i], NULL);
+        vkDestroyImageView(ctx->device, sm->local_layer_views[i], NULL);
+    }
+    gpu_image_destroy(ctx, &sm->local_image);
+}
+
 void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
     memset(out, 0, sizeof(*out));
     out->cascades = SHADOW_CASCADE_COUNT;
@@ -78,6 +114,8 @@ void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     out->render_pass = render_pass_create(ctx, NULL, &depth);
     create_layers(ctx, out);
+    out->local_size = LOCAL_SHADOW_SIZE;
+    create_local_layers(ctx, out);
 
     VkSamplerCreateInfo sampler = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -115,8 +153,21 @@ bool shadow_map_set_quality(GpuContext* ctx, ShadowMap* sm, uint32_t cascades, u
     return resized;
 }
 
+bool shadow_map_set_local_size(GpuContext* ctx, ShadowMap* sm, uint32_t size) {
+    if (size > 0 && size < 128) size = 128;
+    if (size > ctx->properties.limits.maxImageDimension2D) size = ctx->properties.limits.maxImageDimension2D;
+    if (size == sm->local_size) return false;
+    if (size) LOG_INFO("Light shadows: %u layers of %ux%u", LOCAL_SHADOW_LAYERS, size, size);
+    else LOG_INFO("Light shadows: off");
+    destroy_local_layers(ctx, sm);
+    sm->local_size = size;
+    create_local_layers(ctx, sm);
+    return true;
+}
+
 void shadow_map_destroy(GpuContext* ctx, ShadowMap* sm) {
     vkDestroySampler(ctx->device, sm->sampler, NULL);
+    destroy_local_layers(ctx, sm);
     destroy_layers(ctx, sm);
     vkDestroyRenderPass(ctx->device, sm->render_pass, NULL);
 }
@@ -251,8 +302,104 @@ void shadow_compute_cascades(const ShadowMap* sm, const Camera* camera, float as
 }
 
 /* ---------------------------------------------------------------------------
+ * Local light layers
+ * ------------------------------------------------------------------------- */
+
+/* The shader softens shadow edges with taps up to 1.5 texels from the point
+ * it looks up, and the lookup itself moves along the normal by about a texel
+ * (see mesh.frag). Near the edge of a layer those reads would fall off it,
+ * so each view is widened by this many texels on every side. For a point
+ * light, that means the six faces overlap a little: the shader picks the
+ * face from the direction alone, and its taps stay on that face. */
+#define LOCAL_SHADOW_MARGIN_TEXELS 3.0f
+/* The near plane, as a fraction of the light's range. Closer is less precise
+ * in depth everywhere; casters nearer than this to the light are clipped. */
+#define LOCAL_SHADOW_NEAR 0.01f
+
+void shadow_local_layers(const ShadowMap* sm, LocalShadows* out, uint32_t light_index, uint32_t first_layer,
+                         bool point, Vec3 position, Vec3 direction, float outer_cone, float range) {
+    float size = (float)sm->local_size;
+    /* How much wider than the area it must cover the view is: the covered
+     * part spans size - 2 * margin texels of the size. */
+    float widen = size / (size - 2.0f * LOCAL_SHADOW_MARGIN_TEXELS);
+    float near_z = range * LOCAL_SHADOW_NEAR;
+    /* A cube face covers 45 degrees each side of its axis (tan = 1). */
+    float tan_half = point ? widen : tanf(outer_cone) * widen;
+    Mat4 proj = mat4_perspective(2.0f * atanf(tan_half), 1.0f, near_z, range);
+    float texel_scale = 2.0f * tan_half / size; /* a texel's size at distance 1 */
+
+    /* Point lights: +X, -X, +Y, -Y, +Z, -Z, the order mesh.frag picks faces in.
+     * The "up" of each face only has to differ from its direction. */
+    static const Vec3 face_dirs[LOCAL_SHADOW_POINT_FACES] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0},
+                                                              {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    uint32_t count = point ? LOCAL_SHADOW_POINT_FACES : 1;
+    for (uint32_t i = 0; i < count; ++i) {
+        Vec3 dir = point ? face_dirs[i] : vec3_normalize(direction);
+        Vec3 up = fabsf(dir.y) > 0.99f ? vec3(0.0f, 0.0f, 1.0f) : vec3(0.0f, 1.0f, 0.0f);
+        Mat4 view = mat4_look_at(position, vec3_add(position, dir), up);
+        uint32_t layer = first_layer + i;
+        out->view_proj[layer] = mat4_mul(proj, view);
+        out->light_position[layer] = position;
+        out->range[layer] = range;
+    }
+    if (first_layer + count > out->layer_count) out->layer_count = first_layer + count;
+    uint32_t n = out->light_count++;
+    out->light_index[n] = light_index;
+    out->first_layer[n] = first_layer;
+    out->texel_scale[n] = texel_scale;
+    out->cube[n] = point;
+}
+
+/* ---------------------------------------------------------------------------
  * Recording
  * ------------------------------------------------------------------------- */
+
+/* Whether a caster is drawn into a layer; `user` is the test's own data. */
+typedef bool (*CasterTest)(const FrameDraw* fd, const void* user, uint32_t layer);
+
+/* Draws every opaque and alpha-masked primitive queued this frame that
+ * `test` accepts, with `view_proj`, into the render pass that's begun. */
+static void record_casters(Renderer* r, VkCommandBuffer cmd, Mat4 view_proj, CasterTest test, const void* user,
+                           uint32_t layer) {
+    ShadowMap* sm = &r->shadows;
+    /* Both faces cast (the pipelines cull nothing): single-sided geometry
+     * (leaves, planes) needs it, and the bias handles the acne. */
+    const Pipeline* bound_pipeline = NULL;
+    const Material* bound_material = NULL;
+    VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        const FrameDraw* fd = &r->draws[i];
+        const Material* mat = fd->material;
+        /* Transparent surfaces don't cast shadows (yet). */
+        if (mat->alpha_mode == ALPHA_MODE_BLEND) continue;
+        if (!test(fd, user, layer)) continue;
+
+        if (fd->vertex_buffer != bound_vertices) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &fd->vertex_buffer, &offset);
+            bound_vertices = fd->vertex_buffer;
+        }
+        if (fd->index_buffer != bound_indices) {
+            vkCmdBindIndexBuffer(cmd, fd->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            bound_indices = fd->index_buffer;
+        }
+        bool masked = mat->alpha_mode == ALPHA_MODE_MASK;
+        const Pipeline* pipeline = masked ? &sm->masked_pipeline : &sm->opaque_pipeline;
+        if (pipeline != bound_pipeline) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
+            bound_pipeline = pipeline;
+        }
+        /* Both pipelines share a layout, so set 1 survives switching. */
+        if (masked && mat != bound_material) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1, &mat->set, 0,
+                                    NULL);
+            bound_material = mat;
+        }
+        Mat4 mvp = mat4_mul(view_proj, fd->world);
+        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mvp), &mvp);
+        vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, fd->vertex_offset, 0);
+    }
+}
 
 static bool cascade_sees(const ShadowCascades* cascades, int c, Vec3 ls_min, Vec3 ls_max) {
     return ls_max.x >= cascades->box_min[c].x && ls_min.x <= cascades->box_max[c].x &&
@@ -260,89 +407,93 @@ static bool cascade_sees(const ShadowCascades* cascades, int c, Vec3 ls_min, Vec
            ls_max.z >= cascades->far_z[c]; /* not entirely beyond the farthest receiver */
 }
 
-void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters) {
-    ShadowMap* sm = &r->shadows;
-    VkPipelineStageFlags depth_stages =
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+static bool cascade_caster(const FrameDraw* fd, const void* user, uint32_t cascade) {
+    const ShadowCascades* cascades = user;
+    Vec3 ls_min, ls_max;
+    aabb_transform(mat4_mul(cascades->light_view, fd->world), fd->local_min, fd->local_max, &ls_min, &ls_max);
+    return cascade_sees(cascades, (int)cascade, ls_min, ls_max);
+}
 
-    if (!draw_casters) {
-        /* The shader won't look at the map, but it must still be in the
-         * layout the descriptor promises. No need to clear it. */
-        gpu_image_barrier_raw(cmd, sm->image.handle, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, SHADOW_CASCADE_COUNT,
-                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        return;
-    }
-
-    /* The previous frame may still be reading the map: wait for that, then
-     * discard the old contents. */
-    gpu_image_barrier_raw(cmd, sm->image.handle, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, SHADOW_CASCADE_COUNT,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, depth_stages,
-                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+/* Moves all `layers` of a shadow image between being drawn and being
+ * sampled. The previous frame may still be reading it before a pass: wait
+ * for that, then discard the old contents. */
+static void barrier_to_draw(VkCommandBuffer cmd, VkImage image, uint32_t layers) {
+    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_SHADER_READ_BIT,
+                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+}
 
-    VkViewport viewport = {.width = (float)sm->size, .height = (float)sm->size, .maxDepth = 1.0f};
-    VkRect2D scissor = {{0, 0}, {sm->size, sm->size}};
-
-    for (int c = 0; c < (int)sm->cascades; ++c) {
-        VkClearValue clear = {.depthStencil = {1.0f, 0}};
-        render_pass_begin(cmd, sm->render_pass, sm->framebuffers[c], scissor.extent, &clear, 1);
-        {
-            vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vkCmdSetScissor(cmd, 0, 1, &scissor);
-            /* Both faces cast (the pipelines cull nothing): single-sided
-             * geometry (leaves, planes) needs it, and the bias handles the acne. */
-
-            const Pipeline* bound_pipeline = NULL;
-            const Material* bound_material = NULL;
-            VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
-            for (uint32_t i = 0; i < r->draw_count; ++i) {
-                const FrameDraw* fd = &r->draws[i];
-                const Material* mat = fd->material;
-                {
-                    /* Transparent surfaces don't cast shadows (yet). */
-                    if (mat->alpha_mode == ALPHA_MODE_BLEND) continue;
-
-                    Vec3 ls_min, ls_max;
-                    aabb_transform(mat4_mul(cascades->light_view, fd->world), fd->local_min, fd->local_max, &ls_min,
-                                   &ls_max);
-                    if (!cascade_sees(cascades, c, ls_min, ls_max)) continue;
-
-                    if (fd->vertex_buffer != bound_vertices) {
-                        VkDeviceSize offset = 0;
-                        vkCmdBindVertexBuffers(cmd, 0, 1, &fd->vertex_buffer, &offset);
-                        bound_vertices = fd->vertex_buffer;
-                    }
-                    if (fd->index_buffer != bound_indices) {
-                        vkCmdBindIndexBuffer(cmd, fd->index_buffer, 0, VK_INDEX_TYPE_UINT32);
-                        bound_indices = fd->index_buffer;
-                    }
-                    bool masked = mat->alpha_mode == ALPHA_MODE_MASK;
-                    const Pipeline* pipeline = masked ? &sm->masked_pipeline : &sm->opaque_pipeline;
-                    if (pipeline != bound_pipeline) {
-                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
-                        bound_pipeline = pipeline;
-                    }
-                    /* Both pipelines share a layout, so set 1 survives switching. */
-                    if (masked && mat != bound_material) {
-                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1,
-                                                &mat->set, 0, NULL);
-                        bound_material = mat;
-                    }
-                    Mat4 mvp = mat4_mul(cascades->view_proj[c], fd->world);
-                    vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mvp), &mvp);
-                    vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index,
-                                     fd->vertex_offset, 0);
-                }
-            }
-        }
-        vkCmdEndRenderPass(cmd);
-    }
-
-    gpu_image_barrier_raw(cmd, sm->image.handle, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, SHADOW_CASCADE_COUNT, depth_stages,
+static void barrier_to_sample(VkCommandBuffer cmd, VkImage image, uint32_t layers) {
+    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers,
+                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* With nothing to draw, the shader won't look at the image, but it must
+ * still be in the layout the descriptor promises. No need to clear it. */
+static void barrier_unused(VkCommandBuffer cmd, VkImage image, uint32_t layers) {
+    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* One depth-only pass into `framebuffer` (a layer) of `size` texels. */
+static void begin_layer(VkCommandBuffer cmd, const ShadowMap* sm, VkFramebuffer framebuffer, uint32_t size) {
+    VkClearValue clear = {.depthStencil = {1.0f, 0}};
+    VkRect2D scissor = {{0, 0}, {size, size}};
+    render_pass_begin(cmd, sm->render_pass, framebuffer, scissor.extent, &clear, 1);
+    VkViewport viewport = {.width = (float)size, .height = (float)size, .maxDepth = 1.0f};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+}
+
+void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters) {
+    ShadowMap* sm = &r->shadows;
+    if (!draw_casters) {
+        barrier_unused(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
+        return;
+    }
+    barrier_to_draw(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
+    for (uint32_t c = 0; c < sm->cascades; ++c) {
+        begin_layer(cmd, sm, sm->framebuffers[c], sm->size);
+        record_casters(r, cmd, cascades->view_proj[c], cascade_caster, cascades, c);
+        vkCmdEndRenderPass(cmd);
+    }
+    barrier_to_sample(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
+}
+
+/* A caster in a local light's layer: inside the layer's view, and not
+ * around the light itself. Lamps put a bulb (or the demo a glowing marker)
+ * where the light is; it would hide everything around it. */
+static bool local_caster(const FrameDraw* fd, const void* user, uint32_t layer) {
+    const LocalShadows* local = user;
+    Vec3 p = local->light_position[layer];
+    if (p.x >= fd->world_min.x && p.x <= fd->world_max.x && p.y >= fd->world_min.y && p.y <= fd->world_max.y &&
+        p.z >= fd->world_min.z && p.z <= fd->world_max.z) {
+        return false;
+    }
+    Vec4 planes[6];
+    frustum_planes(local->view_proj[layer], planes);
+    return box_visible(planes, fd->world_min, fd->world_max);
+}
+
+void shadow_record_local(Renderer* r, VkCommandBuffer cmd, const LocalShadows* local) {
+    ShadowMap* sm = &r->shadows;
+    if (!sm->local_size || local->layer_count == 0) {
+        barrier_unused(cmd, sm->local_image.handle, LOCAL_SHADOW_LAYERS);
+        return;
+    }
+    /* Layers no light uses this frame aren't drawn (and are left undefined:
+     * nothing reads them). */
+    barrier_to_draw(cmd, sm->local_image.handle, LOCAL_SHADOW_LAYERS);
+    for (uint32_t layer = 0; layer < local->layer_count; ++layer) {
+        begin_layer(cmd, sm, sm->local_framebuffers[layer], sm->local_size);
+        record_casters(r, cmd, local->view_proj[layer], local_caster, local, layer);
+        vkCmdEndRenderPass(cmd);
+    }
+    barrier_to_sample(cmd, sm->local_image.handle, LOCAL_SHADOW_LAYERS);
 }

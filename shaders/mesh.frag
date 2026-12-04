@@ -65,6 +65,40 @@ float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
     return lit;
 }
 
+// --- Spot and point light shadows ----------------------------------------------
+
+// Fraction of a spot or point light's light that reaches `world_pos` (see
+// shadows.h). A spot light has one layer; a point light six, one per cube
+// face, in the order +X, -X, +Y, -Y, +Z, -Z: the face is the axis the
+// direction from the light leans along most.
+float local_shadow(Light light, vec3 world_pos, vec3 ng) {
+    int layer = int(light.shadow.x);
+    if (layer < 0) return 1.0;
+    vec3 from_light = world_pos - light.position_range.xyz;
+    // Off the surface by about a texel, against shadow acne. Texels grow
+    // with distance from the light.
+    float texel = length(from_light) * light.shadow.y;
+    vec3 p = world_pos + ng * texel * 1.5;
+    if (light.shadow.z != 0.0) {
+        vec3 d = p - light.position_range.xyz;
+        vec3 a = abs(d);
+        int face = a.x >= a.y && a.x >= a.z ? (d.x > 0.0 ? 0 : 1) : a.y >= a.z ? (d.y > 0.0 ? 2 : 3) : (d.z > 0.0 ? 4 : 5);
+        layer += face;
+    }
+    vec4 clip = scene.local_shadow_view_proj[layer] * vec4(p, 1.0);
+    vec3 ndc = clip.xyz / clip.w; // perspective: divide by w
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    // Four taps half a texel from the point, each a hardware 2x2 depth
+    // comparison: a 3x3-texel soft edge.
+    float t = 0.5 * scene.local_shadow.x;
+    float lit = 0.0;
+    lit += texture(local_shadow_map, vec4(uv + vec2(-t, -t), float(layer), ndc.z));
+    lit += texture(local_shadow_map, vec4(uv + vec2(t, -t), float(layer), ndc.z));
+    lit += texture(local_shadow_map, vec4(uv + vec2(-t, t), float(layer), ndc.z));
+    lit += texture(local_shadow_map, vec4(uv + vec2(t, t), float(layer), ndc.z));
+    return lit * 0.25;
+}
+
 // --- Direct light -------------------------------------------------------------
 
 struct SurfacePoint {
@@ -100,7 +134,8 @@ vec3 direct_light(SurfacePoint s, vec3 l) {
 }
 
 // Light from light_buffer.lights[i] (glTF KHR_lights_punctual falloff).
-vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos) {
+// `ng` is the geometric normal, for the shadow lookup.
+vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos, vec3 ng) {
     Light light = light_buffer.lights[i];
     uint type = uint(light.direction_type.w);
     vec3 dir = light.direction_type.xyz; // the way the light travels
@@ -115,7 +150,10 @@ vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos) {
     vec3 l = to_light * inversesqrt(d2);
     // Spot cone (for point lights the scale is 0 and the offset 1: no cone).
     float cone = clamp(dot(dir, -l) * light.spot.x + light.spot.y, 0.0, 1.0);
-    return direct_light(s, l) * light.color.rgb * (window / d2 * cone * cone);
+    if (cone <= 0.0) return vec3(0.0);
+    vec3 lit = direct_light(s, l);
+    if (lit == vec3(0.0)) return lit; // facing away: no need for the shadow
+    return lit * light.color.rgb * (window / d2 * cone * cone) * local_shadow(light, world_pos, ng);
 }
 
 void main() {
@@ -152,7 +190,7 @@ void main() {
 
     // --- Other lights ------------------------------------------------------
     uint light_count = uint(scene.light_info.x);
-    for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, i, v_world_position);
+    for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, i, v_world_position, ng);
 
     // --- Image-based lighting from the environment ------------------------
     // Diffuse: the irradiance map holds, per normal direction, the cosine-

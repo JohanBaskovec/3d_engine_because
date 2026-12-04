@@ -21,6 +21,35 @@ struct Renderer;
 #define SHADOW_CASCADE_COUNT 4 /* at most; must match the arrays in scene.glsl */
 #define SHADOW_MAP_SIZE 2048   /* default, in texels per side */
 
+/*
+ * Shadows for spot and point lights ("local" lights, as they light one area)
+ * use a second depth array image of LOCAL_SHADOW_LAYERS square layers, which
+ * the lights in view share each frame. A spot light takes one layer: a
+ * perspective view from the light down its cone. A point light shines every
+ * way, so it takes six, one per face of a cube around it (a "cube shadow
+ * map", stored as six plain layers). Layers go to the lights that matter
+ * most (brightest and closest to the camera) until they run out; the others
+ * cast no shadows.
+ */
+#define LOCAL_SHADOW_LAYERS 16       /* must match scene.glsl */
+#define LOCAL_SHADOW_SIZE 1024       /* default, in texels per side */
+#define LOCAL_SHADOW_POINT_FACES 6
+
+/* This frame's local shadow layers: what each one sees. */
+typedef struct LocalShadows {
+    uint32_t layer_count; /* in use */
+    Mat4 view_proj[LOCAL_SHADOW_LAYERS];
+    Vec3 light_position[LOCAL_SHADOW_LAYERS];
+    float range[LOCAL_SHADOW_LAYERS]; /* the light's reach: its far plane */
+    /* Which lights got layers: light index (into the renderer's lights) and
+     * first layer. */
+    uint32_t light_count;
+    uint32_t light_index[LOCAL_SHADOW_LAYERS];
+    uint32_t first_layer[LOCAL_SHADOW_LAYERS];
+    float texel_scale[LOCAL_SHADOW_LAYERS]; /* a texel's world size, per unit of distance from the light */
+    bool cube[LOCAL_SHADOW_LAYERS];         /* six layers (a point light, or a very wide spot) */
+} LocalShadows;
+
 typedef struct ShadowCascades {
     Mat4 light_view; /* rotation only: world -> light space (looking along -sun_direction) */
     Mat4 view_proj[SHADOW_CASCADE_COUNT];
@@ -46,6 +75,13 @@ typedef struct ShadowMap {
     VkSampler sampler; /* depth comparison sampler (sampler2DArrayShadow) */
     Pipeline opaque_pipeline; /* depth only, no fragment shader */
     Pipeline masked_pipeline; /* alpha-tested */
+
+    /* Local light shadows: same format, so the render pass, the pipelines
+     * and the sampler are shared. */
+    uint32_t local_size; /* texels per side; 0 = off (a tiny image is kept for the descriptor) */
+    GpuImage local_image;
+    VkImageView local_layer_views[LOCAL_SHADOW_LAYERS];
+    VkFramebuffer local_framebuffers[LOCAL_SHADOW_LAYERS];
 } ShadowMap;
 
 void shadow_map_create(GpuContext* ctx, ShadowMap* out);
@@ -54,6 +90,9 @@ void shadow_map_destroy(GpuContext* ctx, ShadowMap* sm);
  * image: only call it while the GPU is idle, then point the descriptors that
  * sample the map at sm->image.view again. Returns whether the image changed. */
 bool shadow_map_set_quality(GpuContext* ctx, ShadowMap* sm, uint32_t cascades, uint32_t size);
+/* The size of each local shadow layer (0 = no local shadows). As above: a
+ * new image, so only while the GPU is idle, then rewrite the descriptor. */
+bool shadow_map_set_local_size(GpuContext* ctx, ShadowMap* sm, uint32_t size);
 /* Pipelines use the mesh pipelines' descriptor set layouts (set 1 = material). */
 void shadow_map_create_pipelines(GpuContext* ctx, ShadowMap* sm, const VkDescriptorSetLayout set_layouts[2]);
 void shadow_map_destroy_pipelines(GpuContext* ctx, ShadowMap* sm);
@@ -66,10 +105,18 @@ void shadow_compute_cascades(const ShadowMap* sm, const struct Camera* camera, f
                              float distance, bool has_scene_bounds, Vec3 scene_min, Vec3 scene_max,
                              ShadowCascades* out);
 
+/* Gives light number `light_index` the layers it is shadowed in: one for a
+ * spot light, six for a point light, from `first_layer` on. `range` is how
+ * far its light reaches. */
+void shadow_local_layers(const ShadowMap* sm, LocalShadows* out, uint32_t light_index, uint32_t first_layer,
+                         bool point, Vec3 position, Vec3 direction, float outer_cone, float range);
+
 /* Records the shadow pass for everything queued this frame, leaving the
  * shadow map ready for sampling. With `draw_casters` false (no sun, or
  * shadows off) it only puts the map in the right layout. Must be called
  * outside dynamic rendering. */
 void shadow_record(struct Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters);
+/* The same for the local lights' layers. */
+void shadow_record_local(struct Renderer* r, VkCommandBuffer cmd, const LocalShadows* local);
 
 #endif

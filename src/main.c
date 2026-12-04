@@ -25,6 +25,7 @@ static void print_usage(const char* exe) {
            "  --shadow-distance X  how far from the camera the sun casts shadows\n"
            "                    (default: fitted to the scene; 0 = no shadows)\n"
            "  --show-cascades   tint each shadow cascade (debug view)\n"
+           "  --no-light-shadows  no shadows from spot and point lights\n"
            "  --sun X,Y,Z       direction towards the sun\n"
            "  --ao-radius X     ambient occlusion radius in world units\n"
            "                    (default: fitted to the scene; 0 = off)\n"
@@ -96,6 +97,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.anim_time = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
+        } else if (strcmp(argv[i], "--no-light-shadows") == 0) {
+            opts.no_light_shadows = true;
         } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
             opts.quality = app_quality_from_name(argv[++i]);
             if (opts.quality == QUALITY_COUNT) {

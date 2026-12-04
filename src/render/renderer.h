@@ -35,6 +35,8 @@ typedef struct SceneData {
     Vec4 ao;                 /* x: radius, y: power, z: on */
     Vec4 light_info;         /* x: number of lights in the light buffer */
     Vec4 pre_rotation;       /* xy: cos, sin of the screen rotation drawn into the image (see swapchain.h) */
+    Mat4 local_shadow_view_proj[LOCAL_SHADOW_LAYERS]; /* world -> each local shadow layer (see shadows.h) */
+    Vec4 local_shadow;       /* x: 1 / layer size */
 } SceneData;
 
 /* Matches `Light` in scene.glsl (std430). */
@@ -43,6 +45,7 @@ typedef struct GpuLight {
     Vec4 direction_type;
     Vec4 color;
     Vec4 spot;
+    Vec4 shadow; /* x: first local shadow layer (-1 = no shadow), y: texel size per unit of distance, z: 1 = six layers (a cube) */
 } GpuLight;
 
 #define MAX_LIGHTS 1024 /* per frame, after culling */
@@ -240,6 +243,9 @@ void renderer_set_render_scale(Renderer* r, float scale);
 /* Sun shadows: how many cascades (1..SHADOW_CASCADE_COUNT) and their size in
  * texels (default: all, SHADOW_MAP_SIZE). Waits for the GPU if it changes. */
 void renderer_set_shadow_quality(Renderer* r, uint32_t cascades, uint32_t size);
+/* Shadows for spot and point lights: each layer's size (0 = none). Waits for
+ * the GPU when it changes. */
+void renderer_set_light_shadow_size(Renderer* r, uint32_t size);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
 
 /* Replace the environment (skybox + image-based lighting). The renderer

@@ -163,7 +163,8 @@ static void create_frames(Renderer* r) {
 #define SCENE_SHADOW_BINDING 5
 #define SCENE_AO_BINDING 6
 #define SCENE_LIGHT_BINDING 7
-#define SCENE_BINDING_COUNT 8
+#define SCENE_LOCAL_SHADOW_BINDING 8
+#define SCENE_BINDING_COUNT 9
 #define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 #define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
 
@@ -233,8 +234,9 @@ static void create_descriptors(Renderer* r) {
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
 
     /* Set 0: per-frame scene data (binding 0), the environment maps
-     * (bindings 1..4), the shadow map (binding 5), the ambient occlusion
-     * (binding 6) and the lights (binding 7); see scene.glsl. The SSAO
+     * (bindings 1..4), the sun's shadow map (binding 5), the ambient
+     * occlusion (binding 6), the lights (binding 7) and their shadow maps
+     * (binding 8); see scene.glsl. The SSAO
      * compute shaders use it too. */
     VkDescriptorSetLayoutBinding bindings[SCENE_BINDING_COUNT];
     for (uint32_t i = 0; i < SCENE_BINDING_COUNT; ++i) {
@@ -289,7 +291,12 @@ static void create_descriptors(Renderer* r) {
             .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
         VkDescriptorBufferInfo light_info = {.buffer = f->light_buffer.handle, .offset = 0, .range = VK_WHOLE_SIZE};
-        VkWriteDescriptorSet writes[3] = {
+        VkDescriptorImageInfo local_shadow_info = {
+            .sampler = r->shadows.sampler,
+            .imageView = r->shadows.local_image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet writes[4] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set, .dstBinding = 0,
              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &buffer_info},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
@@ -298,8 +305,11 @@ static void create_descriptors(Renderer* r) {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
              .dstBinding = SCENE_LIGHT_BINDING, .descriptorCount = 1,
              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &light_info},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
+             .dstBinding = SCENE_LOCAL_SHADOW_BINDING, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &local_shadow_info},
         };
-        vkUpdateDescriptorSets(ctx->device, 3, writes, 0, NULL);
+        vkUpdateDescriptorSets(ctx->device, (uint32_t)ARRAY_COUNT(writes), writes, 0, NULL);
     }
 }
 
@@ -513,6 +523,26 @@ void renderer_set_shadow_quality(Renderer* r, uint32_t cascades, uint32_t size) 
         VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                       .dstSet = r->frames[i].scene_set,
                                       .dstBinding = SCENE_SHADOW_BINDING,
+                                      .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      .pImageInfo = &info};
+        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+    }
+}
+
+void renderer_set_light_shadow_size(Renderer* r, uint32_t size) {
+    if (size == r->shadows.local_size) return;
+    vkDeviceWaitIdle(r->ctx.device); /* as above: a new image */
+    if (!shadow_map_set_local_size(&r->ctx, &r->shadows, size)) return;
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        VkDescriptorImageInfo info = {
+            .sampler = r->shadows.sampler,
+            .imageView = r->shadows.local_image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = r->frames[i].scene_set,
+                                      .dstBinding = SCENE_LOCAL_SHADOW_BINDING,
                                       .descriptorCount = 1,
                                       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                       .pImageInfo = &info};
@@ -830,36 +860,6 @@ static float mat4_determinant3(Mat4 m) {
     return vec3_dot(r0, vec3_cross(r1, r2));
 }
 
-/* The six planes of the frustum a view-projection matrix sees (Gribb &
- * Hartmann): a clip-space point is inside when -w <= x, y <= w and
- * 0 <= z <= w, and each of those inequalities is a plane in world space. */
-static void frustum_planes(Mat4 vp, Vec4 out[6]) {
-    Vec4 row[4];
-    for (int i = 0; i < 4; ++i) {
-        row[i] = vec4(MAT4_AT(vp, i, 0), MAT4_AT(vp, i, 1), MAT4_AT(vp, i, 2), MAT4_AT(vp, i, 3));
-    }
-    for (int i = 0; i < 2; ++i) { /* x, y: w + row >= 0 and w - row >= 0 */
-        out[2 * i] = vec4(row[3].x + row[i].x, row[3].y + row[i].y, row[3].z + row[i].z, row[3].w + row[i].w);
-        out[2 * i + 1] = vec4(row[3].x - row[i].x, row[3].y - row[i].y, row[3].z - row[i].z, row[3].w - row[i].w);
-    }
-    out[4] = row[2]; /* near: z >= 0 */
-    out[5] = vec4(row[3].x - row[2].x, row[3].y - row[2].y, row[3].z - row[2].z, row[3].w - row[2].w); /* far */
-}
-
-/* False when the box is entirely outside one of the planes: test the
- * corner furthest along the plane's normal. Boxes that straddle a corner
- * of the frustum can pass while being outside; that only costs a draw. */
-static bool box_visible(const Vec4 planes[6], Vec3 lo, Vec3 hi) {
-    for (int i = 0; i < 6; ++i) {
-        Vec4 p = planes[i];
-        float x = p.x >= 0.0f ? hi.x : lo.x;
-        float y = p.y >= 0.0f ? hi.y : lo.y;
-        float z = p.z >= 0.0f ? hi.z : lo.z;
-        if (p.x * x + p.y * y + p.z * z + p.w < 0.0f) return false;
-    }
-    return true;
-}
-
 typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED } DrawPass;
 
 /* How a draw is deformed by the compute pass, if at all. */
@@ -977,22 +977,89 @@ static void resolve_draws(Renderer* r) {
  * range of its own ends. (The sun is about 3.5, a lit room's walls ~0.1.) */
 #define LIGHT_CUTOFF 0.01f
 
+/* The brightest channel of a light's colour times its intensity. */
+static float light_peak(const Light* l) {
+    Vec3 color = vec3_scale(l->color, l->intensity);
+    return fmaxf(color.x, fmaxf(color.y, color.z));
+}
+
+/* How far a point or spot light reaches. */
+static float light_range(const Light* l) { return l->range > 0.0f ? l->range : sqrtf(light_peak(l) / LIGHT_CUTOFF); }
+
+/* Whether a point or spot light can reach anything in view: its light stays
+ * within `range` of it, so check that cube against the view. */
+static bool light_in_view(const Renderer* r, const Light* l) {
+    float range = light_range(l);
+    Vec3 reach = vec3(range, range, range);
+    return box_visible(r->frustum, vec3_sub(l->position, reach), vec3_add(l->position, reach));
+}
+
+/* A spot light wider than this is shadowed like a point light, in six
+ * layers: one perspective view can't cover a cone that wide well. */
+#define WIDE_SPOT_RADIANS 1.0f
+
+/* Shares the local shadow layers out among this frame's lights: the most
+ * important first (bright and near the camera, as seen from where the
+ * camera is), while layers last. A light that doesn't fit is skipped, but a
+ * spot after it may still fit. */
+static void assign_local_shadows(Renderer* r, LocalShadows* out) {
+    memset(out, 0, sizeof(*out));
+    if (!r->shadows.local_size) return;
+    Vec3 eye = r->frame_camera.position;
+    uint32_t free_layers = LOCAL_SHADOW_LAYERS;
+    /* At most one pick per layer, so this stays cheap however many lights there are. */
+    bool taken_any = true;
+    for (uint32_t pick = 0; pick < LOCAL_SHADOW_LAYERS && free_layers > 0 && taken_any; ++pick) {
+        taken_any = false;
+        float best_score = 0.0f;
+        uint32_t best = 0;
+        for (uint32_t i = 0; i < r->light_count; ++i) {
+            const Light* l = &r->lights[i];
+            if (l->type == LIGHT_DIRECTIONAL || light_peak(l) <= 0.0f) continue;
+            bool point = l->type == LIGHT_POINT || l->outer_cone > WIDE_SPOT_RADIANS;
+            uint32_t cost = point ? LOCAL_SHADOW_POINT_FACES : 1;
+            if (cost > free_layers) continue;
+            bool already = false;
+            for (uint32_t k = 0; k < out->light_count && !already; ++k) already = out->light_index[k] == i;
+            if (already || !light_in_view(r, l)) continue;
+            /* How bright it is at the camera, roughly: what you notice. */
+            Vec3 to_eye = vec3_sub(eye, l->position);
+            float score = light_peak(l) / (1.0f + vec3_dot(to_eye, to_eye));
+            if (score > best_score) {
+                best_score = score;
+                best = i;
+                taken_any = true;
+            }
+        }
+        if (!taken_any) break;
+        const Light* l = &r->lights[best];
+        bool point = l->type == LIGHT_POINT || l->outer_cone > WIDE_SPOT_RADIANS;
+        uint32_t first = LOCAL_SHADOW_LAYERS - free_layers;
+        shadow_local_layers(&r->shadows, out, best, first, point, l->position, l->direction, l->outer_cone,
+                            light_range(l));
+        free_layers -= point ? LOCAL_SHADOW_POINT_FACES : 1;
+    }
+}
+
 /* Writes this frame's lights that can reach anything in view into the
  * frame's light buffer, in the form the shader wants; returns how many. */
-static uint32_t upload_lights(Renderer* r, FrameData* f) {
+static uint32_t upload_lights(Renderer* r, FrameData* f, const LocalShadows* local) {
     GpuLight* out = f->light_buffer.mapped;
     uint32_t count = 0;
     for (uint32_t i = 0; i < r->light_count; ++i) {
         const Light* l = &r->lights[i];
         Vec3 color = vec3_scale(l->color, l->intensity);
-        float peak = fmaxf(color.x, fmaxf(color.y, color.z));
+        float peak = light_peak(l);
         if (peak <= 0.0f) continue;
         float range = 0.0f;
         if (l->type != LIGHT_DIRECTIONAL) {
-            range = l->range > 0.0f ? l->range : sqrtf(peak / LIGHT_CUTOFF);
-            /* Its light stays within `range` of it: skip it if that cube is out of view. */
-            Vec3 reach = vec3(range, range, range);
-            if (!box_visible(r->frustum, vec3_sub(l->position, reach), vec3_add(l->position, reach))) continue;
+            if (!light_in_view(r, l)) continue;
+            range = light_range(l);
+        }
+        Vec4 shadow = vec4(-1.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t k = 0; k < local->light_count; ++k) {
+            if (local->light_index[k] != i) continue;
+            shadow = vec4((float)local->first_layer[k], local->texel_scale[k], local->cube[k] ? 1.0f : 0.0f, 0.0f);
         }
         if (count == MAX_LIGHTS) {
             static bool warned;
@@ -1010,6 +1077,7 @@ static uint32_t upload_lights(Renderer* r, FrameData* f) {
                                              (float)l->type),
             .color = vec4_from_vec3(color, 0.0f),
             .spot = l->type == LIGHT_SPOT ? vec4(scale, -cos_outer * scale, 0.0f, 0.0f) : vec4(0.0f, 1.0f, 0.0f, 0.0f),
+            .shadow = shadow,
         };
     }
     return count;
@@ -1227,7 +1295,11 @@ void renderer_end_frame(Renderer* r) {
 
     SceneData scene = build_scene_data(r, &r->frame_camera, lighting, renderer_aspect_ratio(r), &cascades, shadows_on);
     frustum_planes(scene.view_proj, r->frustum);
-    r->stats_lights = upload_lights(r, f);
+    LocalShadows local;
+    assign_local_shadows(r, &local);
+    for (uint32_t i = 0; i < local.layer_count; ++i) scene.local_shadow_view_proj[i] = local.view_proj[i];
+    scene.local_shadow = vec4(1.0f / (float)(r->shadows.local_size ? r->shadows.local_size : 1), 0.0f, 0.0f, 0.0f);
+    r->stats_lights = upload_lights(r, f, &local);
     scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
     r->stats_drawn = r->stats_total = 0;
@@ -1242,6 +1314,7 @@ void renderer_end_frame(Renderer* r) {
     write_timestamp(r, f, -1);
     record_skinning(r, f->cmd);
     shadow_record(r, f->cmd, &cascades, shadows_on);
+    shadow_record_local(r, f->cmd, &local);
     write_timestamp(r, f, GPU_TIMER_SHADOWS);
     record_prepass(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_PREPASS);

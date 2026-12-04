@@ -16,6 +16,9 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 ao;                   // x: radius (world units), y: power, z: 1 = on
     vec4 light_info;           // x: number of lights in light_buffer
     vec4 pre_rotation;         // xy: cos, sin of the screen rotation (phones; see below)
+    // Spot and point light shadows (see shadows.h): layers of local_shadow_map.
+    mat4 local_shadow_view_proj[16]; // world -> each layer
+    vec4 local_shadow;               // x: 1 / layer size
 } scene;
 
 // Image-based lighting, baked from the environment (see environment.c).
@@ -25,6 +28,7 @@ layout(set = 0, binding = 3) uniform sampler2D brdf_lut;          // split-sum B
 layout(set = 0, binding = 4) uniform samplerCube skybox_map;      // the environment itself
 layout(set = 0, binding = 5) uniform sampler2DArrayShadow shadow_map; // one layer per cascade, depth compare
 layout(set = 0, binding = 6) uniform sampler2D ao_map;               // screen-space ambient occlusion (1 = open)
+layout(set = 0, binding = 8) uniform sampler2DArrayShadow local_shadow_map; // spot and point light shadows, depth compare
 
 // Lights besides the sun (see light.h), visible this frame.
 const uint LIGHT_DIRECTIONAL = 0u, LIGHT_POINT = 1u, LIGHT_SPOT = 2u;
@@ -33,6 +37,8 @@ struct Light {
     vec4 direction_type; // xyz: unit direction the light travels; w: type
     vec4 color;          // rgb * intensity
     vec4 spot;           // x, y: cone scale and offset, cos(angle to axis) * x + y -> 0..1
+    vec4 shadow;         // x: first layer of local_shadow_map (-1 = no shadow), y: texel size per unit of distance,
+                         // z: 1 = six layers, one per cube face (point lights, very wide spots)
 };
 layout(set = 0, binding = 7) readonly buffer LightBuffer { Light lights[]; } light_buffer;
 

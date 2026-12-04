@@ -14,6 +14,7 @@
  */
 
 #include <math.h>
+#include <stdbool.h>
 
 #ifndef VM_PI
 #define VM_PI 3.14159265358979323846f
@@ -247,5 +248,36 @@ static inline Mat4 mat4_from_trs(Vec3 t, Vec4 q, Vec3 s) {
     MAT4_AT(m, 2, 3) = t.z;
     return m;
 }
+
+/* The six planes of the frustum a view-projection matrix sees (Gribb &
+ * Hartmann): a clip-space point is inside when -w <= x, y <= w and
+ * 0 <= z <= w, and each of those inequalities is a plane in world space. */
+static inline void frustum_planes(Mat4 vp, Vec4 out[6]) {
+    Vec4 row[4];
+    for (int i = 0; i < 4; ++i) {
+        row[i] = vec4(MAT4_AT(vp, i, 0), MAT4_AT(vp, i, 1), MAT4_AT(vp, i, 2), MAT4_AT(vp, i, 3));
+    }
+    for (int i = 0; i < 2; ++i) { /* x, y: w + row >= 0 and w - row >= 0 */
+        out[2 * i] = vec4(row[3].x + row[i].x, row[3].y + row[i].y, row[3].z + row[i].z, row[3].w + row[i].w);
+        out[2 * i + 1] = vec4(row[3].x - row[i].x, row[3].y - row[i].y, row[3].z - row[i].z, row[3].w - row[i].w);
+    }
+    out[4] = row[2]; /* near: z >= 0 */
+    out[5] = vec4(row[3].x - row[2].x, row[3].y - row[2].y, row[3].z - row[2].z, row[3].w - row[2].w); /* far */
+}
+
+/* False when the box is entirely outside one of the planes: test the
+ * corner furthest along the plane's normal. Boxes that straddle a corner
+ * of the frustum can pass while being outside; that only costs a draw. */
+static inline bool box_visible(const Vec4 planes[6], Vec3 lo, Vec3 hi) {
+    for (int i = 0; i < 6; ++i) {
+        Vec4 p = planes[i];
+        float x = p.x >= 0.0f ? hi.x : lo.x;
+        float y = p.y >= 0.0f ? hi.y : lo.y;
+        float z = p.z >= 0.0f ? hi.z : lo.z;
+        if (p.x * x + p.y * y + p.z * z + p.w < 0.0f) return false;
+    }
+    return true;
+}
+
 
 #endif

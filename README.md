@@ -20,7 +20,8 @@ Current state:
 - A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
   alpha-masked materials cast cut-out shadows)
 - Any number of point, spot and extra directional lights, from code or from glTF files
-  (`KHR_lights_punctual`)
+  (`KHR_lights_punctual`). The lights that matter most to the view cast shadows too: a
+  perspective shadow map per spot light, six (a cube) per point light
 - Screen-space ambient occlusion (SSAO) at half resolution, which darkens environment light in
   creases and corners
 - A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
@@ -29,7 +30,7 @@ Current state:
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
-  cascades and their size, SSAO, bloom and FXAA. The picture can be rendered at a fraction of
+  cascades and their size, light shadows, SSAO, bloom and FXAA. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
 - Transparent primitives sorted back to front
@@ -128,6 +129,7 @@ ctest --test-dir build
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
+| `--no-light-shadows` | Point and spot lights cast no shadows, whatever the preset |
 | `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
 | `--ao-power X`    | Ambient occlusion strength (default 2)               |
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
@@ -399,12 +401,14 @@ takes per-pixel methods such as weighted blended order-independent transparency.
 4. In `renderer_end_frame`, turn the queue into a flat list of primitives to draw, each with
    its world matrix, bounding box and vertex buffer, which every pass then shares. Copy the
    posed models' joint matrices to the GPU. Fit the shadow cascades to the view and the drawn
-   primitives, and write per-frame `SceneData` (camera, lights, cascades, AO settings) into a
+   primitives, pick the point and spot lights that get shadow maps, and write per-frame
+   `SceneData` (camera, lights, cascades, light shadow matrices, AO settings) into a
    persistently mapped uniform buffer, and the lights in view into a storage buffer.
 5. Record the passes, each with the barriers that hand its outputs to the next:
    0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
       vertices (`skin.comp`).
-   1. **Shadows**: one depth-only render per cascade (`shadows.c`).
+   1. **Shadows**: one depth-only render per cascade, then one per light shadow layer (a spot
+      light's map, or a point light's cube face) (`shadows.c`).
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
@@ -566,7 +570,7 @@ the finger lands, and the right half turns the camera by the distance dragged
 - **Sun**: Lambert diffuse plus a Cook-Torrance specular term (GGX distribution,
   height-correlated Smith visibility, Schlick Fresnel), times the shadow factor.
 - **Other lights**: the same terms for each point, spot and directional light (see below),
-  without shadows.
+  times the light's shadow factor when it has a shadow map.
 - **Environment** (image-based lighting): diffuse light is looked up in the irradiance map by
   the surface normal. Reflections are looked up in the prefiltered map along the reflected
   view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
@@ -584,7 +588,7 @@ intensity; exposure and auto exposure; shadow distance; AO radius and power; blo
 `renderer_begin_frame`.
 
 Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
-used. Shadows only block the sun, and screen-space AO only sees what's on screen within its
+used. Only the sun and the few lights that get shadow maps are blocked, and screen-space AO only sees what's on screen within its
 radius. The light that leaks into Sponza's colonnades comes from openings several metres away,
 so it needs a real global illumination technique (light probes, baked or ray-traced
 occlusion).
@@ -614,8 +618,9 @@ its animation.
   buffer. `mesh.frag` loops over all of them for every pixel. That's fine for tens of lights.
   For hundreds, the usual next step is tiled or clustered shading: split the screen (or view
   volume) into cells, list the lights that reach each cell, and loop only over those.
-- **The sun**: only it casts shadows, so a model's first directional light, if it has one,
-  replaces the default sun, keeping its shadows (`take_model_sun` in `main.c`).
+- **The sun**: other directional lights cast no shadows, so a model's first directional
+  light, if it has one, replaces the default sun, keeping its shadows (`take_model_sun` in
+  `app.c`). Point and spot lights can have shadows: see "How shadows work".
 
 ## How image-based lighting works
 
@@ -683,6 +688,31 @@ directional light comes from, so the sun's light isn't counted twice.
   next cascade, and past the shadow distance into no shadow, so there are no visible seams.
 
 `--show-cascades` tints the cascades red, green, blue and yellow.
+
+Point and spot lights get shadow maps too, from a second depth array image of 16 layers
+(1024² on high, 512² on medium, none on low):
+
+- **Which lights**: each frame, the lights that can reach the view are ranked by roughly how
+  bright they are at the camera (peak intensity / (1 + distance²)), and handed layers in that
+  order until the 16 are used. A spot light takes one layer, a point light six. The rest stay
+  unshadowed, which is hard to notice for dim or distant lights. `GpuLight.shadow` tells the
+  shader a light's first layer, or −1.
+- **Spot lights**: a perspective projection from the light along its axis, just wide enough
+  for the outer cone. Spots wider than about 115° would need a projection so wide that its
+  texels stretch badly, so they are shadowed like point lights.
+- **Point lights**: six 90° perspective views along +X, −X, +Y, −Y, +Z and −Z, the faces of a
+  cube around the light. Each face is widened by 3 texels so the soft-edge taps near a face's
+  border still land inside it. The shader picks the face by the largest component of the
+  direction from the light, as a cube map lookup would. (Separate layers rather than a cube
+  map keep one sampler, one pipeline and one render pass for every shadow map.)
+- **Rendering**: the same depth-only pipelines, render pass and slope-scaled bias as the
+  cascades, culled against each layer's frustum. Primitives whose bounds hold the light
+  itself are skipped: they are the lamp's bulb or shade, which would otherwise shadow
+  everything.
+- **Lookup**: a perspective map's texels grow with distance from the light, so the normal
+  offset against acne scales with that distance. Four taps half a texel apart, each a
+  hardware 2×2 comparison, give soft edges. A light far from any shadow layer costs one
+  branch per pixel.
 
 ## How ambient occlusion works
 
@@ -807,18 +837,19 @@ stay in LDR texels, so it still finds the edges of the small image.
 
 **Presets** (`app.c`) trade other costs too:
 
-| Preset | Render scale | Shadow cascades | SSAO | Bloom | FXAA |
-|--------|--------------|-----------------|------|-------|------|
-| low    | 0.5          | 2 × 1024²       | off  | off   | off  |
-| medium | 0.75         | 3 × 1024²       | on   | on    | on   |
-| high   | 1            | 4 × 2048²       | on   | on    | on   |
+| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA |
+|--------|--------------|-----------------|---------------|------|-------|------|
+| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  |
+| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   |
+| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
 limit. Options still apply on top: `--no-fxaa` or `--bloom 0` turn things off whatever the
-preset, and `--render-scale` replaces the preset's scale. A preset change waits for the GPU to
-go idle, then recreates the targets and, for a new shadow map size, the shadow image (and
-points the descriptor sets at it).
+preset, `--no-light-shadows` turns point and spot light shadows off, and `--render-scale`
+replaces the preset's scale. A preset change waits for the GPU to go idle, then recreates the
+targets and, for a new shadow map size, the shadow images (and points the descriptor sets at
+them).
 
 **GPU timing**: `vkCmdWriteTimestamp` stores the GPU's clock into a query once all earlier
 commands reach a pipeline stage (`BOTTOM_OF_PIPE`: finished). Each frame writes one at the
@@ -894,7 +925,8 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - Animation blend trees and additive animations (e.g. a walk/run mix driven by speed)
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
-- Shadows for spot and point lights (a shadow map per spot, a cube map per point light)
+- Caching light shadow maps: a light and casters that haven't moved could keep last frame's
+  map instead of redrawing it
 - Tiled or clustered light culling, for hundreds of lights
 - A scene/entity system
 - Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO

@@ -6,42 +6,48 @@
 // around it, exactly one tile of ssao.comp's rotation pattern. Texels whose
 // depth clearly differs from this pixel's (across an object's edge) are
 // left out, so occlusion neither bleeds between surfaces nor blurs edges.
+//
+// It runs for every full-resolution pixel, so its reads are what it costs.
+// ssao.comp stored each texel's view distance next to its occlusion, and
+// textureGather returns one channel of a 2x2 block of texels in one read:
+// the 16 texels take 4 gathers of occlusion and 4 of distance (instead of
+// 16 image loads plus 16 depth reads, which phone GPUs are slow at).
 
 #include "scene.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
-layout(set = 1, binding = 2, r32f) uniform readonly image2D ao_in;   // half resolution
 layout(set = 1, binding = 3, r32f) uniform writeonly image2D ao_out; // full resolution
-
-float view_distance(ivec2 full_res_pixel) {
-    float depth = texelFetch(depth_buffer, full_res_pixel, 0).r;
-    return scene.proj[3][2] / (depth + scene.proj[2][2]); // -z, see view_position_from_depth
-}
+layout(set = 1, binding = 4) uniform sampler2D ao_raw; // half resolution; r: occlusion, g: view distance
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(ao_out);
     if (any(greaterThanEqual(p, size))) return;
-    ivec2 half_size = imageSize(ao_in);
+    vec2 half_texel = 1.0 / vec2(textureSize(ao_raw, 0));
 
-    float center = view_distance(p);
-    // The 4x4 half-resolution texels nearest this pixel's position.
+    float depth = texelFetch(depth_buffer, p, 0).r;
+    float center = scene.proj[3][2] / (depth + scene.proj[2][2]); // -z, see view_position_from_depth
+    // The 4x4 half-resolution texels nearest this pixel's position, as four
+    // 2x2 blocks. Gathering at a block's centre (the corner its texels share)
+    // returns its texels; the clamp-to-edge sampler repeats the border ones.
     ivec2 base = (p - 1) / 2 - 1;
     float sum = 0.0, weight_sum = 0.0;
     float closest = 1e30, closest_ao = 1.0;
-    for (int y = 0; y < 4; ++y) {
-        for (int x = 0; x < 4; ++x) {
-            ivec2 h = clamp(base + ivec2(x, y), ivec2(0), half_size - 1);
-            float ao = imageLoad(ao_in, h).r;
-            // The depth ssao.comp worked with for that texel.
-            float diff = abs(view_distance(min(2 * h, size - 1)) - center);
-            float w = max(0.0, 1.0 - diff / (0.05 * center));
-            sum += ao * w;
-            weight_sum += w;
-            if (diff < closest) {
-                closest = diff;
-                closest_ao = ao;
+    for (int by = 0; by < 2; ++by) {
+        for (int bx = 0; bx < 2; ++bx) {
+            vec2 uv = (vec2(base + 2 * ivec2(bx, by)) + 1.0) * half_texel;
+            vec4 ao = textureGather(ao_raw, uv, 0);
+            vec4 view_distance = textureGather(ao_raw, uv, 1);
+            for (int i = 0; i < 4; ++i) {
+                float diff = abs(view_distance[i] - center);
+                float w = max(0.0, 1.0 - diff / (0.05 * center));
+                sum += ao[i] * w;
+                weight_sum += w;
+                if (diff < closest) {
+                    closest = diff;
+                    closest_ao = ao[i];
+                }
             }
         }
     }

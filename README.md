@@ -387,8 +387,8 @@ takes per-pixel methods such as weighted blended order-independent transparency.
       (`fxaa.frag`), scaling the picture up to it if it was rendered smaller.
    9. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
-   A timestamp is written at the start and after the shadows, the prepass, SSAO, lighting and
-   post-processing.
+   A timestamp is written at the start and after the shadows (with deformation), the prepass,
+   SSAO, lighting, auto exposure, bloom, tone mapping and FXAA (with the overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -589,6 +589,11 @@ which is then copied into the cube map. On at least one phone GPU (Adreno 618), 
 levels of a cube map written by a compute shader read back as black, which made the sky and
 mirror-like reflections disappear.
 
+The maps are sampled with their own sampler: trilinear, clamped, and without anisotropic
+filtering, which only helps textures seen at grazing angles. (It's also a suspect for the
+black sky on that phone: `environment_probe` reads the maps back through both samplers and
+shows the result in the stats overlay, until the cause is known.)
+
 Panoramas are 32-bit float `.hdr` files. They are converted to 16-bit floats before upload
 because Vulkan doesn't guarantee filtering for 32-bit float images. The brightest pixel is
 taken to be the sun. With `--env`, the directional sun points there but is off by default,
@@ -646,6 +651,11 @@ blocked by nearby geometry:
   occlusion doesn't bleed across edges. That also upsamples the result without blurring the
   edges: a pixel on a silhouette only takes AO from texels on its own surface. If none match
   (a thin feature that fell between half-resolution texels), it takes the closest in depth.
+- The blur runs for every full-resolution pixel, so its reads are what it costs. `ssao.comp`
+  stores each texel's view distance next to its occlusion (RGBA16F), and the blur reads them
+  with `textureGather`, which returns one channel of a 2×2 block of texels in one read: 4
+  gathers of occlusion and 4 of distance instead of 32 separate reads. On a phone (Adreno
+  618) the 32 reads, done as storage image loads, made SSAO the most expensive pass at 74 ms.
 
 The result is raised to the AO power and multiplies the environment lighting. Blended surfaces
 aren't in the prepass, so they get none. `--show-ao` displays the buffer.

@@ -18,7 +18,7 @@ typedef struct Ssao {
     VkDescriptorSet set;
     Pipeline pipeline;
     Pipeline blur_pipeline;
-    GpuImage raw;    /* R32F, noisy, half resolution */
+    GpuImage raw;    /* RGBA16F: occlusion (noisy) and view distance, half resolution */
     GpuImage result; /* R32F, blurred, full resolution; sampled by mesh.frag */
 } Ssao;
 

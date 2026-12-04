@@ -479,7 +479,9 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, ui
     bool bloom = settings->bloom_strength > 0.0f && !settings->show_ao;
     bool auto_exposure = settings->auto_exposure && !settings->show_ao;
     if (auto_exposure) record_auto_exposure(pfx, cmd, extent, settings->dt, settings->frame);
+    if (settings->step_done) settings->step_done(settings->step_user, POSTFX_STEP_EXPOSURE);
     record_bloom(pfx, cmd, extent, bloom);
+    if (settings->step_done) settings->step_done(settings->step_user, POSTFX_STEP_BLOOM);
 
     /* Tone mapping into the LDR image (the previous frame's FXAA pass may
      * still be reading it). */
@@ -497,6 +499,7 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, ui
                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                       VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (settings->step_done) settings->step_done(settings->step_user, POSTFX_STEP_TONEMAP);
 
     /* FXAA (or a copy) into the swapchain image, scaling the picture up to
      * it if it was rendered smaller (with bilinear filtering). */

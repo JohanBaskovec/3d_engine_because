@@ -107,11 +107,21 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 }
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
-    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "prepass", "ssao", "lighting", "post"};
+    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "prepass", "ssao",    "lighting",
+                                                       "exposure", "bloom",  "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
 
 void renderer_set_overlay_text(Renderer* r, const char* text) { overlay_set_text(&r->overlay, text); }
+
+/* postfx_record's steps, timed as they're recorded. */
+static void postfx_step_done(void* user, PostFxStep step) {
+    Renderer* r = user;
+    static const GpuTimer timers[] = {[POSTFX_STEP_EXPOSURE] = GPU_TIMER_EXPOSURE,
+                                      [POSTFX_STEP_BLOOM] = GPU_TIMER_BLOOM,
+                                      [POSTFX_STEP_TONEMAP] = GPU_TIMER_TONEMAP};
+    write_timestamp(r, &r->frames[r->frame_index], (int)timers[step]);
+}
 
 static void create_frames(Renderer* r) {
     GpuContext* ctx = &r->ctx;
@@ -162,8 +172,7 @@ static void create_frames(Renderer* r) {
 /* Points every frame's set 0 at the current environment maps. Only call
  * while no frame is in flight. */
 static void write_environment_descriptors(Renderer* r) {
-    VkSampler sampler = renderer_get_sampler(r, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    VkSampler sampler = r->environment_sampler;
     const GpuImage* images[SCENE_ENVIRONMENT_BINDINGS] = {
         &r->environment.irradiance,
         &r->environment.prefiltered,
@@ -297,6 +306,16 @@ static void create_nearest_sampler(Renderer* r) {
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
     VK_CHECK(vkCreateSampler(r->ctx.device, &sampler, NULL, &r->nearest_sampler));
+
+    /* The environment maps: trilinear, clamped, and no anisotropic
+     * filtering. Anisotropy sharpens textures seen at a grazing angle, which
+     * a sky or a blurred reflection never needs. (It's also a suspect for
+     * the black sky on one phone, Adreno 618: see environment_probe.) */
+    sampler.magFilter = VK_FILTER_LINEAR;
+    sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampler.maxLod = VK_LOD_CLAMP_NONE;
+    VK_CHECK(vkCreateSampler(r->ctx.device, &sampler, NULL, &r->environment_sampler));
 }
 
 /* Screen-sized targets and everything that points at them. Only call while
@@ -587,6 +606,7 @@ void renderer_shutdown(Renderer* r) {
     skinning_destroy(ctx, &r->skinning);
     overlay_destroy(ctx, &r->overlay);
     vkDestroySampler(ctx->device, r->nearest_sampler, NULL);
+    vkDestroySampler(ctx->device, r->environment_sampler, NULL);
     environment_destroy(ctx, &r->environment);
     gpu_image_destroy(ctx, &r->brdf_lut);
     shadow_map_destroy(ctx, &r->shadows);
@@ -623,6 +643,7 @@ static void replace_environment(Renderer* r, const Environment* env) {
     environment_destroy(&r->ctx, &r->environment);
     r->environment = *env;
     write_environment_descriptors(r);
+    environment_probe(r, &r->environment, r->environment_probe, sizeof(r->environment_probe));
 }
 
 void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction) {
@@ -1231,6 +1252,8 @@ void renderer_end_frame(Renderer* r) {
         .bloom_strength = lighting->bloom_strength,
         .fxaa = r->fxaa,
         .show_ao = r->show_ao,
+        .step_done = postfx_step_done,
+        .step_user = r,
     };
     f->measured_exposure = post.auto_exposure && !post.show_ao;
     postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->image_index, r->render_extent,
@@ -1238,7 +1261,7 @@ void renderer_end_frame(Renderer* r) {
     /* The final pass is still open: the overlay goes over the picture. */
     overlay_record(&r->overlay, f->cmd, r->frame_index, r->swapchain.extent, pre_rotation(r));
     vkCmdEndRenderPass(f->cmd);
-    write_timestamp(r, f, GPU_TIMER_POST);
+    write_timestamp(r, f, GPU_TIMER_FINAL);
 
     image_barrier(f->cmd, r->swapchain.images[r->image_index], VK_IMAGE_ASPECT_COLOR_BIT,
                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, 0,

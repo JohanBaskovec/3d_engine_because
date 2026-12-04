@@ -16,7 +16,8 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1) uniform sampler2D normal_buffer;
-layout(set = 1, binding = 2, r32f) uniform writeonly image2D ao_out;
+// r: occlusion, g: this texel's view distance, for ssao_blur.comp.
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D ao_out;
 
 const int SAMPLE_COUNT = 16;
 const float TWO_PI = 6.28318530718;
@@ -43,8 +44,9 @@ void main() {
     ivec2 fp = min(2 * p, size - 1);
 
     float depth = texelFetch(depth_buffer, fp, 0).r;
+    float view_distance = scene.proj[3][2] / (depth + scene.proj[2][2]); // -z, see view_position_from_depth
     if (depth >= 1.0) { // sky
-        imageStore(ao_out, p, vec4(1.0));
+        imageStore(ao_out, p, vec4(1.0, view_distance, 0.0, 0.0));
         return;
     }
     vec3 pos = view_position_from_depth((vec2(fp) + 0.5) / vec2(size), depth);
@@ -87,5 +89,5 @@ void main() {
         float in_range = smoothstep(0.0, 1.0, radius / max(abs(pos.z - scene_z), 1e-4));
         occlusion += (scene_z >= s.z + bias ? 1.0 : 0.0) * in_range;
     }
-    imageStore(ao_out, p, vec4(1.0 - occlusion / float(SAMPLE_COUNT)));
+    imageStore(ao_out, p, vec4(1.0 - occlusion / float(SAMPLE_COUNT), view_distance, 0.0, 0.0));
 }

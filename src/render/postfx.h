@@ -19,6 +19,9 @@
 #define BLOOM_MAX_MIPS 6
 #define POSTFX_FRAMES 2 /* frames in flight */
 
+/* The steps postfx_record reports as they're recorded (for GPU timing). */
+typedef enum PostFxStep { POSTFX_STEP_EXPOSURE, POSTFX_STEP_BLOOM, POSTFX_STEP_TONEMAP } PostFxStep;
+
 typedef struct PostFxSettings {
     float exposure;     /* multiplier; with auto exposure, compensation on top of it */
     bool auto_exposure; /* adapt to the scene's brightness */
@@ -27,6 +30,9 @@ typedef struct PostFxSettings {
     float bloom_strength; /* 0 = off */
     bool fxaa;
     bool show_ao; /* debug view */
+    /* Optional: called after each step's commands are recorded. */
+    void (*step_done)(void* user, PostFxStep step);
+    void* step_user;
 } PostFxSettings;
 
 typedef struct PostFx {

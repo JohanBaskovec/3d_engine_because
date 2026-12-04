@@ -243,8 +243,7 @@ static void bake_environment(Baker* b, const Pipeline* source_pipeline, VkImageV
                              const void* push, uint32_t push_size, Environment* env) {
     GpuContext* ctx = b->ctx;
     VkCommandBuffer cmd = b->cmd;
-    VkSampler cube_sampler = renderer_get_sampler(b->r, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                                  VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    VkSampler cube_sampler = b->r->environment_sampler;
 
     /* 1. The environment cube map, with mips so the bakes below can read
      *    pre-blurred versions of it. */
@@ -393,6 +392,92 @@ bool environment_load_hdr(Renderer* r, const char* path, Environment* out) {
 
     LOG_INFO("Loaded environment '%s' (%dx%d, %.2f s)", path, w, h, window_time() - start);
     return true;
+}
+
+/* ---------------------------------------------------------------------------
+ * Diagnostic (temporary, see environment.h)
+ * ------------------------------------------------------------------------- */
+
+#define PROBE_COLUMNS 8
+#define PROBE_ROWS 4
+
+typedef struct ProbePush {
+    uint32_t row;
+    float lod_step; /* column x reads mip level x * lod_step */
+} ProbePush;
+
+/* All mips and layers of `image` as a sampled 2D array (for texelFetch). */
+static VkImageView baker_array_view(Baker* b, const GpuImage* image) {
+    if (b->view_count == BAKER_MAX_VIEWS) FATAL("Too many bake views");
+    VkImageViewCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image->handle,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        .format = image->format,
+        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                             .levelCount = image->mip_levels,
+                             .layerCount = image->layers},
+    };
+    VkImageView view;
+    VK_CHECK(vkCreateImageView(b->ctx->device, &info, NULL, &view));
+    b->views[b->view_count++] = view;
+    return view;
+}
+
+void environment_probe(Renderer* r, const Environment* env, char* out, size_t size) {
+    GpuContext* ctx = &r->ctx;
+    Baker b;
+    baker_begin(&b, r);
+    GpuImage result;
+    gpu_image_create(ctx, (VkExtent2D){PROBE_COLUMNS, PROBE_ROWS}, 1, VK_FORMAT_R32G32B32A32_SFLOAT,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &result);
+    GpuBuffer readback;
+    gpu_buffer_create(ctx, sizeof(float) * 4 * PROBE_COLUMNS * PROBE_ROWS, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback);
+    gpu_image_barrier(b.cmd, &result, 0, 1, 0, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+    VkSampler aniso = renderer_get_sampler(r, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    const Pipeline* cube = baker_pipeline(&b, "probe_cube", sizeof(ProbePush));
+    const Pipeline* fetch = baker_pipeline(&b, "probe_fetch", sizeof(ProbePush));
+    float sky_step = (float)(env->skybox.mip_levels - 1) / (PROBE_COLUMNS - 1);
+    float prefiltered_step = (float)(env->prefiltered.mip_levels - 1) / (PROBE_COLUMNS - 1);
+    ProbePush pushes[PROBE_ROWS] = {{0, sky_step}, {1, sky_step}, {2, sky_step}, {3, prefiltered_step}};
+    for (uint32_t row = 0; row < PROBE_ROWS; ++row) {
+        if (row == 2) {
+            baker_dispatch(&b, fetch, baker_array_view(&b, &env->skybox), VK_IMAGE_LAYOUT_GENERAL,
+                           r->environment_sampler, &result, 0, &pushes[row], sizeof(ProbePush));
+        } else {
+            const GpuImage* image = row == 3 ? &env->prefiltered : &env->skybox;
+            baker_dispatch(&b, cube, image->view, VK_IMAGE_LAYOUT_GENERAL, row == 0 ? aniso : r->environment_sampler,
+                           &result, 0, &pushes[row], sizeof(ProbePush));
+        }
+        gpu_image_barrier(b.cmd, &result, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                          VK_IMAGE_LAYOUT_GENERAL);
+    }
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageExtent = {PROBE_COLUMNS, PROBE_ROWS, 1}};
+    vkCmdCopyImageToBuffer(b.cmd, result.handle, VK_IMAGE_LAYOUT_GENERAL, readback.handle, 1, &copy);
+    gpu_memory_barrier(b.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_HOST_READ_BIT);
+    baker_end(&b);
+
+    static const char* const names[PROBE_ROWS] = {"aniso", "plain", "fetch", "refl"};
+    const float* texels = readback.mapped;
+    size_t n = (size_t)snprintf(out, size, "Sky probe, brightness by mip:");
+    for (uint32_t row = 0; row < PROBE_ROWS && n < size; ++row) {
+        n += (size_t)snprintf(out + n, size - n, "\n  %-5s", names[row]);
+        for (uint32_t x = 0; x < PROBE_COLUMNS && n < size; ++x) {
+            const float* c = texels + 4 * (row * PROBE_COLUMNS + x);
+            n += (size_t)snprintf(out + n, size - n, " %.2f", 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]);
+        }
+    }
+    LOG_INFO("%s", out);
+    gpu_buffer_destroy(ctx, &readback);
+    gpu_image_destroy(ctx, &result);
 }
 
 void environment_destroy(GpuContext* ctx, Environment* env) {

@@ -1,0 +1,22 @@
+#version 450
+
+// Temporary diagnostic (see environment_probe): the texel at the centre of a
+// cube map's top face (+Y, layer 2), read with texelFetch from a 2D array view,
+// so no sampler or filtering is involved.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2DArray faces;
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D result;
+layout(push_constant) uniform Push {
+    uint row;
+    float lod_step;
+} pc;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.y != int(pc.row) || id.x >= imageSize(result).x) return;
+    int mip = min(int(float(id.x) * pc.lod_step + 0.5), textureQueryLevels(faces) - 1);
+    // From mip 0's size: textureSize(faces, mip) isn't reliable on every driver.
+    ivec2 size = max(textureSize(faces, 0).xy >> mip, ivec2(1));
+    imageStore(result, id, vec4(texelFetch(faces, ivec3(size / 2, 2), mip).rgb, 1.0));
+}

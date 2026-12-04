@@ -34,6 +34,8 @@ works, slowly: the demo runs at about 8 fps.
   the GPU, and the auto exposure correction in EV. `--stats` draws more over the picture: GPU
   ms per pass, the quality preset, the render and shadow map sizes. lavapipe's GPU times are
   CPU times, so only compare them with each other.
+- **lavapipe quirk**: `textureSize(sampler2DArray, lod)` returns mip 0's size whatever the
+  lod; compute a mip's size from `textureSize(s, 0) >> lod` instead.
 - **Resizing**: `xdotool windowsize $W 641 359` (try odd sizes and `1 1`). The log prints
   "Swapchain recreated".
 - **Keys**: GLFW ignores `xdotool key --window`. Use `xdotool windowfocus --sync $W`, then

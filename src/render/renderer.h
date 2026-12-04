@@ -115,7 +115,10 @@ typedef enum GpuTimer {
     GPU_TIMER_PREPASS,  /* depth and normals */
     GPU_TIMER_SSAO,     /* ambient occlusion */
     GPU_TIMER_LIGHTING, /* the lit scene and the sky */
-    GPU_TIMER_POST,     /* bloom, tone mapping, FXAA, the overlay */
+    GPU_TIMER_EXPOSURE, /* auto exposure: luminance histogram and adaptation */
+    GPU_TIMER_BLOOM,
+    GPU_TIMER_TONEMAP,
+    GPU_TIMER_FINAL,    /* FXAA (or a copy) into the swapchain image, scaling up, and the overlay */
     GPU_TIMER_COUNT
 } GpuTimer;
 
@@ -173,6 +176,7 @@ typedef struct Renderer {
     GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */
     GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
     VkSampler nearest_sampler;
+    VkSampler environment_sampler; /* trilinear, clamped, no anisotropy (see create_nearest_sampler) */
     Ssao ssao;
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
@@ -201,6 +205,7 @@ typedef struct Renderer {
     uint64_t timestamp_mask;    /* the bits a timestamp actually has */
 
     Overlay overlay; /* text over the picture, drawn last */
+    char environment_probe[384]; /* see environment_probe (temporary diagnostic) */
 
     /* The frame being built: begin_frame stores the view, draw_model queues,
      * end_frame records everything (shadows need all casters up front). */

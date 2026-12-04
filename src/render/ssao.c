@@ -6,10 +6,13 @@
 #include "core/log.h"
 
 #define AO_FORMAT VK_FORMAT_R32_SFLOAT /* a guaranteed storage-image format */
+/* The raw pass stores occlusion and the pixel's view distance side by side,
+ * so the blur finds both in one read (RG16F isn't guaranteed for storage). */
+#define RAW_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 
 void ssao_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Ssao* out) {
     memset(out, 0, sizeof(*out));
-    VkDescriptorSetLayoutBinding bindings[4] = {
+    VkDescriptorSetLayoutBinding bindings[5] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}, /* depth */
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
@@ -18,16 +21,18 @@ void ssao_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Ssao* 
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}, /* raw AO */
         {.binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}, /* blurred AO */
+        {.binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}, /* raw AO again, sampled by the blur */
     };
     VkDescriptorSetLayoutCreateInfo layout_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 4,
+        .bindingCount = (uint32_t)ARRAY_COUNT(bindings),
         .pBindings = bindings,
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &out->set_layout));
 
     VkDescriptorPoolSize sizes[2] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 3},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 2},
     };
     VkDescriptorPoolCreateInfo pool_info = {
@@ -69,28 +74,31 @@ void ssao_resize(GpuContext* ctx, Ssao* ssao, VkExtent2D extent, VkImageView dep
     destroy_images(ctx, ssao);
     /* Raw occlusion at half resolution (rounded up), the blurred result at full. */
     VkExtent2D half = {(extent.width + 1) / 2, (extent.height + 1) / 2};
-    gpu_image_create(ctx, half, 1, AO_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &ssao->raw);
+    gpu_image_create(ctx, half, 1, RAW_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &ssao->raw);
     gpu_image_create(ctx, extent, 1, AO_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &ssao->result);
 
-    VkDescriptorImageInfo infos[4] = {
+    VkDescriptorImageInfo infos[5] = {
         {.sampler = sampler, .imageView = depth_view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
         {.sampler = sampler, .imageView = normal_view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {.imageView = ssao->raw.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
         {.imageView = ssao->result.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.sampler = sampler, .imageView = ssao->raw.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
     };
-    VkWriteDescriptorSet writes[4];
-    for (uint32_t i = 0; i < 4; ++i) {
+    VkWriteDescriptorSet writes[ARRAY_COUNT(infos)];
+    for (uint32_t i = 0; i < ARRAY_COUNT(infos); ++i) {
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = ssao->set,
             .dstBinding = i,
             .descriptorCount = 1,
-            .descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorType = i == 2 || i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                               : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &infos[i],
         };
     }
-    vkUpdateDescriptorSets(ctx->device, 4, writes, 0, NULL);
+    vkUpdateDescriptorSets(ctx->device, (uint32_t)ARRAY_COUNT(writes), writes, 0, NULL);
 }
 
 static void dispatch(VkCommandBuffer cmd, const Pipeline* pipeline, VkDescriptorSet scene_set, VkDescriptorSet set,

@@ -118,9 +118,9 @@ void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, V
     image_create(ctx, extent, mip_levels, 1, false, format, usage, aspect, out);
 }
 
-void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t layers, VkFormat format,
+void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, uint32_t layers, VkFormat format,
                             VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
-    image_create(ctx, extent, 1, layers, false, format, usage, aspect, out);
+    image_create(ctx, extent, mip_levels, layers, false, format, usage, aspect, out);
 }
 
 void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, VkFormat format,

@@ -34,8 +34,8 @@ void gpu_buffer_create_device_local(GpuContext* ctx, const void* data, VkDeviceS
 void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
                       VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out);
 /* Cube map: 6 square layers, viewed as VK_IMAGE_VIEW_TYPE_CUBE. */
-/* Array of 2D images (one mip); the view is a 2D array of all layers. */
-void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t layers, VkFormat format,
+/* Array of 2D images; the view is a 2D array of all layers. */
+void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, uint32_t layers, VkFormat format,
                             VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out);
 void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, VkFormat format,
                            VkImageUsageFlags usage, GpuImage* out);

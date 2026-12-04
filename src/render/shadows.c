@@ -30,7 +30,7 @@ static bool format_supports(GpuContext* ctx, VkFormat format, VkFormatFeatureFla
  * at sm->size. */
 static void create_layers(GpuContext* ctx, ShadowMap* out) {
     VkExtent2D extent = {out->size, out->size};
-    gpu_image_create_array(ctx, extent, SHADOW_CASCADE_COUNT, out->format,
+    gpu_image_create_array(ctx, extent, 1, SHADOW_CASCADE_COUNT, out->format,
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                            VK_IMAGE_ASPECT_DEPTH_BIT, &out->image);
     for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {

@@ -584,6 +584,11 @@ a second, even on a software renderer):
 4. **BRDF lookup table** (256², `brdf_lut.comp`): the rest of the specular integral, which
    depends only on the viewing angle and roughness, so it is made once at startup.
 
+The shaders don't write the cube maps themselves: each writes a plain array of six 2D images,
+which is then copied into the cube map. On at least one phone GPU (Adreno 618), the large
+levels of a cube map written by a compute shader read back as black, which made the sky and
+mirror-like reflections disappear.
+
 Panoramas are 32-bit float `.hdr` files. They are converted to 16-bit floats before upload
 because Vulkan doesn't guarantee filtering for 32-bit float images. The brightest pixel is
 taken to be the sun. With `--env`, the directional sun points there but is off by default,

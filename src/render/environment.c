@@ -24,6 +24,7 @@
 
 #define BAKER_MAX_VIEWS 32
 #define BAKER_MAX_PIPELINES 8
+#define BAKER_MAX_SCRATCH 4
 
 typedef struct Baker {
     Renderer* r;
@@ -37,6 +38,8 @@ typedef struct Baker {
     uint32_t view_count;
     Pipeline pipelines[BAKER_MAX_PIPELINES];
     uint32_t pipeline_count;
+    GpuImage scratch[BAKER_MAX_SCRATCH]; /* what the shaders write, before it's copied (see bake_cube) */
+    uint32_t scratch_count;
 } Baker;
 
 static void baker_begin(Baker* b, Renderer* r) {
@@ -75,6 +78,7 @@ static void baker_end(Baker* b) {
     gpu_immediate_submit(b->ctx, b->cmd); /* waits for the GPU */
     for (uint32_t i = 0; i < b->view_count; ++i) vkDestroyImageView(b->ctx->device, b->views[i], NULL);
     for (uint32_t i = 0; i < b->pipeline_count; ++i) pipeline_destroy(b->ctx, &b->pipelines[i]);
+    for (uint32_t i = 0; i < b->scratch_count; ++i) gpu_image_destroy(b->ctx, &b->scratch[i]);
     vkDestroyDescriptorPool(b->ctx->device, b->pool, NULL);
     vkDestroyDescriptorSetLayout(b->ctx->device, b->set_layout, NULL);
 }
@@ -110,7 +114,7 @@ static VkImageView baker_storage_view(Baker* b, const GpuImage* image, uint32_t 
 
 /* Runs `pipeline` over every texel of `output` (all layers): 8x8 groups.
  * `input_layout` is the layout `input` is in: GENERAL for our own maps (see
- * barrier_for_storage), SHADER_READ_ONLY_OPTIMAL for ordinary textures. */
+ * bake_cube_begin), SHADER_READ_ONLY_OPTIMAL for ordinary textures. */
 static void baker_dispatch(Baker* b, const Pipeline* pipeline, VkImageView input, VkImageLayout input_layout,
                            VkSampler sampler, const GpuImage* output, uint32_t output_mip, const void* push,
                            uint32_t push_size) {
@@ -149,28 +153,60 @@ static void baker_dispatch(Baker* b, const Pipeline* pipeline, VkImageView input
     vkCmdDispatch(b->cmd, (w + 7) / 8, (h + 7) / 8, output->layers);
 }
 
-/* Image about to be written by compute shaders (whole mip range). */
 /*
- * Every map baked here stays in VK_IMAGE_LAYOUT_GENERAL for its whole life:
- * written by compute shaders, blitted into its mips, then sampled. Vulkan
- * would allow switching to SHADER_READ_ONLY_OPTIMAL for sampling, which can
- * let a GPU read the image faster, but at least one phone driver (Adreno
- * 618, driver 512.502) then reads black from the large levels: the sky
- * vanished and mirror-like reflections went black. GENERAL works everywhere,
- * and these maps are small and read little, so it costs next to nothing.
- * (Bloom and SSAO, which never leave GENERAL, were fine on that phone.)
+ * Shaders never write the cube maps directly. Each bake writes a plain 2D
+ * array image (one layer per face), which is then copied into the cube map.
+ * Writing a cube map's layers from a compute shader is allowed, and works on
+ * desktops, but on at least one phone (Adreno 618, driver 512.502) the large
+ * levels written that way then sampled as black through the cube view: the
+ * sky vanished and mirror-like reflections went black, while the levels
+ * filled by copies (the blitted mips) were fine. Copies let the driver lay
+ * the data out however its cube maps need. It costs a temporary image and a
+ * copy, once, when the environment is baked.
+ *
+ * The maps also stay in VK_IMAGE_LAYOUT_GENERAL for their whole life (copied
+ * into, blitted into their mips, then sampled), the first thing tried against
+ * the black sky. Sampling from SHADER_READ_ONLY_OPTIMAL would be the usual
+ * choice; GENERAL costs next to nothing for maps this small and rarely read.
  */
-static void barrier_for_storage(VkCommandBuffer cmd, const GpuImage* image, uint32_t base_mip, uint32_t mip_count) {
-    gpu_image_barrier(cmd, image, base_mip, mip_count, 0, 0,
-                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+/* Starts `cube` (all its mips) as a copy destination, and returns a scratch
+ * image of the same size, mips and format for the shaders to write. */
+static const GpuImage* bake_cube_begin(Baker* b, const GpuImage* cube) {
+    if (b->scratch_count == BAKER_MAX_SCRATCH) FATAL("Too many bake scratch images");
+    GpuImage* scratch = &b->scratch[b->scratch_count++];
+    gpu_image_create_array(b->ctx, cube->extent, cube->mip_levels, cube->layers, cube->format,
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                           scratch);
+    gpu_image_barrier(b->cmd, scratch, 0, scratch->mip_levels, 0, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    gpu_image_barrier(b->cmd, cube, 0, cube->mip_levels, 0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    return scratch;
 }
 
-/* Compute writes done; image will be sampled by compute and fragment shaders
- * (still in GENERAL, see above). */
-static void barrier_storage_to_sampled(VkCommandBuffer cmd, const GpuImage* image) {
-    gpu_image_barrier(cmd, image, 0, image->mip_levels, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_SHADER_WRITE_BIT,
+/* Copies the first `mip_count` levels the shaders wrote into the cube. They
+ * are left as a copy's output: the caller's barrier says who reads them. */
+static void bake_cube_end(Baker* b, const GpuImage* scratch, const GpuImage* cube, uint32_t mip_count) {
+    gpu_image_barrier(b->cmd, scratch, 0, mip_count, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    VkImageCopy regions[16];
+    if (mip_count > ARRAY_COUNT(regions)) FATAL("Too many mips to copy");
+    for (uint32_t mip = 0; mip < mip_count; ++mip) {
+        uint32_t size = cube->extent.width >> mip;
+        VkImageSubresourceLayers layers = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, cube->layers};
+        regions[mip] = (VkImageCopy){.srcSubresource = layers,
+                                     .dstSubresource = layers,
+                                     .extent = {size ? size : 1, size ? size : 1, 1}};
+    }
+    vkCmdCopyImage(b->cmd, scratch->handle, VK_IMAGE_LAYOUT_GENERAL, cube->handle, VK_IMAGE_LAYOUT_GENERAL, mip_count,
+                   regions);
+}
+
+/* Copied, ready to be sampled by compute and fragment shaders. */
+static void barrier_copied_to_sampled(VkCommandBuffer cmd, const GpuImage* image) {
+    gpu_image_barrier(cmd, image, 0, image->mip_levels, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                       VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
 }
@@ -214,21 +250,14 @@ static void bake_environment(Baker* b, const Pipeline* source_pipeline, VkImageV
      *    pre-blurred versions of it. */
     uint32_t sky_mips = texture_format_can_mipmap(ctx, CUBE_FORMAT) ? mip_count_for(ENVIRONMENT_CUBE_SIZE) : 1;
     gpu_image_create_cube(ctx, ENVIRONMENT_CUBE_SIZE, sky_mips, CUBE_FORMAT,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                           &env->skybox);
-    barrier_for_storage(cmd, &env->skybox, 0, 1);
-    baker_dispatch(b, source_pipeline, input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, input_sampler, &env->skybox, 0,
+    const GpuImage* scratch = bake_cube_begin(b, &env->skybox);
+    baker_dispatch(b, source_pipeline, input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, input_sampler, scratch, 0,
                    push, push_size);
-    gpu_image_barrier(cmd, &env->skybox, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                      VK_IMAGE_LAYOUT_GENERAL);
-    if (sky_mips > 1) {
-        gpu_image_barrier(cmd, &env->skybox, 1, sky_mips - 1, 0, 0,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    }
+    bake_cube_end(b, scratch, &env->skybox, 1);
+    /* Mip 0 copied in; blit it down the chain, which also leaves every
+     * level ready for sampling. */
     texture_record_mip_chain_general(cmd, &env->skybox);
 
     float source_size = (float)ENVIRONMENT_CUBE_SIZE;
@@ -236,26 +265,27 @@ static void bake_environment(Baker* b, const Pipeline* source_pipeline, VkImageV
 
     /* 2. Diffuse irradiance. */
     gpu_image_create_cube(ctx, IRRADIANCE_CUBE_SIZE, 1, CUBE_FORMAT,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &env->irradiance);
-    barrier_for_storage(cmd, &env->irradiance, 0, 1);
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &env->irradiance);
+    scratch = bake_cube_begin(b, &env->irradiance);
     IrradiancePush ip = {IRRADIANCE_SAMPLES, source_size, source_max_lod};
     baker_dispatch(b, baker_pipeline(b, "irradiance", sizeof(ip)), env->skybox.view, VK_IMAGE_LAYOUT_GENERAL,
-                   cube_sampler, &env->irradiance,
-                   0, &ip, sizeof(ip));
-    barrier_storage_to_sampled(cmd, &env->irradiance);
+                   cube_sampler, scratch, 0, &ip, sizeof(ip));
+    bake_cube_end(b, scratch, &env->irradiance, 1);
+    barrier_copied_to_sampled(cmd, &env->irradiance);
 
     /* 3. Prefiltered reflections: mip m holds roughness m / (count - 1). */
     gpu_image_create_cube(ctx, PREFILTERED_CUBE_SIZE, PREFILTERED_MIP_COUNT, CUBE_FORMAT,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &env->prefiltered);
-    barrier_for_storage(cmd, &env->prefiltered, 0, PREFILTERED_MIP_COUNT);
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &env->prefiltered);
+    scratch = bake_cube_begin(b, &env->prefiltered);
     const Pipeline* prefilter = baker_pipeline(b, "prefilter", sizeof(PrefilterPush));
     for (uint32_t mip = 0; mip < PREFILTERED_MIP_COUNT; ++mip) {
         PrefilterPush pp = {(float)mip / (float)(PREFILTERED_MIP_COUNT - 1), PREFILTER_SAMPLES, source_size,
                             source_max_lod};
-        baker_dispatch(b, prefilter, env->skybox.view, VK_IMAGE_LAYOUT_GENERAL, cube_sampler, &env->prefiltered, mip,
-                       &pp, sizeof(pp));
+        baker_dispatch(b, prefilter, env->skybox.view, VK_IMAGE_LAYOUT_GENERAL, cube_sampler, scratch, mip, &pp,
+                       sizeof(pp));
     }
-    barrier_storage_to_sampled(cmd, &env->prefiltered);
+    bake_cube_end(b, scratch, &env->prefiltered, PREFILTERED_MIP_COUNT);
+    barrier_copied_to_sampled(cmd, &env->prefiltered);
 }
 
 void environment_create_sky(Renderer* r, Vec3 sun_direction, Environment* out) {
@@ -378,12 +408,17 @@ void environment_create_brdf_lut(Renderer* r, GpuImage* out) {
     /* RGBA16F rather than RG16F: it is a guaranteed storage-image format. */
     gpu_image_create(&r->ctx, (VkExtent2D){BRDF_LUT_SIZE, BRDF_LUT_SIZE}, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, out);
-    barrier_for_storage(b.cmd, out, 0, 1);
+    /* A plain 2D image: written by the shader and sampled directly, in
+     * GENERAL like the cube maps (2D storage images were fine on the phone). */
+    gpu_image_barrier(b.cmd, out, 0, 1, 0, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     uint32_t samples = BRDF_LUT_SAMPLES;
     VkSampler sampler = renderer_get_sampler(r, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT);
     baker_dispatch(&b, baker_pipeline(&b, "brdf_lut", sizeof(samples)), r->white_texture.image.view,
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, sampler, out, 0,
                    &samples, sizeof(samples));
-    barrier_storage_to_sampled(b.cmd, out);
+    gpu_image_barrier(b.cmd, out, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                      VK_IMAGE_LAYOUT_GENERAL);
     baker_end(&b);
 }

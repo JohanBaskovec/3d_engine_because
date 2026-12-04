@@ -3,6 +3,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef __ANDROID__
+#include <android/asset_manager.h>
+
+static AAssetManager* g_assets;
+
+void file_set_asset_manager(AAssetManager* manager) { g_assets = manager; }
+
+void* file_read_all(const char* path, size_t* out_size) {
+    if (!g_assets) return NULL;
+    AAsset* asset = AAssetManager_open(g_assets, path, AASSET_MODE_BUFFER);
+    if (!asset) return NULL;
+    off_t size = AAsset_getLength(asset);
+    void* data = malloc(size > 0 ? (size_t)size : 1);
+    if (!data || AAsset_read(asset, data, (size_t)size) != size) {
+        free(data);
+        AAsset_close(asset);
+        return NULL;
+    }
+    AAsset_close(asset);
+    *out_size = (size_t)size;
+    return data;
+}
+#else
 void* file_read_all(const char* path, size_t* out_size) {
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
@@ -23,3 +46,4 @@ void* file_read_all(const char* path, size_t* out_size) {
     *out_size = (size_t)size;
     return data;
 }
+#endif

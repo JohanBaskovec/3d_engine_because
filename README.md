@@ -32,6 +32,8 @@ Current state:
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass, and
   coloured lights (try `--night`)
+- Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; GitHub Actions
+  builds the APK on every push and publishes it as a release for `v*` tags
 
 ## Building
 
@@ -144,16 +146,113 @@ exposure's correction in stops (EV; +1 is twice as bright).
 | N                      | Cross-fade to the next animation (animated models) |
 | Esc                    | Quit                        |
 
+## Android
+
+The same engine runs on Android as a `NativeActivity`: there's no Java or Kotlin, Android's own
+activity loads `libengine.so` and runs the C code. It needs Vulkan 1.1 (Android 9 or newer, and a
+64-bit ARM phone). Without a model it shows the demo scene.
+
+### Getting the APK onto a phone
+
+Every push builds the APK on GitHub Actions (`.github/workflows/build.yml`): it's under
+*Artifacts* on the run's page (zipped). Pushing a tag that starts with `v` also publishes it
+as a release, which is easiest to open from the phone:
+
+```bash
+git tag v0.1
+```
+
+```bash
+git push origin v0.1
+```
+
+On the phone, open the release page, download the `.apk` and open it (Android asks to allow
+installing apps from the browser the first time). Or, with the phone plugged in and USB
+debugging on, `adb install -r engine-v0.1.apk`.
+
+To build it yourself you need the Android SDK (Android Studio installs it) with the NDK
+30.0.16248370 and CMake 4.1.2, and JDK 17 or newer:
+
+```bash
+cd android
+./gradlew assembleRelease     # app/build/outputs/apk/release/app-release.apk
+./gradlew installDebug        # build and install on the plugged-in phone
+```
+
+Gradle compiles the shaders with the NDK's `glslc` into the APK's `assets/shaders/`, and builds
+`libengine.so` from the top-level `CMakeLists.txt`. Opening `android/` in Android Studio works
+too.
+
+### Signing
+
+Android only installs an update over an app signed with the same key. Without one of your own,
+APKs are signed with a debug key that differs from machine to machine (and from one CI run to
+the next), so you'd have to uninstall before each new version. To sign every CI build with
+your key, create one once (keep the file and passwords safe, and out of git):
+
+```bash
+keytool -genkeypair -keystore engine.keystore -alias engine -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Then add it as repository secrets (Settings → Secrets and variables → Actions), here with the
+GitHub CLI:
+
+```bash
+base64 -w0 engine.keystore | gh secret set ENGINE_KEYSTORE_BASE64
+```
+
+```bash
+gh secret set ENGINE_KEYSTORE_PASSWORD
+```
+
+```bash
+gh secret set ENGINE_KEY_ALIAS --body engine
+```
+
+```bash
+gh secret set ENGINE_KEY_PASSWORD
+```
+
+Locally, set `ENGINE_KEYSTORE` (the file's path) and the last three as environment variables
+before running Gradle.
+
+### Touch controls
+
+Hold the phone sideways.
+
+| Touch                      | Action                                         |
+|----------------------------|------------------------------------------------|
+| Left half: slide a finger  | Move, like a joystick centred where the finger came down (slide less to go slower) |
+| Right half: drag           | Look around                                    |
+| Right half: quick tap      | Cross-fade to the next animation               |
+
+The camera flies where it looks: look up and push forward to climb.
+
+### Logs
+
+The engine logs to logcat with the tag `engine`, including the status line (fps, primitives,
+lights, exposure) every five seconds:
+
+```bash
+adb logcat -s engine
+```
+
 ## Layout
 
 ```
-shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/
-src/main.c          The "game": command line, demo scene or model, main loop
-src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O
+shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/ (by Gradle on Android)
+src/app.c           The "game", shared by every platform: demo scene or model, animation, a frame
+src/main.c          Desktop entry point: command line and main loop
+src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O (from the APK on Android)
 src/math/vmath.h    Header-only vectors, matrices and quaternions
-src/platform/       Window, keyboard and mouse input (GLFW)
+src/platform/
+  window.h          What the engine needs from a platform: a surface, its size, time, Controls
+  window_glfw       Desktop: GLFW window, keyboard and mouse
+  window_android    Android: the activity's window and touch controls
+  android_main      Android entry point: the activity lifecycle and main loop
 src/scene/
-  fly_camera        Free-flying camera controller
+  fly_camera        Free-flying camera controller, driven by Controls
+  demo_scene        The built-in demo scene
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
@@ -175,6 +274,8 @@ src/render/
 tests/              Unit tests (CTest)
 third_party/        cgltf and stb_image (single-header libraries)
 tools/              Helper scripts
+android/            Gradle project for the APK (manifest, icon, shader compilation)
+.github/workflows/  CI: desktop builds and tests, the APK and its releases
 ```
 
 ## How models work
@@ -306,6 +407,51 @@ The stages are the pipeline's steps (vertex input, vertex shader, fragment tests
 shader, colour output, compute, transfer, host...); being precise about them lets the GPU
 overlap as much as possible. A stage of 0 in the helpers means "nothing": no earlier work to
 wait for, or no later work that waits.
+
+## How Android works
+
+**The activity lifecycle.** A desktop window lives as long as the program; an Android window
+doesn't. `android_native_app_glue` (from the NDK) runs `android_main` on its own thread and turns
+the activity's callbacks into commands (`android_main.c`). The app starts without a window,
+gets one (`APP_CMD_INIT_WINDOW`) and loses it whenever it leaves the screen: home button, another
+app, screen off (`APP_CMD_TERM_WINDOW`). The Vulkan surface is made from that window, so it must
+be destroyed before the window goes. The renderer then drops the surface and its swapchain
+(`renderer_release_surface`) but keeps everything else (device, textures, pipelines, the
+scene), and makes a new surface when a window comes back (`renderer_attach_surface`). While
+there's no window, or the app doesn't have focus, the loop sleeps until the next event
+instead of drawing.
+
+**Pre-rotation.** A phone's screen has one natural orientation, usually portrait. When the
+phone is held sideways, something has to turn the image a quarter turn. On desktop GPUs nobody
+asks; on phones, if the app doesn't, the display hardware or the compositor does it with an
+extra copy of every frame, which costs time and battery. Vulkan tells the app about it: the
+surface's `currentTransform` says how the screen is turned, the swapchain is created in the
+screen's natural orientation (width and height swapped for 90° and 270°) with that
+transform as `preTransform`, and the app draws its image already turned
+(`swapchain.c`). The turn goes into the matrix every vertex goes through, as one more
+rotation in clip space after the projection:
+
+```
+view_proj = R(θ) · projection · view       (R rotates x, y by θ in clip space)
+```
+
+The aspect ratio used for the projection is the screen's as the user sees it, not the
+image's. Everything that only draws triangles turns with it. The few shaders that go from
+a pixel back to the camera's space (rebuilding a position from depth, the skybox's view rays,
+SSAO projecting its samples) undo the turn first, with `image_to_camera_ndc` and
+`camera_to_image_ndc` in `scene.glsl`; `SceneData.proj` stays unrotated for them. Full-screen
+passes that only look at neighbouring pixels (bloom, tone mapping, FXAA) don't care.
+
+**Files.** Models, shaders and environments live inside the APK, not on a file system:
+`file_read` reads them through Android's `AAssetManager` (`file.c`), and the shader directory
+is just `shaders`.
+
+**Input.** The platform layer turns whatever it has (keys and a mouse, or fingers) into one
+`Controls` struct (`window.h`): how far to move along each axis (-1 to 1, so a half-pushed
+stick moves at half speed), how much to turn, and a few buttons. The camera and the app only
+see `Controls`. On a phone the left half of the screen is a virtual joystick centred wherever
+the finger lands, and the right half turns the camera by the distance dragged
+(`window_android.c`).
 
 ## How shading works
 
@@ -569,6 +715,8 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 - Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
 - Lens effects on top of bloom: lens dirt, flares
 - Hot-reloading of shaders
-- An Android build (the engine already sticks to Vulkan 1.1 for it)
+- A mobile quality preset: lower resolution rendering, fewer shadow cascades, cheaper AO
+- Loading a model on Android (from the APK's assets, or a file the user picks)
+- Gyroscope look on phones, and gamepad support on both platforms
 - Subpasses for tile-based mobile GPUs: e.g. the lighting pass reading the prepass's results
   straight from on-chip memory instead of storing and reloading them

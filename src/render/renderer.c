@@ -255,6 +255,7 @@ static void destroy_targets(Renderer* r) {
 /* Render passes and the pipelines built against them. They depend on the
  * attachment formats only, so they survive resizes. */
 static void create_pipelines(Renderer* r) {
+    r->pipelines_format = r->swapchain.format;
     VkFormat depth_format = r->swapchain.depth.format;
     /* Prepass: both targets start from scratch and are kept for SSAO and
      * the lighting pass. */
@@ -368,6 +369,7 @@ VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSampl
 }
 
 static void recreate_swapchain(Renderer* r) {
+    if (!r->ctx.surface) return; /* Android, in the background */
     uint32_t w, h;
     window_framebuffer_size(r->window, &w, &h);
     if (w == 0 || h == 0) return; /* minimised: try again later */
@@ -379,7 +381,7 @@ static void recreate_swapchain(Renderer* r) {
     r->window->resized = false;
     destroy_targets(r);
     /* The render passes the new framebuffers are made for come first. */
-    if (r->swapchain.format != old.format) {
+    if (r->swapchain.format != r->pipelines_format) {
         destroy_pipelines(r);
         create_pipelines(r);
     }
@@ -408,6 +410,21 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     r->fxaa = true;
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
+}
+
+void renderer_release_surface(Renderer* r) {
+    vkDeviceWaitIdle(r->ctx.device);
+    /* The screen-sized targets stay until the next swapchain replaces them;
+     * only what refers to the window has to go now. */
+    swapchain_destroy(&r->swapchain, &r->ctx);
+    gpu_context_destroy_surface(&r->ctx);
+    LOG_INFO("Surface released");
+}
+
+void renderer_attach_surface(Renderer* r) {
+    gpu_context_create_surface(&r->ctx, r->window);
+    r->window->resized = true; /* builds the swapchain at the next frame */
+    LOG_INFO("Surface attached");
 }
 
 void renderer_shutdown(Renderer* r) {
@@ -470,9 +487,27 @@ bool renderer_load_environment(Renderer* r, const char* hdr_path) {
     return true;
 }
 
+/* Whether the images are drawn rotated a quarter turn (see swapchain.h). */
+static bool quarter_turned(const Renderer* r) {
+    return (r->swapchain.transform &
+            (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) != 0;
+}
+
 float renderer_aspect_ratio(const Renderer* r) {
+    /* As the user sees it, not as the images are stored. */
     VkExtent2D e = r->swapchain.extent;
+    if (quarter_turned(r)) e = (VkExtent2D){e.height, e.width};
     return e.height ? (float)e.width / (float)e.height : 1.0f;
+}
+
+/* cos and sin of the rotation drawn into the images, exactly. */
+static Vec2 pre_rotation(const Renderer* r) {
+    switch (r->swapchain.transform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: return (Vec2){0.0f, 1.0f};
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: return (Vec2){-1.0f, 0.0f};
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: return (Vec2){0.0f, -1.0f};
+        default: return (Vec2){1.0f, 0.0f};
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -494,6 +529,19 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
     s.view = mat4_look_at(camera->position, camera->target, camera->up);
     s.proj = mat4_perspective(camera->fov_y_radians, aspect, camera->near_z, camera->far_z);
     s.view_proj = mat4_mul(s.proj, s.view);
+    /* Pre-rotation: turn the image in clip space, after the projection. Only
+     * vertex positions use view_proj; shaders working in screen space convert
+     * with image_to_camera_ndc (scene.glsl). */
+    Vec2 cs = pre_rotation(r);
+    if (cs.x != 1.0f) {
+        Mat4 rotate = mat4_identity();
+        MAT4_AT(rotate, 0, 0) = cs.x;
+        MAT4_AT(rotate, 0, 1) = -cs.y;
+        MAT4_AT(rotate, 1, 0) = cs.y;
+        MAT4_AT(rotate, 1, 1) = cs.x;
+        s.view_proj = mat4_mul(rotate, s.view_proj);
+    }
+    s.pre_rotation = vec4(cs.x, cs.y, 0.0f, 0.0f);
     s.camera_position = vec4_from_vec3(camera->position, 0.0f);
     s.sun_direction = vec4_from_vec3(vec3_normalize(lighting->sun_direction), 0.0f);
     s.sun_color = vec4_from_vec3(vec3_scale(lighting->sun_color, lighting->sun_intensity), 0.0f);
@@ -516,7 +564,9 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
 bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lighting) {
     GpuContext* ctx = &r->ctx;
 
+    if (!r->ctx.surface) return false;
     if (r->window->resized) recreate_swapchain(r);
+    if (!r->swapchain.handle) return false;
     uint32_t w, h;
     window_framebuffer_size(r->window, &w, &h);
     if (w == 0 || h == 0) return false;

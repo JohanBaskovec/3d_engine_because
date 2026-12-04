@@ -51,9 +51,28 @@ void swapchain_create(Swapchain* sc, GpuContext* ctx, const Window* window, VkSw
     VkSurfaceFormatKHR surface_format = choose_surface_format(ctx);
     sc->format = surface_format.format;
 
+    /* Pre-rotation. Phones report the screen's rotation relative to its
+     * natural orientation (a portrait phone held sideways: 90 or 270
+     * degrees). Either the compositor rotates every frame we present, which
+     * costs GPU time and power, or we draw the frame already rotated and say
+     * so with preTransform. We do the latter: the images keep the natural
+     * orientation and the renderer rotates its projection (see
+     * build_scene_data). Desktops report IDENTITY, so nothing changes there.
+     * Mirrored transforms aren't handled: leave those to the compositor. */
+    VkSurfaceTransformFlagsKHR rotations = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR |
+                                              VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                              VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR |
+                                              VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    sc->transform = (caps.currentTransform & rotations) ? caps.currentTransform : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    if (!(caps.supportedTransforms & sc->transform)) sc->transform = caps.currentTransform;
+
     /* currentExtent is 0xFFFFFFFF when the window manager lets us pick. */
     if (caps.currentExtent.width != UINT32_MAX) {
         sc->extent = caps.currentExtent;
+        /* It is given in the current orientation; the images want the natural one. */
+        if (sc->transform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
+            sc->extent = (VkExtent2D){caps.currentExtent.height, caps.currentExtent.width};
+        }
     } else {
         uint32_t w, h;
         window_framebuffer_size(window, &w, &h);
@@ -85,7 +104,7 @@ void swapchain_create(Swapchain* sc, GpuContext* ctx, const Window* window, VkSw
         .imageSharingMode = shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = shared ? 2u : 0u,
         .pQueueFamilyIndices = shared ? families : NULL,
-        .preTransform = caps.currentTransform,
+        .preTransform = sc->transform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = choose_present_mode(ctx),
         .clipped = VK_TRUE,

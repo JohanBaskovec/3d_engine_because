@@ -14,6 +14,7 @@ void main() {
     // Undo the projection to get the view-space ray (the camera looks down -Z),
     // then rotate it into world space with the inverse (= transpose) of the
     // view rotation.
-    vec3 view_ray = vec3(pos.x / scene.proj[0][0], pos.y / scene.proj[1][1], -1.0);
+    vec2 ndc = image_to_camera_ndc(pos);
+    vec3 view_ray = vec3(ndc.x / scene.proj[0][0], ndc.y / scene.proj[1][1], -1.0);
     v_direction = transpose(mat3(scene.view)) * view_ray;
 }

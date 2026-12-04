@@ -15,6 +15,7 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 shadow;               // x: 1 = on, y: 1 / map size, z: cascade blend band, w: 1 = tint cascades
     vec4 ao;                   // x: radius (world units), y: power, z: 1 = on
     vec4 light_info;           // x: number of lights in light_buffer
+    vec4 pre_rotation;         // xy: cos, sin of the screen rotation (phones; see below)
 } scene;
 
 // Image-based lighting, baked from the environment (see environment.c).
@@ -35,10 +36,24 @@ struct Light {
 };
 layout(set = 0, binding = 7) readonly buffer LightBuffer { Light lights[]; } light_buffer;
 
+// Pre-rotation: on a phone held sideways, the image is drawn rotated to match
+// the screen's natural orientation (see swapchain.c). view_proj includes that
+// rotation, scene.proj doesn't. These convert between positions on the image
+// (normalised device coordinates, -1..1) and the camera's own, unrotated ones.
+// On desktops the rotation is 0 and they change nothing.
+vec2 image_to_camera_ndc(vec2 ndc) {
+    vec2 cs = scene.pre_rotation.xy;
+    return vec2(cs.x * ndc.x + cs.y * ndc.y, cs.x * ndc.y - cs.y * ndc.x);
+}
+vec2 camera_to_image_ndc(vec2 ndc) {
+    vec2 cs = scene.pre_rotation.xy;
+    return vec2(cs.x * ndc.x - cs.y * ndc.y, cs.y * ndc.x + cs.x * ndc.y);
+}
+
 // View-space position of the pixel at `uv` (0..1) whose depth buffer value is
 // `depth`, by undoing scene.proj (see mat4_perspective).
 vec3 view_position_from_depth(vec2 uv, float depth) {
     float z = -scene.proj[3][2] / (depth + scene.proj[2][2]);
-    vec2 ndc = uv * 2.0 - 1.0;
+    vec2 ndc = image_to_camera_ndc(uv * 2.0 - 1.0);
     return vec3(ndc * -z / vec2(scene.proj[0][0], scene.proj[1][1]), z);
 }

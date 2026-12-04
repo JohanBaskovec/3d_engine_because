@@ -4,6 +4,38 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef __ANDROID__
+/* Apps have no terminal on Android: messages go to the system log, read with
+ * `adb logcat -s engine`. */
+#include <android/log.h>
+#define ANDROID_TAG "engine"
+
+static int android_priority(LogLevel level) {
+    switch (level) {
+        case LOG_LEVEL_INFO: return ANDROID_LOG_INFO;
+        case LOG_LEVEL_WARN: return ANDROID_LOG_WARN;
+        case LOG_LEVEL_ERROR: return ANDROID_LOG_ERROR;
+    }
+    return ANDROID_LOG_INFO;
+}
+
+void log_message(LogLevel level, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    __android_log_vprint(android_priority(level), ANDROID_TAG, fmt, args);
+    va_end(args);
+}
+
+void engine_fatal(const char* file, int line, const char* fmt, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+    __android_log_print(ANDROID_LOG_FATAL, ANDROID_TAG, "%s:%d: %s", file, line, message);
+    exit(EXIT_FAILURE);
+}
+#else
 static const char* level_prefix(LogLevel level) {
     switch (level) {
         case LOG_LEVEL_INFO: return "[info] ";
@@ -34,6 +66,7 @@ void engine_fatal(const char* file, int line, const char* fmt, ...) {
     fflush(stderr);
     exit(EXIT_FAILURE);
 }
+#endif
 
 const char* vk_result_string(VkResult result) {
     switch (result) {

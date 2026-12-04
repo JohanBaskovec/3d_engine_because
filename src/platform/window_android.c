@@ -1,0 +1,171 @@
+/* The platform layer on Android: the activity's native window, and touch
+ * controls. android_main.c runs the app and feeds events in here. */
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include "platform/window_android.h"
+
+#include <android/input.h>
+#include <android/native_window.h>
+#include <math.h>
+#include <time.h>
+
+/*
+ * Touch controls, for a phone held sideways:
+ *
+ *   left half   a virtual joystick: put a finger down anywhere and slide it
+ *               away from that spot to move (forward, back, sideways), more
+ *               slowly for small slides
+ *   right half  drag to look around
+ *   quick tap   (right half) next animation
+ *
+ * The camera flies where it looks, so look up and push forward to climb.
+ */
+#define STICK_RADIUS 0.12f            /* finger travel for full speed, as a fraction of the screen height */
+#define LOOK_RADIANS_PER_WIDTH 3.0f   /* turning for a drag across the whole screen width */
+#define TAP_SECONDS 0.25              /* longer than this is a press, not a tap */
+#define TAP_SLOP 0.02f                /* finger travel still counted as a tap, as a fraction of the height */
+
+static ANativeWindow* native_of(const Window* window) { return (ANativeWindow*)window->native; }
+
+void window_android_set_native(Window* window, ANativeWindow* native) {
+    window->native = native;
+    window->input = (PlatformInput){0}; /* fingers down before the switch don't count */
+    window->resized = true;
+}
+
+void window_framebuffer_size(const Window* window, uint32_t* width, uint32_t* height) {
+    ANativeWindow* native = native_of(window);
+    int32_t w = native ? ANativeWindow_getWidth(native) : 0;
+    int32_t h = native ? ANativeWindow_getHeight(native) : 0;
+    *width = (uint32_t)(w > 0 ? w : 0);
+    *height = (uint32_t)(h > 0 ? h : 0);
+}
+
+double window_time(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+const char* const* window_vulkan_extensions(uint32_t* count) {
+    static const char* const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+    *count = 2;
+    return extensions;
+}
+
+VkResult window_create_surface(const Window* window, VkInstance instance, VkSurfaceKHR* out) {
+    VkAndroidSurfaceCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+        .window = native_of(window),
+    };
+    return vkCreateAndroidSurfaceKHR(instance, &info, NULL, out);
+}
+
+/* The screen size touches are measured against (the window is the whole screen). */
+static void screen_size(const Window* window, float* width, float* height) {
+    uint32_t w, h;
+    window_framebuffer_size(window, &w, &h);
+    *width = w ? (float)w : 1.0f;
+    *height = h ? (float)h : 1.0f;
+}
+
+static void touch_down(Window* window, int32_t id, float x, float y) {
+    PlatformInput* in = &window->input;
+    float width, height;
+    screen_size(window, &width, &height);
+    TouchPointer* p = x < 0.5f * width ? &in->move_stick : &in->look_drag;
+    if (p->active) return; /* that half already has a finger: ignore the extra one */
+    *p = (TouchPointer){.active = true, .id = id, .start_x = x, .start_y = y, .x = x, .y = y,
+                        .down_time = window_time()};
+}
+
+static void touch_move(Window* window, int32_t id, float x, float y) {
+    PlatformInput* in = &window->input;
+    float width, height;
+    screen_size(window, &width, &height);
+    TouchPointer* pointers[2] = {&in->move_stick, &in->look_drag};
+    for (int i = 0; i < 2; ++i) {
+        TouchPointer* p = pointers[i];
+        if (!p->active || p->id != id) continue;
+        if (p == &in->look_drag) {
+            in->look_dx += x - p->x;
+            in->look_dy += y - p->y;
+        }
+        p->x = x;
+        p->y = y;
+        if (hypotf(x - p->start_x, y - p->start_y) > TAP_SLOP * height) p->moved = true;
+    }
+}
+
+static void touch_up(Window* window, int32_t id) {
+    PlatformInput* in = &window->input;
+    if (in->move_stick.active && in->move_stick.id == id) in->move_stick.active = false;
+    if (in->look_drag.active && in->look_drag.id == id) {
+        TouchPointer* p = &in->look_drag;
+        if (!p->moved && window_time() - p->down_time < TAP_SECONDS) in->tapped = true;
+        p->active = false;
+    }
+}
+
+bool window_android_handle_input(Window* window, const AInputEvent* event) {
+    if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return false;
+    int32_t action = AMotionEvent_getAction(event);
+    int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
+    size_t index =
+        (size_t)((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+
+    switch (kind) {
+        case AMOTION_EVENT_ACTION_DOWN:
+        case AMOTION_EVENT_ACTION_POINTER_DOWN:
+            touch_down(window, AMotionEvent_getPointerId(event, index), AMotionEvent_getX(event, index),
+                       AMotionEvent_getY(event, index));
+            break;
+        case AMOTION_EVENT_ACTION_MOVE:
+            /* One event carries every finger that is down. */
+            for (size_t i = 0; i < AMotionEvent_getPointerCount(event); ++i) {
+                touch_move(window, AMotionEvent_getPointerId(event, i), AMotionEvent_getX(event, i),
+                           AMotionEvent_getY(event, i));
+            }
+            break;
+        case AMOTION_EVENT_ACTION_UP:
+        case AMOTION_EVENT_ACTION_POINTER_UP:
+            touch_up(window, AMotionEvent_getPointerId(event, index));
+            break;
+        case AMOTION_EVENT_ACTION_CANCEL:
+            window->input.move_stick.active = false;
+            window->input.look_drag.active = false;
+            break;
+        default: break;
+    }
+    return true;
+}
+
+void window_read_controls(Window* window, Controls* out) {
+    PlatformInput* in = &window->input;
+    float width, height;
+    screen_size(window, &width, &height);
+    *out = (Controls){0};
+
+    const TouchPointer* stick = &in->move_stick;
+    if (stick->active) {
+        /* Offset from where the finger came down, as a fraction of full tilt. */
+        float radius = STICK_RADIUS * height;
+        float dx = (stick->x - stick->start_x) / radius;
+        float dy = (stick->y - stick->start_y) / radius;
+        float length = hypotf(dx, dy);
+        if (length > 1.0f) {
+            dx /= length;
+            dy /= length;
+        }
+        out->move_right = dx;
+        out->move_forward = -dy; /* screen y grows downwards: sliding up moves forward */
+    }
+
+    float radians_per_pixel = LOOK_RADIANS_PER_WIDTH / width;
+    out->look_yaw = in->look_dx * radians_per_pixel;
+    out->look_pitch = -in->look_dy * radians_per_pixel;
+    out->next_animation = in->tapped;
+
+    in->look_dx = 0.0f;
+    in->look_dy = 0.0f;
+    in->tapped = false;
+}

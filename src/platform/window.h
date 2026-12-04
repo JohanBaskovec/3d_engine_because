@@ -3,39 +3,82 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <vulkan/vulkan.h>
 
-#define GLFW_INCLUDE_VULKAN
-#include <GLFW/glfw3.h>
+/*
+ * The platform layer: the window Vulkan draws into, a clock, and the
+ * player's controls. window_glfw.c implements it on desktops (GLFW: Linux,
+ * Windows, macOS), window_android.c on Android. Everything else in the
+ * engine only uses this header.
+ */
 
-/* Per-frame mouse input, accumulated from GLFW callbacks. */
-typedef struct MouseInput {
-    double x, y;          /* cursor position in screen coordinates */
-    double dx, dy;        /* movement since the last window_poll_events */
-    double scroll_dy;     /* wheel movement since the last window_poll_events */
-    bool has_position;    /* false until the first cursor event (avoids a jump) */
-    bool captured;        /* cursor hidden and locked to the window */
-} MouseInput;
+/* What the player asks for this frame, whatever the input device: keyboard
+ * and mouse on desktops, touch sticks on phones. */
+typedef struct Controls {
+    float move_right, move_up, move_forward; /* -1..1 each; touch gives in-between values */
+    float look_yaw, look_pitch;              /* radians to turn this frame (+ = right, up) */
+    float speed_steps;                       /* change of movement speed, in 20% steps */
+    bool fast;                               /* move 4x faster */
+    bool next_animation;                     /* pressed this frame */
+    bool quit;
+} Controls;
+
+#ifdef __ANDROID__
+/* One finger on the screen, tracked from the moment it touched down. */
+typedef struct TouchPointer {
+    bool active;
+    int32_t id;              /* the pointer id Android gives it */
+    float start_x, start_y;  /* where it touched down, in pixels */
+    float x, y;              /* where it is now */
+    double down_time;        /* window_time() when it touched down */
+    bool moved;              /* went farther than a tap allows */
+} TouchPointer;
+
+typedef struct PlatformInput {
+    TouchPointer move_stick; /* left half of the screen: a virtual joystick */
+    TouchPointer look_drag;  /* right half: drag to look around */
+    float look_dx, look_dy;  /* drag since the last window_read_controls, in pixels */
+    bool tapped;             /* a quick tap since the last window_read_controls */
+} PlatformInput;
+#else
+typedef struct PlatformInput {
+    double mouse_x, mouse_y;   /* cursor position in screen coordinates */
+    double mouse_dx, mouse_dy; /* movement since the last window_poll_events */
+    double scroll_dy;          /* wheel movement since the last window_poll_events */
+    bool has_mouse_position;   /* false until the first cursor event (avoids a jump) */
+    bool mouse_captured;       /* cursor hidden and locked to the window */
+    bool next_key_was_down;    /* for turning the N key into a single press */
+} PlatformInput;
+#endif
 
 typedef struct Window {
-    GLFWwindow* handle;
-    bool resized; /* set when the framebuffer size changes; cleared by the renderer */
-    MouseInput mouse;
+    /* GLFWwindow*, or ANativeWindow* (NULL while Android has taken it away,
+     * for example while the app is in the background). */
+    void* native;
+    bool resized; /* set when the drawable size changes; cleared by the renderer */
+    PlatformInput input;
 } Window;
 
+/* Fills `out` from this frame's input and resets the per-frame deltas. */
+void window_read_controls(Window* window, Controls* out);
+/* The drawable size in pixels (0 x 0 while minimised or without a surface). */
+void window_framebuffer_size(const Window* window, uint32_t* width, uint32_t* height);
+/* Seconds since some fixed point in the past. */
+double window_time(void);
+
+/* The instance extensions Vulkan needs to draw into this platform's windows. */
+const char* const* window_vulkan_extensions(uint32_t* count);
+VkResult window_create_surface(const Window* window, VkInstance instance, VkSurfaceKHR* out);
+
+#ifndef __ANDROID__
+/* Desktop only: a real window with a title bar, opened and closed by the program. */
 void window_init(Window* window, const char* title, int width, int height);
 void window_shutdown(Window* window);
-
 bool window_should_close(const Window* window);
 /* Resets per-frame input deltas, then processes pending events. */
 void window_poll_events(Window* window);
 void window_wait_events(void);
-void window_framebuffer_size(const Window* window, uint32_t* width, uint32_t* height);
-double window_time(void);
 void window_set_title(Window* window, const char* title);
-
-bool window_key_down(const Window* window, int glfw_key);
-bool window_mouse_button_down(const Window* window, int glfw_button);
-/* Hide the cursor and report unbounded relative motion (for mouse-look). */
-void window_capture_mouse(Window* window, bool capture);
+#endif
 
 #endif

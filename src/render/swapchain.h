@@ -7,7 +7,12 @@
 typedef struct Swapchain {
     VkSwapchainKHR handle;
     VkFormat format;
+    /* The images' size. With a rotated display (see transform) this is the
+     * display's natural orientation, not what the user sees. */
     VkExtent2D extent;
+    /* How the presentation engine would have to rotate our images to show
+     * them upright: anything but IDENTITY means we draw them pre-rotated. */
+    VkSurfaceTransformFlagBitsKHR transform;
 
     uint32_t image_count;
     VkImage* images;

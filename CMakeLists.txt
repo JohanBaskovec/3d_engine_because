@@ -10,6 +10,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
 
+# Android builds come from Gradle (android/), which runs this file with the
+# NDK's toolchain for each ABI. They make libengine.so for a NativeActivity
+# instead of an executable, and Gradle compiles the shaders into the APK.
+if(NOT ANDROID)
 find_package(Vulkan REQUIRED)
 find_package(glfw3 3.3 QUIET)
 if(NOT glfw3_FOUND)
@@ -54,9 +58,10 @@ foreach(SHADER ${SHADER_SOURCES})
     list(APPEND SPIRV_OUTPUTS ${SPIRV})
 endforeach()
 add_custom_target(shaders DEPENDS ${SPIRV_OUTPUTS})
+endif()
 
 # ---------------------------------------------------------------------------
-# Engine executable
+# Engine: an executable on desktops, a shared library on Android
 # ---------------------------------------------------------------------------
 # Vendored single-header libraries, built without our warning flags.
 add_library(third_party STATIC third_party/third_party.c)
@@ -65,11 +70,11 @@ if(UNIX)
     target_link_libraries(third_party PUBLIC m)
 endif()
 
-add_executable(engine
-    src/main.c
+set(ENGINE_SOURCES
+    src/app.c
     src/core/log.c
     src/core/file.c
-    src/platform/window.c
+    src/scene/demo_scene.c
     src/scene/fly_camera.c
     src/render/gpu_context.c
     src/render/gpu_resources.c
@@ -88,14 +93,29 @@ add_executable(engine
     src/render/animation.c
     src/render/renderer.c
 )
-add_dependencies(engine shaders)
 
-target_include_directories(engine PRIVATE src)
-target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw third_party)
-if(UNIX)
-    target_link_libraries(engine PRIVATE m)
+if(ANDROID)
+    # The NDK's glue between NativeActivity's callbacks and android_main.
+    set(GLUE_DIR ${ANDROID_NDK}/sources/android/native_app_glue)
+    add_library(native_app_glue STATIC ${GLUE_DIR}/android_native_app_glue.c)
+    target_include_directories(native_app_glue SYSTEM PUBLIC ${GLUE_DIR})
+
+    add_library(engine SHARED src/platform/android_main.c src/platform/window_android.c ${ENGINE_SOURCES})
+    target_link_libraries(engine PRIVATE native_app_glue third_party vulkan android log m)
+    # Nothing in our code calls the activity's entry point, so tell the linker to keep it.
+    target_link_options(engine PRIVATE "-uANativeActivity_onCreate")
+    # Shaders are packed into the APK's assets/shaders (see android/app/build.gradle.kts).
+    target_compile_definitions(engine PRIVATE SHADER_DIR="shaders")
+else()
+    add_executable(engine src/main.c src/platform/window_glfw.c ${ENGINE_SOURCES})
+    add_dependencies(engine shaders)
+    target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw third_party)
+    if(UNIX)
+        target_link_libraries(engine PRIVATE m)
+    endif()
+    target_compile_definitions(engine PRIVATE SHADER_DIR="${SHADER_OUT_DIR}")
 endif()
-target_compile_definitions(engine PRIVATE SHADER_DIR="${SHADER_OUT_DIR}")
+target_include_directories(engine PRIVATE src)
 
 if(MSVC)
     target_compile_options(engine PRIVATE /W4)
@@ -105,12 +125,12 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Tests (CPU only): ctest --test-dir build
+if(NOT ANDROID)
 enable_testing()
 add_executable(animation_test tests/animation_test.c src/render/animation.c src/core/log.c)
 target_include_directories(animation_test PRIVATE src)
-# Headers only (model.h pulls in Vulkan and GLFW types); nothing is called.
-target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>
-                                                  $<TARGET_PROPERTY:glfw,INTERFACE_INCLUDE_DIRECTORIES>)
+# Headers only (model.h pulls in Vulkan types); nothing is called.
+target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)
 if(UNIX)
     target_link_libraries(animation_test PRIVATE m)
 endif()
@@ -118,3 +138,4 @@ if(NOT MSVC)
     target_compile_options(animation_test PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wno-unused-parameter)
 endif()
 add_test(NAME animation COMMAND animation_test)
+endif()

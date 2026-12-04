@@ -15,6 +15,9 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
 
 - Keep every build free of warnings, with GCC and Clang (`-Wall -Wextra -Wpedantic -Wshadow`).
 - Shaders are found by a glob: after adding one, re-run the `cmake -S . -B build` configure step.
+- Android: `cd android && ANDROID_HOME=... ./gradlew assembleRelease lintRelease` (needs the
+  NDK and CMake versions named in `android/app/build.gradle.kts`). CI (`.github/workflows/build.yml`)
+  builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds,
   blending). Add tests there for new CPU-side math.
 
@@ -70,6 +73,21 @@ works, slowly: the demo runs at about 8 fps.
   read about 0 EV in the title (Sponza: +1.5). Recheck after changing how bright things are.
 - **Matrices**: column-major. Use `MAT4_AT(m, row, col)`. The projection flips Y, and front faces
   are counter-clockwise.
+
+- **Platforms**: `app.c` (scene, animation, a frame) is shared. Platform code sits behind
+  `platform/window.h`: `window_glfw.c` on desktop, `window_android.c` and `android_main.c` on
+  Android. New input goes into `Controls`, not straight into GLFW calls from the app.
+- **Surface loss (Android)**: the surface and swapchain can disappear at any time
+  (`renderer_release_surface`), and `renderer_begin_frame` returns false until one comes back.
+  Everything else must survive that.
+- **Pre-rotation (Android)**: `scene.view_proj` includes the screen's rotation, `scene.proj`
+  doesn't. A shader that goes from pixel coordinates back to camera space (or the other way)
+  must use `image_to_camera_ndc` / `camera_to_image_ndc` from `scene.glsl`. Desktop never
+  rotates, so test it with a hack that fakes `ROTATE_90` in `swapchain.c` and a portrait window
+  (never commit it), and compare the image turned upright with an unrotated render.
+- **Android can't be run here**: there's no device or emulator. Check it builds with zero
+  warnings and lint is clean, and ask the user to try changes that touch the lifecycle, touch
+  input or rotation on their phone.
 
 ## Style
 

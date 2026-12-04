@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Vulkan 1.1 (0x00401000): app stores hide the app from devices without it. -->
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:version="0x00401000"
+        android:required="true" />
+
+    <!-- hasCode="false": no Java or Kotlin at all. NativeActivity is part of
+         Android; it loads libengine.so (lib_name below) and calls into it. -->
+    <application
+        android:label="Engine"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="false"
+        android:appCategory="game"
+        android:isGame="true">
+
+        <!-- Landscape either way up. The configChanges list keeps Android from
+             restarting the activity when the screen turns or the keyboard
+             changes: the engine just sees a window resize instead. -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="engine" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

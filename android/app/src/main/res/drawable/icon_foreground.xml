@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher icon: a cube lit from above, its faces shaded by hand the
+     way the engine shades them (brightest facing the light). Adaptive icons
+     are 108dp squares of which the launcher shows roughly the middle 66dp,
+     so the cube stays inside that circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FFF2C879" android:pathData="M54,30 L75,42 L54,54 L33,42 Z" />
+    <path android:fillColor="#FFC0884A" android:pathData="M33,42 L54,54 L54,78 L33,66 Z" />
+    <path android:fillColor="#FF7A5232" android:pathData="M54,54 L75,42 L75,66 L54,78 Z" />
+</vector>

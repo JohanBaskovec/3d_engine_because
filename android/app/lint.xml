@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- Landscape is what a phone wants for a 3D view. Where Android ignores
+         the request (large screens, Android 16+), the engine copes with any
+         shape anyway: it just sees a window resize. -->
+    <issue id="DiscouragedApi" severity="ignore" />
+    <!-- 64-bit ARM only, to keep the build fast. ChromeOS translates ARM
+         code; add "x86_64" to abiFilters for the emulator. -->
+    <issue id="ChromeOsAbiSupport" severity="ignore" />
+</lint>

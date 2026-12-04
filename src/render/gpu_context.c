@@ -81,11 +81,11 @@ static void create_instance(GpuContext* ctx, bool enable_validation) {
     const char* extensions[MAX_INSTANCE_EXTENSIONS];
     uint32_t extension_count = 0;
 
-    uint32_t glfw_count = 0;
-    const char** glfw_exts = glfwGetRequiredInstanceExtensions(&glfw_count);
-    if (!glfw_exts) FATAL("GLFW could not determine the Vulkan surface extensions");
-    for (uint32_t i = 0; i < glfw_count && extension_count < MAX_INSTANCE_EXTENSIONS; ++i) {
-        extensions[extension_count++] = glfw_exts[i];
+    /* Whatever the platform needs to put images in its windows. */
+    uint32_t platform_count = 0;
+    const char* const* platform_exts = window_vulkan_extensions(&platform_count);
+    for (uint32_t i = 0; i < platform_count && extension_count < MAX_INSTANCE_EXTENSIONS; ++i) {
+        extensions[extension_count++] = platform_exts[i];
     }
     if (enable_validation) extensions[extension_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
 
@@ -285,7 +285,7 @@ static void create_device(GpuContext* ctx, const DeviceCandidate* candidate) {
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation) {
     memset(ctx, 0, sizeof(*ctx));
     create_instance(ctx, enable_validation);
-    VK_CHECK(glfwCreateWindowSurface(ctx->instance, window->handle, NULL, &ctx->surface));
+    VK_CHECK(window_create_surface(window, ctx->instance, &ctx->surface));
 
     DeviceCandidate candidate = pick_physical_device(ctx);
     ctx->physical_device = candidate.device;
@@ -307,6 +307,21 @@ void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation) {
         .queueFamilyIndex = ctx->graphics_family,
     };
     VK_CHECK(vkCreateCommandPool(ctx->device, &pool_info, NULL, &ctx->immediate_pool));
+}
+
+void gpu_context_destroy_surface(GpuContext* ctx) {
+    if (ctx->surface) vkDestroySurfaceKHR(ctx->instance, ctx->surface, NULL);
+    ctx->surface = VK_NULL_HANDLE;
+}
+
+void gpu_context_create_surface(GpuContext* ctx, const Window* window) {
+    VK_CHECK(window_create_surface(window, ctx->instance, &ctx->surface));
+    /* The device was picked for a surface it could present to; check that
+     * it can present to this one too (Vulkan requires asking). */
+    VkBool32 can_present = VK_FALSE;
+    VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(ctx->physical_device, ctx->present_family, ctx->surface,
+                                                  &can_present));
+    if (!can_present) FATAL("The GPU cannot present to the new window surface");
 }
 
 void gpu_context_shutdown(GpuContext* ctx) {

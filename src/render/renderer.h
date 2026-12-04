@@ -33,6 +33,7 @@ typedef struct SceneData {
     Vec4 shadow;             /* x: on, y: 1 / map size, z: cascade blend band, w: tint cascades */
     Vec4 ao;                 /* x: radius, y: power, z: on */
     Vec4 light_info;         /* x: number of lights in the light buffer */
+    Vec4 pre_rotation;       /* xy: cos, sin of the screen rotation drawn into the image (see swapchain.h) */
 } SceneData;
 
 /* Matches `Light` in scene.glsl (std430). */
@@ -126,6 +127,7 @@ typedef struct Renderer {
     Window* window;
     GpuContext ctx;
     Swapchain swapchain;
+    VkFormat pipelines_format; /* the swapchain format the pipelines were built for */
 
     FrameData frames[FRAMES_IN_FLIGHT];
     uint32_t frame_index;  /* which FrameData is being recorded */
@@ -193,6 +195,11 @@ typedef struct Renderer {
 } Renderer;
 
 void renderer_init(Renderer* r, Window* window, bool enable_validation);
+/* Android: the platform is taking the window away (the app goes to the
+ * background). Drops the swapchain and surface; renderer_begin_frame returns
+ * false until renderer_attach_surface is called with the window back. */
+void renderer_release_surface(Renderer* r);
+void renderer_attach_surface(Renderer* r);
 void renderer_shutdown(Renderer* r);
 
 float renderer_aspect_ratio(const Renderer* r);

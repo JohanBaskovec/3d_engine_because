@@ -31,6 +31,10 @@ typedef struct GpuContext {
 
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);
 void gpu_context_shutdown(GpuContext* ctx);
+/* On Android the window, and with it the surface, goes away while the app is
+ * in the background and comes back as a new one. The device stays. */
+void gpu_context_destroy_surface(GpuContext* ctx);
+void gpu_context_create_surface(GpuContext* ctx, const Window* window);
 
 /* Record and synchronously submit a one-off command buffer. */
 VkCommandBuffer gpu_immediate_begin(GpuContext* ctx);

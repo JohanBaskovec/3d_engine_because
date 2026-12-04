@@ -156,8 +156,12 @@ activity loads `libengine.so` and runs the C code. It needs Vulkan 1.1 (Android 
 ### Getting the APK onto a phone
 
 Every push builds the APK on GitHub Actions (`.github/workflows/build.yml`): it's under
-*Artifacts* on the run's page (zipped). Pushing a tag that starts with `v` also publishes it
-as a release, which is easiest to open from the phone:
+*Artifacts* on the run's page (zipped). Every push to `main` also replaces the APK of the
+**latest** pre-release, so one link always downloads the newest build (bookmark it on the
+phone):
+<https://github.com/JohanBaskovec/3d_engine_because/releases/download/latest/engine.apk>
+
+A tag that starts with `v` gets a release of its own, for milestones:
 
 ```bash
 git tag v0.1

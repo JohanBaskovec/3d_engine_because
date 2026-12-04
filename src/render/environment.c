@@ -147,17 +147,17 @@ static void baker_dispatch(Baker* b, const Pipeline* pipeline, VkImageView input
 
 /* Image about to be written by compute shaders (whole mip range). */
 static void barrier_for_storage(VkCommandBuffer cmd, const GpuImage* image, uint32_t base_mip, uint32_t mip_count) {
-    gpu_image_barrier(cmd, image, base_mip, mip_count, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    gpu_image_barrier(cmd, image, base_mip, mip_count, 0, 0,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 }
 
 /* Compute writes done; image will be sampled by compute and fragment shaders. */
 static void barrier_storage_to_sampled(VkCommandBuffer cmd, const GpuImage* image) {
-    gpu_image_barrier(cmd, image, 0, image->mip_levels, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+    gpu_image_barrier(cmd, image, 0, image->mip_levels, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
@@ -205,13 +205,13 @@ static void bake_environment(Baker* b, const Pipeline* source_pipeline, VkImageV
                           &env->skybox);
     barrier_for_storage(cmd, &env->skybox, 0, 1);
     baker_dispatch(b, source_pipeline, input, input_sampler, &env->skybox, 0, push, push_size);
-    gpu_image_barrier(cmd, &env->skybox, 0, 1, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+    gpu_image_barrier(cmd, &env->skybox, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (sky_mips > 1) {
-        gpu_image_barrier(cmd, &env->skybox, 1, sky_mips - 1, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        gpu_image_barrier(cmd, &env->skybox, 1, sky_mips - 1, 0, 0,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
     texture_record_mip_chain(cmd, &env->skybox);

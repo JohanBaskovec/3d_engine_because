@@ -128,15 +128,25 @@ void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, 
     image_create(ctx, (VkExtent2D){size, size}, mip_levels, 6, true, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, out);
 }
 
+/* Vulkan 1.0 barriers take one source and one destination stage mask for the
+ * whole call, and neither may be 0. "Nothing to wait for" is spelled
+ * TOP_OF_PIPE as a source (the earliest stage, already done) and "nothing waits
+ * on this" is BOTTOM_OF_PIPE as a destination; callers pass 0 for either. */
+static VkPipelineStageFlags src_or_top(VkPipelineStageFlags stage) {
+    return stage ? stage : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+}
+
+static VkPipelineStageFlags dst_or_bottom(VkPipelineStageFlags stage) {
+    return stage ? stage : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+}
+
 void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, uint32_t base_mip,
-                           uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags2 src_stage,
-                           VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                           uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags src_stage,
+                           VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access,
                            VkImageLayout old_layout, VkImageLayout new_layout) {
-    VkImageMemoryBarrier2 barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = src_stage,
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = src_access,
-        .dstStageMask = dst_stage,
         .dstAccessMask = dst_access,
         .oldLayout = old_layout,
         .newLayout = new_layout,
@@ -148,17 +158,22 @@ void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlag
                              .levelCount = mip_count,
                              .layerCount = layer_count},
     };
-    VkDependencyInfo dep = {
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &barrier,
+    vkCmdPipelineBarrier(cmd, src_or_top(src_stage), dst_or_bottom(dst_stage), 0, 0, NULL, 0, NULL, 1, &barrier);
+}
+
+void gpu_memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                        VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    VkMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = src_access,
+        .dstAccessMask = dst_access,
     };
-    vkCmdPipelineBarrier2(cmd, &dep);
+    vkCmdPipelineBarrier(cmd, src_or_top(src_stage), dst_or_bottom(dst_stage), 0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
 void gpu_image_barrier(VkCommandBuffer cmd, const GpuImage* image, uint32_t base_mip, uint32_t mip_count,
-                       VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
-                       VkAccessFlags2 dst_access, VkImageLayout old_layout, VkImageLayout new_layout) {
+                       VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage,
+                       VkAccessFlags dst_access, VkImageLayout old_layout, VkImageLayout new_layout) {
     gpu_image_barrier_raw(cmd, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, base_mip, mip_count, image->layers,
                           src_stage, src_access, dst_stage, dst_access, old_layout, new_layout);
 }

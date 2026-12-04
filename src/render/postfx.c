@@ -1,9 +1,11 @@
 #include "render/postfx.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "core/log.h"
+#include "render/render_pass.h"
 
 #define BLOOM_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT /* storage + linear filtering guaranteed */
 #define LDR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
@@ -185,6 +187,15 @@ void postfx_create(GpuContext* ctx, PostFx* out) {
 }
 
 void postfx_create_pipelines(GpuContext* ctx, PostFx* pfx, VkFormat swapchain_format) {
+    /* Both passes draw a full-screen triangle over every pixel, so neither
+     * needs the image's old contents. */
+    AttachmentDesc ldr = {LDR_FORMAT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    pfx->tonemap_pass = render_pass_create(ctx, &ldr, NULL);
+    AttachmentDesc swapchain = ldr;
+    swapchain.format = swapchain_format;
+    pfx->final_pass = render_pass_create(ctx, &swapchain, NULL);
+
     VkPushConstantRange tonemap_push = {.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .size = sizeof(TonemapPush)};
     PipelineDesc desc = {
         .vertex_shader_path = SHADER_DIR "/fullscreen.vert.spv",
@@ -193,7 +204,8 @@ void postfx_create_pipelines(GpuContext* ctx, PostFx* pfx, VkFormat swapchain_fo
         .set_layout_count = 1,
         .push_constant_ranges = &tonemap_push,
         .push_constant_range_count = 1,
-        .color_format = LDR_FORMAT,
+        .render_pass = pfx->tonemap_pass,
+        .has_color = true,
     };
     pipeline_create(ctx, &desc, &pfx->tonemap);
 
@@ -201,13 +213,15 @@ void postfx_create_pipelines(GpuContext* ctx, PostFx* pfx, VkFormat swapchain_fo
     desc.fragment_shader_path = SHADER_DIR "/fxaa.frag.spv";
     desc.set_layouts = &pfx->final_set_layout;
     desc.push_constant_ranges = &final_push;
-    desc.color_format = swapchain_format;
+    desc.render_pass = pfx->final_pass;
     pipeline_create(ctx, &desc, &pfx->final);
 }
 
 void postfx_destroy_pipelines(GpuContext* ctx, PostFx* pfx) {
     pipeline_destroy(ctx, &pfx->tonemap);
     pipeline_destroy(ctx, &pfx->final);
+    vkDestroyRenderPass(ctx->device, pfx->tonemap_pass, NULL);
+    vkDestroyRenderPass(ctx->device, pfx->final_pass, NULL);
 }
 
 void postfx_destroy_targets(GpuContext* ctx, PostFx* pfx) {
@@ -215,6 +229,14 @@ void postfx_destroy_targets(GpuContext* ctx, PostFx* pfx) {
     if (pfx->bloom.handle) gpu_image_destroy(ctx, &pfx->bloom);
     if (pfx->ldr.handle) gpu_image_destroy(ctx, &pfx->ldr);
     pfx->bloom_mips = 0;
+    vkDestroyFramebuffer(ctx->device, pfx->ldr_framebuffer, NULL);
+    for (uint32_t i = 0; i < pfx->swapchain_image_count; ++i) {
+        vkDestroyFramebuffer(ctx->device, pfx->swapchain_framebuffers[i], NULL);
+    }
+    free(pfx->swapchain_framebuffers);
+    pfx->ldr_framebuffer = VK_NULL_HANDLE;
+    pfx->swapchain_framebuffers = NULL;
+    pfx->swapchain_image_count = 0;
 }
 
 void postfx_destroy(GpuContext* ctx, PostFx* pfx) {
@@ -248,7 +270,8 @@ static VkWriteDescriptorSet image_write(VkDescriptorSet set, uint32_t binding, V
 }
 
 void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView hdr_view, VkImageView ao_view,
-                   VkImageView depth_view, VkSampler nearest_sampler) {
+                   VkImageView depth_view, VkSampler nearest_sampler, const VkImageView* swapchain_views,
+                   uint32_t swapchain_image_count) {
     postfx_destroy_targets(ctx, pfx);
 
     /* Bloom chain: half size down to a few pixels. The whole image stays in
@@ -272,6 +295,14 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView 
     }
     gpu_image_create(ctx, extent, 1, LDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &pfx->ldr);
+    pfx->ldr_framebuffer = framebuffer_create(ctx, pfx->tonemap_pass, pfx->ldr.view, VK_NULL_HANDLE, extent);
+    pfx->swapchain_framebuffers = malloc(swapchain_image_count * sizeof(VkFramebuffer));
+    if (!pfx->swapchain_framebuffers) FATAL("Out of memory");
+    pfx->swapchain_image_count = swapchain_image_count;
+    for (uint32_t i = 0; i < swapchain_image_count; ++i) {
+        pfx->swapchain_framebuffers[i] =
+            framebuffer_create(ctx, pfx->final_pass, swapchain_views[i], VK_NULL_HANDLE, extent);
+    }
 
     /* Image infos must outlive the vkUpdateDescriptorSets call. */
     VkDescriptorImageInfo infos[4 * BLOOM_MAX_MIPS];
@@ -310,7 +341,7 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView 
     }
     writes[n++] = image_write(pfx->histogram_set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tonemap_infos[0]);
     VkDescriptorImageInfo depth_info = {.sampler = nearest_sampler, .imageView = depth_view,
-                                        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+                                        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     writes[n++] = image_write(pfx->histogram_set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth_info);
     VkDescriptorImageInfo final_info = {.sampler = pfx->linear_sampler,
                                         .imageView = pfx->ldr.view,
@@ -320,17 +351,8 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView 
 }
 
 /* Compute writes finished before the next stage's reads (and writes). */
-static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
-    VkMemoryBarrier2 barrier = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
-    };
-    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
-                            .pMemoryBarriers = &barrier};
-    vkCmdPipelineBarrier2(cmd, &dep);
+static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, dst_stage, dst_access);
 }
 
 static VkExtent2D mip_extent(VkExtent2D e, uint32_t mip) {
@@ -349,10 +371,10 @@ static void bloom_dispatch(VkCommandBuffer cmd, const Pipeline* pipeline, VkDesc
 
 static void record_bloom(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D extent, bool enabled) {
     /* The previous frame's tone mapping may still be reading it. */
-    gpu_image_barrier(cmd, &pfx->bloom, 0, pfx->bloom_mips, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    gpu_image_barrier(cmd, &pfx->bloom, 0, pfx->bloom_mips, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_SHADER_READ_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     if (!enabled) return; /* tonemap.frag skips it; the layout is all it needs */
 
@@ -360,31 +382,20 @@ static void record_bloom(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D extent, bo
         VkExtent2D source = i == 0 ? extent : mip_extent(pfx->bloom.extent, i - 1);
         bloom_dispatch(cmd, &pfx->bloom_down, pfx->bloom_down_sets[i], mip_extent(pfx->bloom.extent, i), source,
                        i == 0);
-        memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     }
     for (uint32_t i = pfx->bloom_mips - 1; i-- > 0;) {
         bloom_dispatch(cmd, &pfx->bloom_up, pfx->bloom_up_sets[i], mip_extent(pfx->bloom.extent, i),
                        mip_extent(pfx->bloom.extent, i + 1), false);
-        memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     }
 }
 
-static void buffer_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                           VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
-    VkMemoryBarrier2 barrier = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        .srcStageMask = src_stage,
-        .srcAccessMask = src_access,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
-    };
-    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
-                            .pMemoryBarriers = &barrier};
-    vkCmdPipelineBarrier2(cmd, &dep);
+static void buffer_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                           VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    gpu_memory_barrier(cmd, src_stage, src_access, dst_stage, dst_access);
 }
 
 /* Measures the HDR image's brightness and updates the adapted luminance
@@ -405,21 +416,21 @@ float postfx_exposure_stops(const PostFx* pfx, uint32_t frame) {
 }
 
 static void record_auto_exposure(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D extent, float dt, uint32_t frame) {
-    const VkAccessFlags2 rw = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    const VkAccessFlags rw = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     if (pfx->exposure_reset) {
         /* The previous frame's passes may still be using them. */
-        buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                       VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        buffer_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdFillBuffer(cmd, pfx->histogram_bins.handle, 0, VK_WHOLE_SIZE, 0);
         vkCmdFillBuffer(cmd, pfx->adapted_luminance.handle, 0, VK_WHOLE_SIZE, 0);
-        buffer_barrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, rw);
+        buffer_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, rw);
         pfx->exposure_reset = false;
     }
     /* Last frame's exposure pass cleared the histogram (and its tone mapping
      * read the luminance, which this frame's exposure pass overwrites). */
-    buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, rw);
+    buffer_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, rw);
 
     HistogramPush hp = {HISTOGRAM_MIN_LOG2, 1.0f / HISTOGRAM_LOG2_RANGE};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pfx->histogram.handle);
@@ -428,8 +439,8 @@ static void record_auto_exposure(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D ex
     vkCmdPushConstants(cmd, pfx->histogram.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hp), &hp);
     /* One thread per 2x2 pixels, 16x16 threads per group. */
     vkCmdDispatch(cmd, (extent.width + 31) / 32, (extent.height + 31) / 32, 1);
-    buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, rw);
+    buffer_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, rw);
 
     ExposurePush ep = {HISTOGRAM_MIN_LOG2, HISTOGRAM_LOG2_RANGE, dt, ADAPT_SPEED_UP, ADAPT_SPEED_DOWN,
                        METER_LOW_CUT, METER_HIGH_CUT};
@@ -438,46 +449,30 @@ static void record_auto_exposure(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D ex
                             NULL);
     vkCmdPushConstants(cmd, pfx->exposure.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
     vkCmdDispatch(cmd, 1, 1, 1);
-    buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
-                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+    buffer_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
 
     /* A copy for the CPU (to show the exposure), read once this frame is done. */
     VkBufferCopy copy = {.size = sizeof(float)};
     vkCmdCopyBuffer(cmd, pfx->adapted_luminance.handle, pfx->exposure_readback[frame % POSTFX_FRAMES].handle, 1,
                     &copy);
-    buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-                   VK_ACCESS_2_HOST_READ_BIT);
+    buffer_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                   VK_ACCESS_HOST_READ_BIT);
 }
 
-static void begin_fullscreen(VkCommandBuffer cmd, VkImageView view, VkExtent2D extent, const Pipeline* pipeline,
-                             VkDescriptorSet set) {
-    VkRenderingAttachmentInfo color = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = view,
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, /* every pixel is written */
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-    };
-    VkRenderingInfo rendering = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, extent},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &color,
-    };
-    vkCmdBeginRendering(cmd, &rendering);
+static void begin_fullscreen(VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer framebuffer, VkExtent2D extent,
+                             const Pipeline* pipeline, VkDescriptorSet set) {
+    render_pass_begin(cmd, pass, framebuffer, extent, NULL, 0);
     VkViewport viewport = {.width = (float)extent.width, .height = (float)extent.height, .maxDepth = 1.0f};
     VkRect2D scissor = {{0, 0}, extent};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
-    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 1, &set, 0, NULL);
 }
 
-void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, VkImageView swapchain_view,
+void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, uint32_t image_index,
                    VkExtent2D extent, const PostFxSettings* settings) {
     bool bloom = settings->bloom_strength > 0.0f && !settings->show_ao;
     bool auto_exposure = settings->auto_exposure && !settings->show_ao;
@@ -486,29 +481,30 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, Vk
 
     /* Tone mapping into the LDR image (the previous frame's FXAA pass may
      * still be reading it). */
-    gpu_image_barrier(cmd, &pfx->ldr, 0, 1, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE,
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    gpu_image_barrier(cmd, &pfx->ldr, 0, 1, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    begin_fullscreen(cmd, pfx->ldr.view, extent, &pfx->tonemap, pfx->tonemap_set);
+    begin_fullscreen(cmd, pfx->tonemap_pass, pfx->ldr_framebuffer, extent, &pfx->tonemap, pfx->tonemap_set);
     TonemapPush tp = {settings->exposure, settings->show_ao ? 1u : 0u, bloom ? settings->bloom_strength : 0.0f,
                       1.0f / (float)pfx->bloom_mips, auto_exposure ? AUTO_EXPOSURE_KEY : 0.0f,
                       AUTO_EXPOSURE_ADAPTATION, AUTO_EXPOSURE_PARTIAL_STOPS};
     vkCmdPushConstants(cmd, pfx->tonemap.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tp), &tp);
     vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRendering(cmd);
-    gpu_image_barrier(cmd, &pfx->ldr, 0, 1, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    vkCmdEndRenderPass(cmd);
+    gpu_image_barrier(cmd, &pfx->ldr, 0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     /* FXAA (or a copy) into the swapchain image. */
     gpu_image_barrier_raw(cmd, swapchain_image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1,
-                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
-                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    begin_fullscreen(cmd, swapchain_view, extent, &pfx->final, pfx->final_set);
+    begin_fullscreen(cmd, pfx->final_pass, pfx->swapchain_framebuffers[image_index], extent, &pfx->final,
+                     pfx->final_set);
     FinalPush fp = {{1.0f / (float)extent.width, 1.0f / (float)extent.height}, settings->fxaa ? 1u : 0u};
     vkCmdPushConstants(cmd, pfx->final.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(fp), &fp);
     vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRendering(cmd);
+    vkCmdEndRenderPass(cmd);
 }

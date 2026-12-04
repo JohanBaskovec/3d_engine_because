@@ -67,8 +67,8 @@ static VkDebugUtilsMessengerCreateInfoEXT debug_messenger_info(void) {
 static void create_instance(GpuContext* ctx, bool enable_validation) {
     uint32_t api_version = VK_API_VERSION_1_0;
     vkEnumerateInstanceVersion(&api_version);
-    if (api_version < VK_API_VERSION_1_3) {
-        FATAL("Vulkan 1.3 loader required (found %u.%u)", VK_API_VERSION_MAJOR(api_version),
+    if (api_version < VK_API_VERSION_1_1) {
+        FATAL("Vulkan 1.1 loader required (found %u.%u)", VK_API_VERSION_MAJOR(api_version),
               VK_API_VERSION_MINOR(api_version));
     }
 
@@ -102,7 +102,11 @@ static void create_instance(GpuContext* ctx, bool enable_validation) {
         .applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0),
         .pEngineName = "engine",
         .engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0),
-        .apiVersion = VK_API_VERSION_1_3,
+        /* The highest version we use, not the highest available: with the
+         * validation layers on, anything newer is reported as an error. 1.1
+         * keeps the engine running on older phones (many Android devices
+         * stop there). */
+        .apiVersion = VK_API_VERSION_1_1,
     };
 
     /* Chaining a messenger here also catches errors in vkCreate/DestroyInstance. */
@@ -153,13 +157,7 @@ static bool device_has_extension(VkExtensionProperties* exts, uint32_t count, co
 static int rate_device(VkPhysicalDevice device, VkSurfaceKHR surface, DeviceCandidate* out) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(device, &props);
-    if (props.apiVersion < VK_API_VERSION_1_3) return 0;
-
-    /* Features we rely on: dynamic rendering and synchronization2 (core in 1.3). */
-    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
-    vkGetPhysicalDeviceFeatures2(device, &features);
-    if (!f13.dynamicRendering || !f13.synchronization2) return 0;
+    if (props.apiVersion < VK_API_VERSION_1_1) return 0;
 
     /* Required extensions. */
     uint32_t ext_count = 0;
@@ -229,7 +227,7 @@ static DeviceCandidate pick_physical_device(GpuContext* ctx) {
         }
     }
     free(devices);
-    if (best_score == 0) FATAL("No Vulkan 1.3 device with dynamic rendering + swapchain support found");
+    if (best_score == 0) FATAL("No Vulkan 1.1 device with swapchain support found");
     return best;
 }
 
@@ -262,25 +260,17 @@ static void create_device(GpuContext* ctx, const DeviceCandidate* candidate) {
     for (size_t i = 0; i < DEVICE_EXTENSION_COUNT; ++i) extensions[extension_count++] = k_device_extensions[i];
     if (candidate->has_portability_subset) extensions[extension_count++] = "VK_KHR_portability_subset";
 
-    VkPhysicalDeviceVulkan13Features f13 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .dynamicRendering = VK_TRUE,
-        .synchronization2 = VK_TRUE,
-    };
-    VkPhysicalDeviceFeatures2 features = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &f13,
-        .features = {.samplerAnisotropy = supported.samplerAnisotropy},
-    };
+    /* Everything else we use is core Vulkan 1.1 with no optional features. */
+    VkPhysicalDeviceFeatures features = {.samplerAnisotropy = supported.samplerAnisotropy};
     ctx->max_anisotropy = supported.samplerAnisotropy ? ctx->properties.limits.maxSamplerAnisotropy : 0.0f;
 
     VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &features,
         .queueCreateInfoCount = queue_info_count,
         .pQueueCreateInfos = queue_infos,
         .enabledExtensionCount = extension_count,
         .ppEnabledExtensionNames = extensions,
+        .pEnabledFeatures = &features,
     };
     VK_CHECK(vkCreateDevice(ctx->physical_device, &info, NULL, &ctx->device));
 
@@ -354,19 +344,15 @@ VkCommandBuffer gpu_immediate_begin(GpuContext* ctx) {
 
 void gpu_immediate_submit(GpuContext* ctx, VkCommandBuffer cmd) {
     VK_CHECK(vkEndCommandBuffer(cmd));
-    VkCommandBufferSubmitInfo cmd_info = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = cmd,
-    };
-    VkSubmitInfo2 submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .commandBufferInfoCount = 1,
-        .pCommandBufferInfos = &cmd_info,
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
     };
     VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence;
     VK_CHECK(vkCreateFence(ctx->device, &fence_info, NULL, &fence));
-    VK_CHECK(vkQueueSubmit2(ctx->graphics_queue, 1, &submit, fence));
+    VK_CHECK(vkQueueSubmit(ctx->graphics_queue, 1, &submit, fence));
     VK_CHECK(vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX));
     vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->immediate_pool, 1, &cmd);

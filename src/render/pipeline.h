@@ -3,8 +3,23 @@
 
 #include "render/gpu_context.h"
 
+/* Which faces a mesh pipeline variant draws. Vulkan 1.1 bakes the cull mode
+ * and front face into the pipeline, so a pipeline built with face_variants
+ * exists four times over, one per combination:
+ *   double-sided  no culling (glTF doubleSided materials), else back faces culled
+ *   mirrored      the model transform flips handedness (negative scale), which
+ *                 reverses the on-screen winding, so clockwise is the front
+ * Double-sided variants still differ in the winding: shaders read it through
+ * gl_FrontFacing to flip normals on back faces. */
+#define PIPELINE_FACE_DOUBLE_SIDED 1u
+#define PIPELINE_FACE_MIRRORED 2u
+#define PIPELINE_FACE_VARIANTS 4
+
 typedef struct Pipeline {
+    /* The pipeline; with face variants, the single-sided, unmirrored one. */
     VkPipeline handle;
+    /* With face variants: all four, indexed by PIPELINE_FACE_* bits. */
+    VkPipeline faces[PIPELINE_FACE_VARIANTS];
     VkPipelineLayout layout;
 } Pipeline;
 
@@ -22,8 +37,10 @@ typedef struct PipelineDesc {
     const VkPushConstantRange* push_constant_ranges;
     uint32_t push_constant_range_count;
 
-    VkFormat color_format; /* VK_FORMAT_UNDEFINED for no colour attachment */
-    VkFormat depth_format; /* VK_FORMAT_UNDEFINED for no depth attachment */
+    /* What it draws into: any render pass with the same attachment formats. */
+    VkRenderPass render_pass;
+    bool has_color;        /* the pass has a colour attachment (blending state for it) */
+    bool face_variants;    /* build the four PIPELINE_FACE_* variants; without, nothing is culled */
     bool depth_test;       /* compare against the depth buffer (LESS) */
     bool depth_equal_ok;   /* LESS_OR_EQUAL instead: redraw what a depth prepass laid down */
     bool depth_write;
@@ -34,10 +51,13 @@ typedef struct PipelineDesc {
     float depth_bias_slope;
 } PipelineDesc;
 
-/* Dynamic state, set while recording: viewport and scissor (so pipelines
- * survive window resizes), cull mode and front face (so one pipeline serves
- * single- and double-sided materials and mirrored transforms). */
+/* Viewport and scissor are dynamic state, set while recording, so pipelines
+ * survive window resizes. Front faces are counter-clockwise on screen. */
 void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out);
+/* The face variant of a pipeline built with face_variants. */
+static inline VkPipeline pipeline_face_variant(const Pipeline* pipeline, bool double_sided, bool mirrored) {
+    return pipeline->faces[(double_sided ? PIPELINE_FACE_DOUBLE_SIDED : 0u) | (mirrored ? PIPELINE_FACE_MIRRORED : 0u)];
+}
 /* Compute pipeline with the given descriptor sets and optional push constants. */
 void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkDescriptorSetLayout* set_layouts,
                              uint32_t set_layout_count, uint32_t push_constant_size, Pipeline* out);

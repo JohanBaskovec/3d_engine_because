@@ -139,6 +139,12 @@ typedef struct Renderer {
     Pipeline blend_pipeline;  /* alpha-blended materials */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
+    /* What those draw into (see render_pass.h). The passes are made with the
+     * pipelines, the framebuffers with the screen-sized targets. */
+    VkRenderPass prepass_pass;  /* normals and depth, both cleared */
+    VkRenderPass lighting_pass; /* HDR colour, plus the prepass's depth (read-only) */
+    VkFramebuffer prepass_framebuffer;
+    VkFramebuffer lighting_framebuffer;
 
     /* Screen-sized render targets, recreated with the swapchain (which owns
      * the depth buffer). */

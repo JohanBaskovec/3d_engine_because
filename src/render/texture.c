@@ -20,7 +20,7 @@ static uint32_t full_mip_count(uint32_t width, uint32_t height) {
 
 /* Where sampled textures get read: fragment shaders, and compute shaders
  * (environment map baking). */
-#define SAMPLED_STAGES (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+#define SAMPLED_STAGES (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
 
 void texture_record_mip_chain(VkCommandBuffer cmd, const GpuImage* image) {
     /* Each level is made by blitting (scaling with linear filtering) the
@@ -28,8 +28,8 @@ void texture_record_mip_chain(VkCommandBuffer cmd, const GpuImage* image) {
     int32_t mip_w = (int32_t)image->extent.width, mip_h = (int32_t)image->extent.height;
     for (uint32_t level = 1; level < image->mip_levels; ++level) {
         /* Previous level: written by copy/blit -> read by this blit. */
-        gpu_image_barrier(cmd, image, level - 1, 1, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+        gpu_image_barrier(cmd, image, level - 1, 1, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
         int32_t next_w = mip_w > 1 ? mip_w / 2 : 1;
@@ -46,15 +46,15 @@ void texture_record_mip_chain(VkCommandBuffer cmd, const GpuImage* image) {
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
 
         /* Previous level is final now. */
-        gpu_image_barrier(cmd, image, level - 1, 1, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                          SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        gpu_image_barrier(cmd, image, level - 1, 1, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                          SAMPLED_STAGES, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         mip_w = next_w;
         mip_h = next_h;
     }
     /* The last level was only ever written. */
-    gpu_image_barrier(cmd, image, image->mip_levels - 1, 1, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                      VK_ACCESS_2_TRANSFER_WRITE_BIT, SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    gpu_image_barrier(cmd, image, image->mip_levels - 1, 1, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, SAMPLED_STAGES, VK_ACCESS_SHADER_READ_BIT,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
@@ -80,8 +80,8 @@ void texture_create(GpuContext* ctx, const void* pixels, uint32_t width, uint32_
     memcpy(staging.mapped, pixels, (size_t)size);
 
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
-    gpu_image_barrier(cmd, &out->image, 0, mip_levels, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+    gpu_image_barrier(cmd, &out->image, 0, mip_levels, 0, 0,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy copy = {
         .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1},

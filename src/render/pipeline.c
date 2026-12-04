@@ -72,9 +72,9 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     VkPipelineRasterizationStateCreateInfo raster = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .polygonMode = VK_POLYGON_MODE_FILL,
-        /* Cull mode and front face are dynamic. Our projection flips Y, so
-         * counter-clockwise on screen = front face, like OpenGL and glTF. */
-        .cullMode = VK_CULL_MODE_BACK_BIT,
+        /* Our projection flips Y, so counter-clockwise on screen = front
+         * face, like OpenGL and glTF. Face variants override both below. */
+        .cullMode = VK_CULL_MODE_NONE,
         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .lineWidth = 1.0f,
         .depthBiasEnable = desc->depth_bias_constant != 0.0f || desc->depth_bias_slope != 0.0f,
@@ -85,12 +85,10 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
     };
-    bool has_depth = desc->depth_format != VK_FORMAT_UNDEFINED;
-    bool has_color = desc->color_format != VK_FORMAT_UNDEFINED;
     VkPipelineDepthStencilStateCreateInfo depth = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = has_depth && desc->depth_test,
-        .depthWriteEnable = has_depth && desc->depth_write,
+        .depthTestEnable = desc->depth_test,
+        .depthWriteEnable = desc->depth_write,
         .depthCompareOp = desc->depth_equal_ok ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS,
     };
     VkPipelineColorBlendAttachmentState blend_attachment = {
@@ -106,29 +104,18 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     };
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = has_color ? 1u : 0u,
+        .attachmentCount = desc->has_color ? 1u : 0u,
         .pAttachments = &blend_attachment,
     };
-    /* Cull mode and front face are core dynamic state since Vulkan 1.3. */
-    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                                       VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE};
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = sizeof(dynamic_states) / sizeof(dynamic_states[0]),
         .pDynamicStates = dynamic_states,
     };
 
-    /* Dynamic rendering: attachment formats replace a VkRenderPass. */
-    VkPipelineRenderingCreateInfo rendering = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount = has_color ? 1u : 0u,
-        .pColorAttachmentFormats = &desc->color_format,
-        .depthAttachmentFormat = desc->depth_format,
-    };
-
     VkGraphicsPipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = &rendering,
         .stageCount = frag ? 2u : 1u,
         .pStages = stages,
         .pVertexInputState = &vertex_input,
@@ -140,8 +127,28 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .pColorBlendState = &blend,
         .pDynamicState = &dynamic,
         .layout = out->layout,
+        .renderPass = desc->render_pass,
+        .subpass = 0,
     };
-    VK_CHECK(vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &info, NULL, &out->handle));
+    if (!desc->face_variants) {
+        VK_CHECK(vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &info, NULL, &out->handle));
+    } else {
+        /* Same state four times, only the rasteriser's face handling differs.
+         * They are created in one call, which lets the driver share work. */
+        VkPipelineRasterizationStateCreateInfo rasters[PIPELINE_FACE_VARIANTS];
+        VkGraphicsPipelineCreateInfo infos[PIPELINE_FACE_VARIANTS];
+        for (uint32_t v = 0; v < PIPELINE_FACE_VARIANTS; ++v) {
+            rasters[v] = raster;
+            rasters[v].cullMode = (v & PIPELINE_FACE_DOUBLE_SIDED) ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+            rasters[v].frontFace =
+                (v & PIPELINE_FACE_MIRRORED) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            infos[v] = info;
+            infos[v].pRasterizationState = &rasters[v];
+        }
+        VK_CHECK(vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, PIPELINE_FACE_VARIANTS, infos, NULL,
+                                           out->faces));
+        out->handle = out->faces[0];
+    }
 
     /* Modules are only needed while the pipeline is being built. */
     vkDestroyShaderModule(ctx->device, vert, NULL);
@@ -181,7 +188,11 @@ void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkD
 }
 
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline) {
-    vkDestroyPipeline(ctx->device, pipeline->handle, NULL);
+    if (pipeline->faces[0]) {
+        for (uint32_t v = 0; v < PIPELINE_FACE_VARIANTS; ++v) vkDestroyPipeline(ctx->device, pipeline->faces[v], NULL);
+    } else {
+        vkDestroyPipeline(ctx->device, pipeline->handle, NULL);
+    }
     vkDestroyPipelineLayout(ctx->device, pipeline->layout, NULL);
     memset(pipeline, 0, sizeof(*pipeline));
 }

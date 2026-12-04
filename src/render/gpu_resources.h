@@ -41,14 +41,20 @@ void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, 
                            VkImageUsageFlags usage, GpuImage* out);
 void gpu_image_destroy(GpuContext* ctx, GpuImage* image);
 
-/* Records a layout transition / memory dependency for a range of mips (all layers). */
+/* Records a layout transition / memory dependency for a range of mips (all layers).
+ * A stage of 0 means "nothing": no earlier work to wait for (source) or no later
+ * work that waits (destination). */
 void gpu_image_barrier(VkCommandBuffer cmd, const GpuImage* image, uint32_t base_mip, uint32_t mip_count,
-                       VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
-                       VkAccessFlags2 dst_access, VkImageLayout old_layout, VkImageLayout new_layout);
+                       VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage,
+                       VkAccessFlags dst_access, VkImageLayout old_layout, VkImageLayout new_layout);
 /* Same, for a raw image handle. */
 void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, uint32_t base_mip,
-                           uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags2 src_stage,
-                           VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                           uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags src_stage,
+                           VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access,
                            VkImageLayout old_layout, VkImageLayout new_layout);
+/* A memory dependency covering every buffer and image: writes made by src_stage
+ * become visible to dst_access in dst_stage. */
+void gpu_memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                        VkPipelineStageFlags dst_stage, VkAccessFlags dst_access);
 
 #endif

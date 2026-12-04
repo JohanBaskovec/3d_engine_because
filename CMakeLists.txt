@@ -40,9 +40,9 @@ foreach(SHADER ${SHADER_SOURCES})
     get_filename_component(NAME ${SHADER} NAME)
     set(SPIRV ${SHADER_OUT_DIR}/${NAME}.spv)
     if(GLSLC)
-        set(COMPILE_CMD ${GLSLC} --target-env=vulkan1.3 -o ${SPIRV} ${SHADER})
+        set(COMPILE_CMD ${GLSLC} --target-env=vulkan1.1 -o ${SPIRV} ${SHADER})
     else()
-        set(COMPILE_CMD ${GLSLANG} -V --target-env vulkan1.3 -o ${SPIRV} ${SHADER})
+        set(COMPILE_CMD ${GLSLANG} -V --target-env vulkan1.1 -o ${SPIRV} ${SHADER})
     endif()
     add_custom_command(
         OUTPUT ${SPIRV}
@@ -75,6 +75,7 @@ add_executable(engine
     src/render/gpu_resources.c
     src/render/swapchain.c
     src/render/pipeline.c
+    src/render/render_pass.c
     src/render/texture.c
     src/render/model.c
     src/render/geometry.c

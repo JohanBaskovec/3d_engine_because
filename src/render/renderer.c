@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "core/log.h"
+#include "render/render_pass.h"
 
 _Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
 _Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
@@ -219,10 +220,14 @@ static void create_targets(Renderer* r) {
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_target);
     gpu_image_create(ctx, extent, 1, NORMAL_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->normal_target);
+    r->prepass_framebuffer =
+        framebuffer_create(ctx, r->prepass_pass, r->normal_target.view, r->swapchain.depth.view, extent);
+    r->lighting_framebuffer =
+        framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->swapchain.depth.view, extent);
     ssao_resize(ctx, &r->ssao, extent, r->swapchain.depth.view, r->normal_target.view, r->nearest_sampler);
 
     postfx_resize(ctx, &r->postfx, extent, r->hdr_target.view, r->ssao.result.view, r->swapchain.depth.view,
-                  r->nearest_sampler);
+                  r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
     VkDescriptorImageInfo ao_info = {.sampler = r->nearest_sampler, .imageView = r->ssao.result.view,
                                      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -241,11 +246,34 @@ static void create_targets(Renderer* r) {
 }
 
 static void destroy_targets(Renderer* r) {
+    vkDestroyFramebuffer(r->ctx.device, r->prepass_framebuffer, NULL);
+    vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
     gpu_image_destroy(&r->ctx, &r->hdr_target);
     gpu_image_destroy(&r->ctx, &r->normal_target);
 }
 
+/* Render passes and the pipelines built against them. They depend on the
+ * attachment formats only, so they survive resizes. */
 static void create_pipelines(Renderer* r) {
+    VkFormat depth_format = r->swapchain.depth.format;
+    /* Prepass: both targets start from scratch and are kept for SSAO and
+     * the lighting pass. */
+    AttachmentDesc normal = {NORMAL_FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    AttachmentDesc prepass_depth = {depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    r->prepass_pass = render_pass_create(&r->ctx, &normal, &prepass_depth);
+    /* Lighting: the sky covers every pixel, so the HDR target's old contents
+     * don't matter. Depth is the prepass's, tested but not written. It is
+     * still stored: Vulkan 1.1 has no "leave it as it is" store op (1.3's
+     * STORE_OP_NONE), and DONT_CARE would allow the GPU to throw it away,
+     * while auto exposure reads it afterwards. */
+    AttachmentDesc hdr = {HDR_FORMAT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    AttachmentDesc lighting_depth = {depth_format, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    r->lighting_pass = render_pass_create(&r->ctx, &hdr, &lighting_depth);
+
     VkPushConstantRange push_range = {
         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
         .offset = 0,
@@ -263,8 +291,9 @@ static void create_pipelines(Renderer* r) {
         .set_layout_count = 2,
         .push_constant_ranges = &push_range,
         .push_constant_range_count = 1,
-        .color_format = NORMAL_FORMAT,
-        .depth_format = r->swapchain.depth.format,
+        .render_pass = r->prepass_pass,
+        .has_color = true,
+        .face_variants = true,
         .depth_test = true,
         .depth_write = true,
         .alpha_blend = false,
@@ -275,7 +304,7 @@ static void create_pipelines(Renderer* r) {
     pipeline_create(&r->ctx, &desc, &r->prepass_pipeline);
 
     desc.fragment_shader_path = SHADER_DIR "/mesh.frag.spv";
-    desc.color_format = HDR_FORMAT;
+    desc.render_pass = r->lighting_pass;
     desc.depth_equal_ok = true;
     desc.depth_write = false;
     pipeline_create(&r->ctx, &desc, &r->opaque_pipeline);
@@ -295,8 +324,8 @@ static void create_pipelines(Renderer* r) {
         .set_layout_count = 2,
         .push_constant_ranges = &push_range,
         .push_constant_range_count = 1,
-        .color_format = HDR_FORMAT,
-        .depth_format = r->swapchain.depth.format,
+        .render_pass = r->lighting_pass,
+        .has_color = true,
     };
     pipeline_create(&r->ctx, &sky, &r->skybox_pipeline);
 
@@ -312,6 +341,8 @@ static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
     postfx_destroy_pipelines(&r->ctx, &r->postfx);
     shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
+    vkDestroyRenderPass(r->ctx.device, r->prepass_pass, NULL);
+    vkDestroyRenderPass(r->ctx.device, r->lighting_pass, NULL);
 }
 
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v) {
@@ -347,12 +378,12 @@ static void recreate_swapchain(Renderer* r) {
     swapchain_destroy(&old, &r->ctx);
     r->window->resized = false;
     destroy_targets(r);
-    create_targets(r);
-
+    /* The render passes the new framebuffers are made for come first. */
     if (r->swapchain.format != old.format) {
         destroy_pipelines(r);
         create_pipelines(r);
     }
+    create_targets(r);
     LOG_INFO("Swapchain recreated: %ux%u", r->swapchain.extent.width, r->swapchain.extent.height);
 }
 
@@ -368,8 +399,8 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
-    create_targets(r);
     create_pipelines(r);
+    create_targets(r);
     texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
     texture_create_flat_normal(&r->ctx, &r->flat_normal_texture);
     environment_create_brdf_lut(r, &r->brdf_lut);
@@ -383,8 +414,8 @@ void renderer_shutdown(Renderer* r) {
     GpuContext* ctx = &r->ctx;
     vkDeviceWaitIdle(ctx->device);
 
-    destroy_pipelines(r);
     destroy_targets(r);
+    destroy_pipelines(r);
     ssao_destroy(ctx, &r->ssao);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
@@ -449,28 +480,11 @@ float renderer_aspect_ratio(const Renderer* r) {
  * ------------------------------------------------------------------------- */
 
 static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
-                          VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                          VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                          VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                          VkPipelineStageFlags dst_stage, VkAccessFlags dst_access,
                           VkImageLayout old_layout, VkImageLayout new_layout) {
-    VkImageMemoryBarrier2 barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = src_stage,
-        .srcAccessMask = src_access,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
-        .oldLayout = old_layout,
-        .newLayout = new_layout,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = image,
-        .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1},
-    };
-    VkDependencyInfo dep = {
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &barrier,
-    };
-    vkCmdPipelineBarrier2(cmd, &dep);
+    gpu_image_barrier_raw(cmd, image, aspect, 0, 1, 1, src_stage, src_access, dst_stage, dst_access, old_layout,
+                          new_layout);
 }
 
 static SceneData build_scene_data(const Renderer* r, const Camera* camera, const Lighting* lighting, float aspect,
@@ -802,7 +816,7 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
                                : pass == DRAW_OPAQUE ? &r->opaque_pipeline
                                                      : &r->blend_pipeline;
     bool blended = pass == DRAW_BLENDED;
-    bool pipeline_bound = false;
+    VkPipeline bound_pipeline = VK_NULL_HANDLE;
     VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
     const Material* bound_material = NULL;
 
@@ -826,9 +840,11 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
         const FrameDraw* fd = &r->draws[sorted[n].index];
         const Material* mat = fd->material;
 
-        if (!pipeline_bound) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
-            pipeline_bound = true;
+        /* The variants share a layout, so bound descriptor sets survive a switch. */
+        VkPipeline variant = pipeline_face_variant(pipeline, mat->double_sided, fd->mirrored);
+        if (variant != bound_pipeline) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
+            bound_pipeline = variant;
         }
         if (fd->vertex_buffer != bound_vertices) {
             VkDeviceSize offset = 0;
@@ -841,11 +857,9 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
         }
         if (mat != bound_material) {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1, &mat->set, 0, NULL);
-            vkCmdSetCullMode(cmd, mat->double_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
             bound_material = mat;
         }
 
-        vkCmdSetFrontFace(cmd, fd->mirrored ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
         MeshPushConstants pc = {.model = fd->world, .normal_matrix = mat4_normal_matrix(fd->world)};
         MAT4_AT(pc.normal_matrix, 3, 3) = fd->mirrored ? -1.0f : 1.0f;
         vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
@@ -860,8 +874,8 @@ static void set_viewport(VkCommandBuffer cmd, VkExtent2D extent) {
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
 
-static const VkPipelineStageFlags2 k_depth_stages =
-    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+static const VkPipelineStageFlags k_depth_stages =
+    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 
 /* Depth prepass: depth and view-space normals of every opaque surface. */
 static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
@@ -871,55 +885,35 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
     /* Both targets are shared by the frames in flight: wait for the previous
      * frame to finish reading them, then discard their contents. */
     image_barrier(cmd, depth->handle, depth_aspect(depth->format),
-                  k_depth_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_NONE, k_depth_stages,
-                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
-    image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  k_depth_stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, k_depth_stages,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-    VkRenderingAttachmentInfo normal_attachment = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = r->normal_target.view,
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}, /* facing the camera */
+    VkClearValue clears[2] = {
+        {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}, /* a normal facing the camera */
+        {.depthStencil = {1.0f, 0}},
     };
-    VkRenderingAttachmentInfo depth_attachment = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = depth->view,
-        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.depthStencil = {1.0f, 0}},
-    };
-    VkRenderingInfo rendering = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, r->swapchain.extent},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &normal_attachment,
-        .pDepthAttachment = &depth_attachment,
-    };
-    vkCmdBeginRendering(cmd, &rendering);
+    render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->swapchain.extent, clears, 2);
     set_viewport(cmd, r->swapchain.extent);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
                             NULL);
     draw_queue_pass(r, cmd, DRAW_PREPASS);
-    vkCmdEndRendering(cmd);
+    vkCmdEndRenderPass(cmd);
 
     /* From here on depth is only read: by SSAO, and by the lighting pass's
      * depth test. */
     image_barrier(cmd, depth->handle, depth_aspect(depth->format), k_depth_stages,
-                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  k_depth_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  k_depth_stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
@@ -930,34 +924,12 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
 
     /* The previous frame's bloom and tone mapping may still be reading it. */
     image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                  VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                  0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-    VkRenderingAttachmentInfo color_attachment = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = r->hdr_target.view,
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, /* the sky covers every pixel */
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-    };
-    VkRenderingAttachmentInfo depth_attachment = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = depth->view,
-        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-        .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
-    };
-    VkRenderingInfo rendering = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, r->swapchain.extent},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &color_attachment,
-        .pDepthAttachment = &depth_attachment,
-    };
-    vkCmdBeginRendering(cmd, &rendering);
+    render_pass_begin(cmd, r->lighting_pass, r->lighting_framebuffer, r->swapchain.extent, NULL, 0);
     set_viewport(cmd, r->swapchain.extent);
 
     /* All mesh and sky pipelines have compatible layouts, so set 0 stays
@@ -967,18 +939,23 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
                             NULL);
     /* The sky goes first and fills the whole screen, so blended surfaces
      * drawn later have something to blend over. */
-    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
-    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
     draw_queue_pass(r, cmd, DRAW_OPAQUE);
     draw_queue_pass(r, cmd, DRAW_BLENDED);
-    vkCmdEndRendering(cmd);
+    vkCmdEndRenderPass(cmd);
+
+    /* The pass stores depth (see create_pipelines), which counts as a write:
+     * finish it before auto exposure's compute shader reads depth. */
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 
     image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
@@ -1049,40 +1026,30 @@ void renderer_end_frame(Renderer* r) {
         .show_ao = r->show_ao,
     };
     f->measured_exposure = post.auto_exposure && !post.show_ao;
-    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->swapchain.views[r->image_index],
-                  r->swapchain.extent, &post);
+    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->image_index, r->swapchain.extent,
+                  &post);
 
     image_barrier(f->cmd, r->swapchain.images[r->image_index], VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, 0,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     VK_CHECK(vkEndCommandBuffer(f->cmd));
 
     /* Don't write to the swapchain image until it has actually been acquired. */
-    VkSemaphoreSubmitInfo wait = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = f->image_available,
-        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    /* The wait applies from colour attachment output on: earlier work (the
+     * prepass, shadows, compute) can start before the image is acquired. The
+     * signal happens once every command in the batch has finished. */
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &f->image_available,
+        .pWaitDstStageMask = &wait_stage,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &f->cmd,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &render_finished,
     };
-    VkSemaphoreSubmitInfo signal = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = render_finished,
-        .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-    };
-    VkCommandBufferSubmitInfo cmd_info = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = f->cmd,
-    };
-    VkSubmitInfo2 submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = 1,
-        .pWaitSemaphoreInfos = &wait,
-        .commandBufferInfoCount = 1,
-        .pCommandBufferInfos = &cmd_info,
-        .signalSemaphoreInfoCount = 1,
-        .pSignalSemaphoreInfos = &signal,
-    };
-    VK_CHECK(vkQueueSubmit2(ctx->graphics_queue, 1, &submit, f->in_flight));
+    VK_CHECK(vkQueueSubmit(ctx->graphics_queue, 1, &submit, f->in_flight));
 
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,

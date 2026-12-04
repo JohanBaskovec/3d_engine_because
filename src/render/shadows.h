@@ -36,6 +36,8 @@ typedef struct ShadowMap {
     VkFormat format;
     GpuImage image; /* SHADOW_CASCADE_COUNT layers; image.view covers them all */
     VkImageView layer_views[SHADOW_CASCADE_COUNT];
+    VkRenderPass render_pass; /* depth only, cleared and kept */
+    VkFramebuffer framebuffers[SHADOW_CASCADE_COUNT]; /* one per layer */
     VkSampler sampler; /* depth comparison sampler (sampler2DArrayShadow) */
     Pipeline opaque_pipeline; /* depth only, no fragment shader */
     Pipeline masked_pipeline; /* alpha-tested */

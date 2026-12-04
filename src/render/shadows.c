@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "core/log.h"
+#include "render/render_pass.h"
 #include "render/renderer.h"
 
 /* Mix of logarithmic and even split distances (1 = fully logarithmic).
@@ -52,6 +53,15 @@ void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
         };
         VK_CHECK(vkCreateImageView(ctx->device, &info, NULL, &out->layer_views[i]));
     }
+    /* Each cascade is its own pass into its own layer: a framebuffer holds
+     * one view per attachment, so there is one framebuffer per layer. */
+    AttachmentDesc depth = {out->format, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    out->render_pass = render_pass_create(ctx, NULL, &depth);
+    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
+        out->framebuffers[i] = framebuffer_create(ctx, out->render_pass, VK_NULL_HANDLE, out->layer_views[i],
+                                                  (VkExtent2D){SHADOW_MAP_SIZE, SHADOW_MAP_SIZE});
+    }
 
     VkSamplerCreateInfo sampler = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -75,7 +85,11 @@ void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
 
 void shadow_map_destroy(GpuContext* ctx, ShadowMap* sm) {
     vkDestroySampler(ctx->device, sm->sampler, NULL);
-    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) vkDestroyImageView(ctx->device, sm->layer_views[i], NULL);
+    for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
+        vkDestroyFramebuffer(ctx->device, sm->framebuffers[i], NULL);
+        vkDestroyImageView(ctx->device, sm->layer_views[i], NULL);
+    }
+    vkDestroyRenderPass(ctx->device, sm->render_pass, NULL);
     gpu_image_destroy(ctx, &sm->image);
 }
 
@@ -93,8 +107,7 @@ void shadow_map_create_pipelines(GpuContext* ctx, ShadowMap* sm, const VkDescrip
         .set_layout_count = 2,
         .push_constant_ranges = &push,
         .push_constant_range_count = 1,
-        .color_format = VK_FORMAT_UNDEFINED,
-        .depth_format = sm->format,
+        .render_pass = sm->render_pass,
         .depth_test = true,
         .depth_write = true,
         .depth_bias_constant = SHADOW_BIAS_CONSTANT,
@@ -211,15 +224,15 @@ static bool cascade_sees(const ShadowCascades* cascades, int c, Vec3 ls_min, Vec
 
 void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters) {
     ShadowMap* sm = &r->shadows;
-    VkPipelineStageFlags2 depth_stages =
-        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    VkPipelineStageFlags depth_stages =
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 
     if (!draw_casters) {
         /* The shader won't look at the map, but it must still be in the
          * layout the descriptor promises. No need to clear it. */
         gpu_image_barrier_raw(cmd, sm->image.handle, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, SHADOW_CASCADE_COUNT,
-                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         return;
     }
@@ -227,37 +240,22 @@ void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* casca
     /* The previous frame may still be reading the map: wait for that, then
      * discard the old contents. */
     gpu_image_barrier_raw(cmd, sm->image.handle, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, SHADOW_CASCADE_COUNT,
-                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, depth_stages,
-                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, depth_stages,
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
     VkViewport viewport = {.width = (float)SHADOW_MAP_SIZE, .height = (float)SHADOW_MAP_SIZE, .maxDepth = 1.0f};
     VkRect2D scissor = {{0, 0}, {SHADOW_MAP_SIZE, SHADOW_MAP_SIZE}};
 
     for (int c = 0; c < SHADOW_CASCADE_COUNT; ++c) {
-        VkRenderingAttachmentInfo depth = {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = sm->layer_views[c],
-            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = {.depthStencil = {1.0f, 0}},
-        };
-        VkRenderingInfo rendering = {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = scissor,
-            .layerCount = 1,
-            .pDepthAttachment = &depth,
-        };
-        vkCmdBeginRendering(cmd, &rendering);
+        VkClearValue clear = {.depthStencil = {1.0f, 0}};
+        render_pass_begin(cmd, sm->render_pass, sm->framebuffers[c], scissor.extent, &clear, 1);
         {
             vkCmdSetViewport(cmd, 0, 1, &viewport);
             vkCmdSetScissor(cmd, 0, 1, &scissor);
-            /* Both faces cast: single-sided geometry (leaves, planes) needs it,
-             * and the bias handles the acne. */
-            vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
-            vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+            /* Both faces cast (the pipelines cull nothing): single-sided
+             * geometry (leaves, planes) needs it, and the bias handles the acne. */
 
             const Pipeline* bound_pipeline = NULL;
             const Material* bound_material = NULL;
@@ -302,11 +300,11 @@ void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* casca
                 }
             }
         }
-        vkCmdEndRendering(cmd);
+        vkCmdEndRenderPass(cmd);
     }
 
     gpu_image_barrier_raw(cmd, sm->image.handle, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, SHADOW_CASCADE_COUNT, depth_stages,
-                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }

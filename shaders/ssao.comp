@@ -53,8 +53,15 @@ void main() {
     vec3 n = normalize(texelFetch(normal_buffer, fp, 0).xyz * 2.0 - 1.0);
 
     // Tangent frame around n, rotated by this pixel's angle in the 4x4 tile.
-    const float tile[16] = float[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
-    float angle = (tile[(p.x & 3) + (p.y & 3) * 4] + 0.5) / 16.0 * TWO_PI;
+    // The order within the tile is a 4x4 Bayer matrix (0 8 2 10 / 12 4 14 6 /
+    // 3 11 1 9 / 15 7 13 5), so neighbouring pixels get angles far apart. It
+    // is built from the 2x2 one, b(x, y) = 2 * (x ^ y) + y, applied to the low
+    // bits of x and y and then the next ones: worked out rather than looked
+    // up, as a table indexed by a variable can cost a copy into memory per
+    // pixel on some mobile compilers.
+    ivec2 lo = p & 1, hi = (p >> 1) & 1;
+    int order = 4 * (2 * (lo.x ^ lo.y) + lo.y) + 2 * (hi.x ^ hi.y) + hi.y;
+    float angle = (float(order) + 0.5) / 16.0 * TWO_PI;
     vec3 helper = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
     vec3 t0 = normalize(cross(helper, n));
     vec3 b0 = cross(n, t0);

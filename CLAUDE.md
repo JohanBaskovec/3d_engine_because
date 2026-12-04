@@ -69,6 +69,14 @@ works, slowly: the demo runs at about 8 fps.
   validation layers don't enforce pool sizes, but phone drivers do
   (`VK_ERROR_OUT_OF_POOL_MEMORY`), so count by hand: each type's total over every set allocated.
   Counts that go with an array use `ARRAY_COUNT` (`core/array.h`), never a typed number.
+- **Descriptor writes**: one `VkWriteDescriptorSet` per binding. A write whose
+  `descriptorCount` spills into the next bindings is legal, but the Adreno 618 only filled the
+  first (it caused the black sky on Android).
+- **Shaders on phones**: what full-screen passes cost is mostly texture reads, so prefer
+  `textureGather` for neighbourhoods. Don't index constant arrays with a variable (compute the
+  value instead). `mediump` is fine for colours and luma, never for positions, texture
+  coordinates or tiny values like GGX's alpha². Desktop ignores `mediump`, so pixel checks
+  can't catch a precision problem: think it through.
 - **Frames in flight (2)**: per-frame resources are duplicated and guarded by `_Static_assert`s.
   Screen-sized targets and the auto exposure buffers are shared between frames, so each pass's
   first barrier must wait for the previous frame's reads of them.

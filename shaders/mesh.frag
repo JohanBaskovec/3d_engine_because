@@ -178,8 +178,11 @@ void main() {
 
     // Debug view: tint each cascade (red, green, blue, yellow).
     if (scene.shadow.w != 0.0 && n_dot_l > 0.0 && cascade >= 0) {
-        const vec3 tints[4] = vec3[4](vec3(1.0, 0.4, 0.4), vec3(0.4, 1.0, 0.4), vec3(0.4, 0.4, 1.0), vec3(1.0, 1.0, 0.4));
-        color *= tints[cascade];
+        // Worked out rather than looked up in a constant array: indexed by a
+        // variable, such an array can cost every pixel a copy into memory on
+        // some mobile compilers, debug view or not.
+        color *= vec3(cascade == 0 || cascade == 3 ? 1.0 : 0.4, cascade == 1 || cascade == 3 ? 1.0 : 0.4,
+                      cascade == 2 ? 1.0 : 0.4);
     }
     out_color = vec4(color, base.a);
 }

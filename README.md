@@ -723,6 +723,25 @@ colour to an 8-bit image, with its luma in alpha. For each pixel, FXAA:
 The result is decoded back to linear, since the sRGB swapchain encodes it again on write.
 `--no-fxaa` copies the image unchanged.
 
+FXAA runs once per pixel of the screen, so on a phone it is as expensive as the lighting
+(about 16 ms at 2400×1080 on an Adreno 618, against 2.5 ms for the plain copy), and what it
+costs is mostly its texture reads. So it reads as little as it can:
+
+- The 3×3 neighbourhood comes from two `textureGather`s, each returning the luma of a 2×2
+  block of texels, instead of nine reads. Pixels that aren't on an edge, nearly all of them,
+  take three reads in all.
+- When the picture was rendered smaller, the edge analysis runs on the small image's own texel
+  grid (around the texel under the pixel), where the staircases are; only the final blended
+  read uses the pixel's exact position.
+- The edge search is unrolled with a fixed step for each iteration, rather than a loop over a
+  table of steps: some mobile shader compilers copy a table indexed by a variable into memory
+  for every pixel. (`ssao.comp` computes its Bayer pattern and `mesh.frag` its cascade tints
+  for the same reason.)
+- Luma values are `mediump`: 16-bit floats, which mobile GPUs run at twice the rate and with
+  half the registers, leaving room for more pixels in flight. Desktop GPUs ignore the hint, so
+  the desktop picture doesn't change. Texture coordinates stay 32-bit: a 16-bit float can't
+  tell neighbouring pixels apart across a 2400-pixel screen.
+
 ## How quality presets and GPU timing work
 
 A phone's GPU has a small fraction of a desktop's power, but its screen has as many pixels
@@ -833,7 +852,10 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 - Hot-reloading of shaders
 - Adaptive resolution: lower the render scale when frames take too long, raise it when there's
   headroom
-- Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1)
+- Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1):
+  at a render scale of 0.75 that's about half the work
+- `mediump` in the lighting shader, where it's safe (colours, not positions or the GGX
+  distribution, whose tiny values at low roughness don't fit in 16 bits)
 - Loading a model on Android (from the APK's assets, or a file the user picks)
 - Gyroscope look on phones, and gamepad support on both platforms
 - Subpasses for tile-based mobile GPUs: e.g. the lighting pass reading the prepass's results

@@ -4,8 +4,10 @@
 // Physically based shading following the glTF 2.0 metallic-roughness model
 // (glTF spec, Appendix B): a Lambert diffuse lobe plus a GGX / Smith /
 // Schlick-Fresnel specular lobe, lit by an optional directional "sun" (with
-// shadows) and by image-based lighting from the environment (with ambient
-// occlusion). Writes linear HDR colour; tonemap.frag maps it for display.
+// shadows), by any number of point, spot and directional lights (glTF
+// KHR_lights_punctual, no shadows) and by image-based lighting from the
+// environment (with ambient occlusion). Writes linear HDR colour;
+// tonemap.frag maps it for display.
 
 #include "scene.glsl"
 
@@ -62,6 +64,59 @@ float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
     return lit;
 }
 
+// --- Direct light -------------------------------------------------------------
+
+struct SurfacePoint {
+    vec3 n;             // shading normal
+    vec3 v;             // towards the eye
+    float n_dot_v;
+    vec3 diffuse_color;
+    vec3 f0;            // reflectance at normal incidence
+    float alpha2;       // (roughness^2)^2
+};
+
+// Light reflected towards the eye from light arriving along `l` (towards the
+// light) with unit irradiance at normal incidence: BRDF * cos(theta).
+vec3 direct_light(SurfacePoint s, vec3 l) {
+    float n_dot_l = clamp(dot(s.n, l), 0.0, 1.0);
+    if (n_dot_l <= 0.0) return vec3(0.0);
+    vec3 h = normalize(l + s.v);
+    float n_dot_h = clamp(dot(s.n, h), 0.0, 1.0);
+    float v_dot_h = clamp(dot(s.v, h), 0.0, 1.0);
+    // Fresnel (Schlick): reflection gets stronger at grazing angles.
+    vec3 F = s.f0 + (1.0 - s.f0) * pow(1.0 - v_dot_h, 5.0);
+    // Normal distribution (GGX / Trowbridge-Reitz): how many microfacets face h.
+    float a2 = s.alpha2;
+    float dd = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * dd * dd);
+    // Visibility (height-correlated Smith-GGX, with the 1 / (4 NdotL NdotV) folded in).
+    float vis_denom = n_dot_l * sqrt(s.n_dot_v * s.n_dot_v * (1.0 - a2) + a2) +
+                      s.n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    float Vis = vis_denom > 0.0 ? 0.5 / vis_denom : 0.0;
+    vec3 diffuse = (1.0 - F) * s.diffuse_color / PI;
+    vec3 specular = F * D * Vis;
+    return (diffuse + specular) * n_dot_l;
+}
+
+// Light from light_buffer.lights[i] (glTF KHR_lights_punctual falloff).
+vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos) {
+    Light light = light_buffer.lights[i];
+    uint type = uint(light.direction_type.w);
+    vec3 dir = light.direction_type.xyz; // the way the light travels
+    if (type == LIGHT_DIRECTIONAL) return direct_light(s, -dir) * light.color.rgb;
+
+    vec3 to_light = light.position_range.xyz - world_pos;
+    float d2 = max(dot(to_light, to_light), 1e-4);
+    float range = light.position_range.w;
+    // Inverse square, windowed to reach exactly zero at the range.
+    float window = clamp(1.0 - pow(d2 / (range * range), 2.0), 0.0, 1.0);
+    if (window <= 0.0) return vec3(0.0);
+    vec3 l = to_light * inversesqrt(d2);
+    // Spot cone (for point lights the scale is 0 and the offset 1: no cone).
+    float cone = clamp(dot(dir, -l) * light.spot.x + light.spot.y, 0.0, 1.0);
+    return direct_light(s, l) * light.color.rgb * (window / d2 * cone * cone);
+}
+
 void main() {
     vec4 base = texture(base_color_texture, v_uv) * material.base_color_factor * v_color;
     if (base.a < material.alpha_cutoff) discard;
@@ -83,30 +138,20 @@ void main() {
     vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
 
     vec3 v = normalize(scene.camera_position.xyz - v_world_position);
-    vec3 l = normalize(scene.sun_direction.xyz);
-    vec3 h = normalize(l + v);
-    float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
     float n_dot_v = clamp(abs(dot(n, v)), 1e-4, 1.0);
-    float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
-    float v_dot_h = clamp(dot(v, h), 0.0, 1.0);
+    SurfacePoint s = SurfacePoint(n, v, n_dot_v, diffuse_color, f0, alpha2);
 
-    // --- Direct light from the sun -----------------------------------------
-    // Fresnel (Schlick): reflection gets stronger at grazing angles.
-    vec3 F = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
-    // Normal distribution (GGX / Trowbridge-Reitz): how many microfacets face h.
-    float dd = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
-    float D = alpha2 / (PI * dd * dd);
-    // Visibility (height-correlated Smith-GGX, with the 1 / (4 NdotL NdotV) folded in).
-    float vis_denom = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - alpha2) + alpha2) +
-                      n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - alpha2) + alpha2);
-    float Vis = vis_denom > 0.0 ? 0.5 / vis_denom : 0.0;
-
-    vec3 diffuse = (1.0 - F) * diffuse_color / PI;
-    vec3 specular = F * D * Vis;
+    // --- Direct light from the sun, with shadows ---------------------------
+    vec3 l = normalize(scene.sun_direction.xyz);
+    float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
     vec3 ng = normalize(v_normal) * (gl_FrontFacing ? 1.0 : -1.0);
     int cascade = -1;
     float shadow = n_dot_l > 0.0 ? sun_shadow(v_world_position, ng, cascade) : 1.0;
-    vec3 color = (diffuse + specular) * scene.sun_color.rgb * n_dot_l * shadow;
+    vec3 color = direct_light(s, l) * scene.sun_color.rgb * shadow;
+
+    // --- Other lights ------------------------------------------------------
+    uint light_count = uint(scene.light_info.x);
+    for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, i, v_world_position);
 
     // --- Image-based lighting from the environment ------------------------
     // Diffuse: the irradiance map holds, per normal direction, the cosine-

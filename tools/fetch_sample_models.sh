@@ -38,7 +38,8 @@ echo "Single-file models (.glb):"
 for m in BoxTextured Duck DamagedHelmet Avocado AlphaBlendModeTest \
          MetalRoughSpheres NormalTangentTest NormalTangentMirrorTest EmissiveStrengthTest \
          CesiumMan Fox BrainStem BoxAnimated RiggedSimple InterpolationTest \
-         AnimatedMorphCube MorphPrimitivesTest MorphStressTest; do
+         AnimatedMorphCube MorphPrimitivesTest MorphStressTest \
+         LightsPunctualLamp DirectionalLight PlaysetLightTest; do
     fetch "$BASE/$m/glTF-Binary/$m.glb" "$DEST/$m.glb"
 done
 
@@ -67,3 +68,4 @@ else
 fi
 echo "Done. Try: ./build/engine assets/models/DamagedHelmet.glb"
 echo "      or:  ./build/engine --floor assets/models/Fox.glb   (N: next animation)"
+echo "      or:  ./build/engine --floor --night assets/models/LightsPunctualLamp.glb"

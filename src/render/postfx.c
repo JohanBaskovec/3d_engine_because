@@ -1,5 +1,6 @@
 #include "render/postfx.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "core/log.h"
@@ -7,17 +8,21 @@
 #define BLOOM_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT /* storage + linear filtering guaranteed */
 #define LDR_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
-/* Auto exposure. The histogram spans 18 stops of luminance, from about
- * 0.001 to 256; brighter and darker pixels count in the end bins. A scene
+/* Auto exposure. The histogram spans 24 stops of luminance, from about
+ * 0.0002 to 4096; brighter and darker pixels count in the end bins. A scene
  * whose average luminance is KEY is left as is (calibrated on the demo scene,
  * so it looks as it did with a fixed exposure of 1); others are corrected by
- * ADAPTATION of their difference from it in stops. Fully correcting (1) would
- * make the dim Sponza interior as bright as a sunlit square. */
-#define HISTOGRAM_BINS 256
-#define HISTOGRAM_MIN_LOG2 -10.0f
-#define HISTOGRAM_LOG2_RANGE 18.0f
+ * ADAPTATION of their difference from it in stops, up to PARTIAL_STOPS, and
+ * fully beyond. Fully correcting everything would make the dim Sponza
+ * interior (3.8 stops darker) as bright as a sunlit square; not correcting
+ * fully far out would leave scenes lit in physical units (10 stops brighter)
+ * blown out. No scene ends up more than 0.6 * 4 = 2.4 stops off. */
+#define HISTOGRAM_BINS 256 /* twice over: geometry, then sky */
+#define HISTOGRAM_MIN_LOG2 -12.0f
+#define HISTOGRAM_LOG2_RANGE 24.0f
 #define AUTO_EXPOSURE_KEY 0.38f
 #define AUTO_EXPOSURE_ADAPTATION 0.4f
+#define AUTO_EXPOSURE_PARTIAL_STOPS 4.0f
 #define ADAPT_SPEED_UP 3.0f   /* to a brighter scene: about a third of a second */
 #define ADAPT_SPEED_DOWN 1.5f /* to a darker one: slower, like eyes */
 #define METER_LOW_CUT 0.10f   /* ignore the darkest 10% of pixels... */
@@ -35,6 +40,7 @@ typedef struct TonemapPush {
     float bloom_scale;
     float key; /* 0 = auto exposure off */
     float adaptation;
+    float partial_stops;
 } TonemapPush;
 
 typedef struct HistogramPush {
@@ -119,13 +125,13 @@ void postfx_create(GpuContext* ctx, PostFx* out) {
     VK_CHECK(vkCreateSampler(ctx->device, &sampler, NULL, &out->linear_sampler));
 
     out->bloom_set_layout = create_set_layout(ctx, 1, 1, 0, VK_SHADER_STAGE_COMPUTE_BIT);
-    out->histogram_set_layout = create_set_layout(ctx, 1, 0, 1, VK_SHADER_STAGE_COMPUTE_BIT);
+    out->histogram_set_layout = create_set_layout(ctx, 2, 0, 1, VK_SHADER_STAGE_COMPUTE_BIT);
     out->exposure_set_layout = create_set_layout(ctx, 0, 0, 2, VK_SHADER_STAGE_COMPUTE_BIT);
     out->tonemap_set_layout = create_set_layout(ctx, 3, 0, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
     out->final_set_layout = create_set_layout(ctx, 1, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT);
 
     VkDescriptorPoolSize sizes[3] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2 * BLOOM_MAX_MIPS + 5},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2 * BLOOM_MAX_MIPS + 6},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 2 * BLOOM_MAX_MIPS},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4},
     };
@@ -147,14 +153,21 @@ void postfx_create(GpuContext* ctx, PostFx* out) {
 
     /* Auto exposure buffers, and the descriptors that only point at them. */
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    gpu_buffer_create(ctx, HISTOGRAM_BINS * sizeof(uint32_t), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    gpu_buffer_create(ctx, 2 * HISTOGRAM_BINS * sizeof(uint32_t), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                       &out->histogram_bins);
-    gpu_buffer_create(ctx, sizeof(float), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &out->adapted_luminance);
+    gpu_buffer_create(ctx, sizeof(float), usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                      &out->adapted_luminance);
     out->exposure_reset = true;
+    for (uint32_t i = 0; i < POSTFX_FRAMES; ++i) {
+        gpu_buffer_create(ctx, sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &out->exposure_readback[i]);
+        *(float*)out->exposure_readback[i].mapped = 0.0f;
+    }
     VkDescriptorBufferInfo bins = {out->histogram_bins.handle, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo adapted = {out->adapted_luminance.handle, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet writes[4] = {
-        buffer_write(out->histogram_set, 1, &bins),
+        buffer_write(out->histogram_set, 2, &bins),
         buffer_write(out->exposure_set, 0, &bins),
         buffer_write(out->exposure_set, 1, &adapted),
         buffer_write(out->tonemap_set, 3, &adapted),
@@ -212,6 +225,7 @@ void postfx_destroy(GpuContext* ctx, PostFx* pfx) {
     pipeline_destroy(ctx, &pfx->exposure);
     gpu_buffer_destroy(ctx, &pfx->histogram_bins);
     gpu_buffer_destroy(ctx, &pfx->adapted_luminance);
+    for (uint32_t i = 0; i < POSTFX_FRAMES; ++i) gpu_buffer_destroy(ctx, &pfx->exposure_readback[i]);
     vkDestroyDescriptorPool(ctx->device, pfx->pool, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, pfx->bloom_set_layout, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, pfx->histogram_set_layout, NULL);
@@ -234,7 +248,7 @@ static VkWriteDescriptorSet image_write(VkDescriptorSet set, uint32_t binding, V
 }
 
 void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView hdr_view, VkImageView ao_view,
-                   VkSampler nearest_sampler) {
+                   VkImageView depth_view, VkSampler nearest_sampler) {
     postfx_destroy_targets(ctx, pfx);
 
     /* Bloom chain: half size down to a few pixels. The whole image stays in
@@ -261,7 +275,7 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView 
 
     /* Image infos must outlive the vkUpdateDescriptorSets call. */
     VkDescriptorImageInfo infos[4 * BLOOM_MAX_MIPS];
-    VkWriteDescriptorSet writes[4 * BLOOM_MAX_MIPS + 5];
+    VkWriteDescriptorSet writes[4 * BLOOM_MAX_MIPS + 6];
     uint32_t n = 0;
     for (uint32_t i = 0; i < mips; ++i) {
         infos[n] = (VkDescriptorImageInfo){
@@ -295,6 +309,9 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkImageView 
         writes[n++] = image_write(pfx->tonemap_set, i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tonemap_infos[i]);
     }
     writes[n++] = image_write(pfx->histogram_set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tonemap_infos[0]);
+    VkDescriptorImageInfo depth_info = {.sampler = nearest_sampler, .imageView = depth_view,
+                                        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+    writes[n++] = image_write(pfx->histogram_set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth_info);
     VkDescriptorImageInfo final_info = {.sampler = pfx->linear_sampler,
                                         .imageView = pfx->ldr.view,
                                         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -373,7 +390,21 @@ static void buffer_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage,
 /* Measures the HDR image's brightness and updates the adapted luminance
  * that tone mapping reads. Both buffers are shared by the frames in flight,
  * so each frame waits for the previous one's use of them. */
-static void record_auto_exposure(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D extent, float dt) {
+/* The correction tonemap.frag applies for an adapted luminance (keep in step). */
+static float exposure_stops(float adapted_luminance) {
+    if (!(adapted_luminance > 0.0f)) return 0.0f;
+    float stops = log2f(AUTO_EXPOSURE_KEY / fmaxf(adapted_luminance, 1e-6f));
+    float a = fabsf(stops);
+    float corrected = AUTO_EXPOSURE_ADAPTATION * fminf(a, AUTO_EXPOSURE_PARTIAL_STOPS) +
+                      fmaxf(a - AUTO_EXPOSURE_PARTIAL_STOPS, 0.0f);
+    return stops < 0.0f ? -corrected : corrected;
+}
+
+float postfx_exposure_stops(const PostFx* pfx, uint32_t frame) {
+    return exposure_stops(*(const float*)pfx->exposure_readback[frame % POSTFX_FRAMES].mapped);
+}
+
+static void record_auto_exposure(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D extent, float dt, uint32_t frame) {
     const VkAccessFlags2 rw = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     if (pfx->exposure_reset) {
         /* The previous frame's passes may still be using them. */
@@ -408,7 +439,15 @@ static void record_auto_exposure(PostFx* pfx, VkCommandBuffer cmd, VkExtent2D ex
     vkCmdPushConstants(cmd, pfx->exposure.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
     vkCmdDispatch(cmd, 1, 1, 1);
     buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    /* A copy for the CPU (to show the exposure), read once this frame is done. */
+    VkBufferCopy copy = {.size = sizeof(float)};
+    vkCmdCopyBuffer(cmd, pfx->adapted_luminance.handle, pfx->exposure_readback[frame % POSTFX_FRAMES].handle, 1,
+                    &copy);
+    buffer_barrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                   VK_ACCESS_2_HOST_READ_BIT);
 }
 
 static void begin_fullscreen(VkCommandBuffer cmd, VkImageView view, VkExtent2D extent, const Pipeline* pipeline,
@@ -442,7 +481,7 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, Vk
                    VkExtent2D extent, const PostFxSettings* settings) {
     bool bloom = settings->bloom_strength > 0.0f && !settings->show_ao;
     bool auto_exposure = settings->auto_exposure && !settings->show_ao;
-    if (auto_exposure) record_auto_exposure(pfx, cmd, extent, settings->dt);
+    if (auto_exposure) record_auto_exposure(pfx, cmd, extent, settings->dt, settings->frame);
     record_bloom(pfx, cmd, extent, bloom);
 
     /* Tone mapping into the LDR image (the previous frame's FXAA pass may
@@ -453,7 +492,7 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, Vk
     begin_fullscreen(cmd, pfx->ldr.view, extent, &pfx->tonemap, pfx->tonemap_set);
     TonemapPush tp = {settings->exposure, settings->show_ao ? 1u : 0u, bloom ? settings->bloom_strength : 0.0f,
                       1.0f / (float)pfx->bloom_mips, auto_exposure ? AUTO_EXPOSURE_KEY : 0.0f,
-                      AUTO_EXPOSURE_ADAPTATION};
+                      AUTO_EXPOSURE_ADAPTATION, AUTO_EXPOSURE_PARTIAL_STOPS};
     vkCmdPushConstants(cmd, pfx->tonemap.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tp), &tp);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);

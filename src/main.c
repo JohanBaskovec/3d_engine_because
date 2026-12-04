@@ -33,6 +33,7 @@ typedef struct Options {
     int animation;          /* which of the model's animations plays; -1 = rest pose */
     float anim_time;        /* start this many seconds into it */
     float anim_speed;       /* playback speed (0 = frozen) */
+    bool night;             /* --night: no sun, dim sky */
     bool has_sun;           /* --sun given */
     Vec3 sun_direction;
 } Options;
@@ -52,6 +53,7 @@ static void print_usage(const char* exe) {
            "  --sun-intensity X strength of the directional sun (default 3.5; 0 with --env,\n"
            "                    since the panorama has its own sun)\n"
            "  --env-intensity X strength of the environment light (default 1)\n"
+           "  --night           no sun and a dim sky, to show off the other lights\n"
            "  --shadow-distance X  how far from the camera the sun casts shadows\n"
            "                    (default: fitted to the scene; 0 = no shadows)\n"
            "  --show-cascades   tint each shadow cascade (debug view)\n"
@@ -107,6 +109,8 @@ static Options parse_options(int argc, char** argv) {
             opts.env_path = argv[++i];
         } else if (strcmp(argv[i], "--exposure") == 0 && i + 1 < argc) {
             opts.exposure = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--night") == 0) {
+            opts.night = true;
         } else if (strcmp(argv[i], "--no-auto-exposure") == 0) {
             opts.no_auto_exposure = true;
         } else if (strcmp(argv[i], "--sun-intensity") == 0 && i + 1 < argc) {
@@ -158,11 +162,20 @@ static Options parse_options(int argc, char** argv) {
  * panes that overlap each other (blended, so drawn back to front).
  * ------------------------------------------------------------------------- */
 
+/* Four coloured point lights circling the centre cube and a spot light
+ * sweeping the floor. */
+#define DEMO_POINT_LIGHTS 4
+#define DEMO_LIGHTS (DEMO_POINT_LIGHTS + 1)
+static const Vec3 k_demo_light_colors[DEMO_LIGHTS] = {
+    {1.0f, 0.55f, 0.2f}, {0.2f, 0.7f, 1.0f}, {1.0f, 0.25f, 0.7f}, {0.4f, 1.0f, 0.3f}, {1.0f, 0.95f, 0.85f},
+};
+
 typedef struct DemoScene {
     Model floor;
     Model cube;
     Model spheres;
     Model glass;
+    Model bulbs[DEMO_LIGHTS]; /* a small glowing sphere at each light */
 } DemoScene;
 
 #define SPHERE_COLUMNS 7
@@ -239,6 +252,18 @@ static void demo_scene_create(Renderer* r, DemoScene* scene) {
     }
     model_builder_finish(&b, r, &scene->glass);
     model_builder_free(&b, &r->ctx);
+
+    /* Bulbs: black, so they only show their own glow. */
+    for (int i = 0; i < DEMO_LIGHTS; ++i) {
+        model_builder_init(&b);
+        MaterialDesc mat = material_desc_default();
+        mat.base_color_factor = vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        mat.emissive_factor = vec3_scale(k_demo_light_colors[i], 6.0f);
+        uint32_t prim = geometry_add_sphere(&b, 0.07f, 16, 8, model_builder_add_material(&b, &mat));
+        model_builder_add_draw(&b, prim, mat4_identity());
+        model_builder_finish(&b, r, &scene->bulbs[i]);
+        model_builder_free(&b, &r->ctx);
+    }
 }
 
 static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
@@ -261,6 +286,28 @@ static void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
         renderer_draw_model(r, &scene->cube, m);
     }
     renderer_draw_model(r, &scene->glass, mat4_identity());
+
+    for (int i = 0; i < DEMO_LIGHTS; ++i) {
+        Light light = {.color = k_demo_light_colors[i]};
+        if (i < DEMO_POINT_LIGHTS) {
+            float a = (float)i / DEMO_POINT_LIGHTS * 2.0f * VM_PI - t * 0.5f;
+            light.type = LIGHT_POINT;
+            light.position = vec3(2.3f * cosf(a), 0.5f + 0.2f * sinf(t * 2.0f + (float)i), 2.3f * sinf(a));
+            light.intensity = 2.5f;
+        } else {
+            /* Hangs above the scene and sweeps a circle on the floor. */
+            float a = t * 0.4f;
+            Vec3 target = vec3(5.0f * cosf(a), 0.0f, 5.0f * sinf(a));
+            light.type = LIGHT_SPOT;
+            light.position = vec3(0.0f, 5.0f, 0.0f);
+            light.direction = vec3_normalize(vec3_sub(target, light.position));
+            light.intensity = 60.0f;
+            light.inner_cone = 0.2f;
+            light.outer_cone = 0.32f;
+        }
+        renderer_draw_light(r, &light);
+        renderer_draw_model(r, &scene->bulbs[i], mat4_translate(light.position));
+    }
 }
 
 static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
@@ -268,6 +315,7 @@ static void demo_scene_destroy(Renderer* r, DemoScene* scene) {
     model_destroy(r, &scene->cube);
     model_destroy(r, &scene->spheres);
     model_destroy(r, &scene->glass);
+    for (int i = 0; i < DEMO_LIGHTS; ++i) model_destroy(r, &scene->bulbs[i]);
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {
@@ -293,6 +341,27 @@ static void frame_model(FlyCamera* cam, Vec3 lo, Vec3 hi) {
 }
 
 #define CROSS_FADE_SECONDS 0.3f
+
+/* Only the sun casts shadows, so a model's own directional light (the first,
+ * if it has several) takes its place, at its rest-pose direction. */
+static void take_model_sun(Renderer* r, Model* model, Lighting* lighting, bool procedural_sky) {
+    for (uint32_t i = 0; i < model->light_count; ++i) {
+        const ModelLight* ml = &model->lights[i];
+        if (ml->light.type != LIGHT_DIRECTIONAL) continue;
+        /* It shines down its node's -Z, so the sun is towards +Z. */
+        Vec3 towards = vec3(MAT4_AT(ml->transform, 0, 2), MAT4_AT(ml->transform, 1, 2), MAT4_AT(ml->transform, 2, 2));
+        if (vec3_length(towards) == 0.0f) continue;
+        lighting->sun_direction = vec3_normalize(towards);
+        lighting->sun_color = ml->light.color;
+        lighting->sun_intensity = ml->light.intensity;
+        if (procedural_sky) renderer_set_sky_environment(r, lighting->sun_direction);
+        LOG_INFO("The model's directional light is the sun: (%.2f, %.2f, %.2f), intensity %.2f",
+                 lighting->sun_direction.x, lighting->sun_direction.y, lighting->sun_direction.z,
+                 lighting->sun_intensity);
+        model->lights[i] = model->lights[--model->light_count]; /* so it isn't drawn twice */
+        return;
+    }
+}
 
 int main(int argc, char** argv) {
     Options opts = parse_options(argc, argv);
@@ -383,6 +452,11 @@ int main(int argc, char** argv) {
         LOG_INFO("Brightest direction: (%.2f, %.2f, %.2f)", lighting.sun_direction.x, lighting.sun_direction.y,
                  lighting.sun_direction.z);
     }
+    if (has_model) take_model_sun(&renderer, &model, &lighting, !opts.env_path);
+    if (opts.night) {
+        lighting.sun_intensity = 0.0f;
+        lighting.environment_intensity = 0.05f * opts.env_intensity;
+    }
     if (opts.has_sun) {
         lighting.sun_direction = opts.sun_direction;
         /* The procedural sky's glow follows the sun. */
@@ -437,15 +511,19 @@ int main(int argc, char** argv) {
         if (posed) renderer_draw_model_posed(&renderer, &model, &pose, mat4_identity());
         else if (has_model) renderer_draw_model(&renderer, &model, mat4_identity());
         if (has_floor) renderer_draw_model(&renderer, &floor, floor_transform);
-        else demo_scene_draw(&renderer, &demo, t);
+        else if (!has_model) demo_scene_draw(&renderer, &demo, t);
         renderer_end_frame(&renderer);
 
         ++frame_count;
         ++fps_frames;
         if (now - fps_timer >= 1.0) {
-            char title[160];
-            snprintf(title, sizeof(title), "engine | %.0f fps | %u/%u drawn | speed %.2f",
-                     fps_frames / (now - fps_timer), renderer.stats_drawn, renderer.stats_total, camera.move_speed);
+            char title[192], exposure[32] = "";
+            if (lighting.auto_exposure) {
+                snprintf(exposure, sizeof(exposure), " | exposure %+.1f EV", renderer.stats_exposure_stops);
+            }
+            snprintf(title, sizeof(title), "engine | %.0f fps | %u/%u drawn | %u lights%s | speed %.2f",
+                     fps_frames / (now - fps_timer), renderer.stats_drawn, renderer.stats_total,
+                     renderer.stats_lights, exposure, camera.move_speed);
             window_set_title(&window, title);
             fps_timer = now;
             fps_frames = 0;

@@ -6,6 +6,7 @@
 #include "core/log.h"
 
 _Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
+_Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
 
 typedef struct MeshPushConstants {
     Mat4 model;
@@ -53,13 +54,17 @@ static void create_frames(Renderer* r) {
         gpu_buffer_create(ctx, sizeof(SceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           &f->scene_buffer);
+        gpu_buffer_create(ctx, sizeof(GpuLight) * MAX_LIGHTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &f->light_buffer);
     }
 }
 
 #define SCENE_ENVIRONMENT_BINDINGS 4 /* bindings 1..4 */
 #define SCENE_SHADOW_BINDING 5
 #define SCENE_AO_BINDING 6
-#define SCENE_BINDING_COUNT 7
+#define SCENE_LIGHT_BINDING 7
+#define SCENE_BINDING_COUNT 8
 #define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 #define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
 
@@ -120,13 +125,16 @@ static void create_descriptors(Renderer* r) {
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
 
     /* Set 0: per-frame scene data (binding 0), the environment maps
-     * (bindings 1..4), the shadow map (binding 5) and the ambient occlusion
-     * (binding 6); see scene.glsl. The SSAO compute shaders use it too. */
+     * (bindings 1..4), the shadow map (binding 5), the ambient occlusion
+     * (binding 6) and the lights (binding 7); see scene.glsl. The SSAO
+     * compute shaders use it too. */
     VkDescriptorSetLayoutBinding bindings[SCENE_BINDING_COUNT];
     for (uint32_t i = 0; i < SCENE_BINDING_COUNT; ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = i,
-            .descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorType = i == 0                     ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                              : i == SCENE_LIGHT_BINDING ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                                         : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
         };
@@ -138,10 +146,11 @@ static void create_descriptors(Renderer* r) {
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &r->scene_set_layout));
 
-    VkDescriptorPoolSize pool_sizes[2] = {
+    VkDescriptorPoolSize pool_sizes[3] = {
         {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
         {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .descriptorCount = FRAMES_IN_FLIGHT * (SCENE_BINDING_COUNT - 1)},
+         .descriptorCount = FRAMES_IN_FLIGHT * (SCENE_BINDING_COUNT - 2)},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -171,14 +180,18 @@ static void create_descriptors(Renderer* r) {
             .imageView = r->shadows.image.view,
             .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
-        VkWriteDescriptorSet writes[2] = {
+        VkDescriptorBufferInfo light_info = {.buffer = f->light_buffer.handle, .offset = 0, .range = VK_WHOLE_SIZE};
+        VkWriteDescriptorSet writes[3] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set, .dstBinding = 0,
              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &buffer_info},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
              .dstBinding = SCENE_SHADOW_BINDING, .descriptorCount = 1,
              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
+             .dstBinding = SCENE_LIGHT_BINDING, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &light_info},
         };
-        vkUpdateDescriptorSets(ctx->device, 2, writes, 0, NULL);
+        vkUpdateDescriptorSets(ctx->device, 3, writes, 0, NULL);
     }
 }
 
@@ -208,7 +221,8 @@ static void create_targets(Renderer* r) {
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->normal_target);
     ssao_resize(ctx, &r->ssao, extent, r->swapchain.depth.view, r->normal_target.view, r->nearest_sampler);
 
-    postfx_resize(ctx, &r->postfx, extent, r->hdr_target.view, r->ssao.result.view, r->nearest_sampler);
+    postfx_resize(ctx, &r->postfx, extent, r->hdr_target.view, r->ssao.result.view, r->swapchain.depth.view,
+                  r->nearest_sampler);
 
     VkDescriptorImageInfo ao_info = {.sampler = r->nearest_sampler, .imageView = r->ssao.result.view,
                                      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -382,6 +396,7 @@ void renderer_shutdown(Renderer* r) {
     free(r->draws);
     free(r->skin_jobs);
     free(r->sorted);
+    free(r->lights);
     texture_destroy(ctx, &r->white_texture);
     texture_destroy(ctx, &r->flat_normal_texture);
     for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
@@ -395,6 +410,7 @@ void renderer_shutdown(Renderer* r) {
     for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
         FrameData* f = &r->frames[i];
         gpu_buffer_destroy(ctx, &f->scene_buffer);
+        gpu_buffer_destroy(ctx, &f->light_buffer);
         vkDestroyFence(ctx->device, f->in_flight, NULL);
         vkDestroySemaphore(ctx->device, f->image_available, NULL);
         vkDestroyCommandPool(ctx->device, f->command_pool, NULL);
@@ -495,6 +511,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
 
     /* Wait until the GPU has finished with this frame's command buffer and uniforms. */
     VK_CHECK(vkWaitForFences(ctx->device, 1, &f->in_flight, VK_TRUE, UINT64_MAX));
+    if (f->measured_exposure) r->stats_exposure_stops = postfx_exposure_stops(&r->postfx, r->frame_index);
 
     VkResult acquire = vkAcquireNextImageKHR(ctx->device, r->swapchain.handle, UINT64_MAX, f->image_available,
                                              VK_NULL_HANDLE, &r->image_index);
@@ -512,6 +529,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
     r->frame_camera = *camera;
     r->frame_lighting = *lighting;
     r->queue_count = 0;
+    r->light_count = 0;
     r->frame_active = true;
     return true;
 }
@@ -527,8 +545,31 @@ static void* reserve(void* data, uint32_t* capacity, uint32_t needed, size_t ele
     return data;
 }
 
+void renderer_draw_light(Renderer* r, const Light* light) {
+    if (!r->frame_active) return;
+    r->lights = reserve(r->lights, &r->light_capacity, r->light_count + 1, sizeof(Light));
+    r->lights[r->light_count++] = *light;
+}
+
+/* The model's lights, placed by its nodes (animated ones by the pose). */
+static void draw_model_lights(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform) {
+    for (uint32_t i = 0; i < model->light_count; ++i) {
+        const ModelLight* ml = &model->lights[i];
+        Mat4 node = pose && ml->node != MODEL_NO_NODE ? pose->node_world[ml->node] : ml->transform;
+        Mat4 world = mat4_mul(transform, node);
+        Light light = ml->light;
+        light.position = vec3(MAT4_AT(world, 0, 3), MAT4_AT(world, 1, 3), MAT4_AT(world, 2, 3));
+        /* Down -Z; scale doesn't change anything else about a light (glTF spec). */
+        Vec3 dir = vec3(-MAT4_AT(world, 0, 2), -MAT4_AT(world, 1, 2), -MAT4_AT(world, 2, 2));
+        light.direction = vec3_length(dir) > 0.0f ? vec3_normalize(dir) : vec3(0.0f, 0.0f, -1.0f);
+        renderer_draw_light(r, &light);
+    }
+}
+
 void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform) {
-    if (!r->frame_active || model->draw_count == 0 || !model->vertex_buffer.handle) return;
+    if (!r->frame_active) return;
+    draw_model_lights(r, model, pose, transform);
+    if (model->draw_count == 0 || !model->vertex_buffer.handle) return;
     r->queue = reserve(r->queue, &r->queue_capacity, r->queue_count + 1, sizeof(QueuedDraw));
     r->queue[r->queue_count++] = (QueuedDraw){model, pose, transform};
 }
@@ -685,6 +726,48 @@ static void resolve_draws(Renderer* r) {
             aabb_transform(fd->world, fd->local_min, fd->local_max, &fd->world_min, &fd->world_max);
         }
     }
+}
+
+/* Below this illuminance a light is negligible: where a light without a
+ * range of its own ends. (The sun is about 3.5, a lit room's walls ~0.1.) */
+#define LIGHT_CUTOFF 0.01f
+
+/* Writes this frame's lights that can reach anything in view into the
+ * frame's light buffer, in the form the shader wants; returns how many. */
+static uint32_t upload_lights(Renderer* r, FrameData* f) {
+    GpuLight* out = f->light_buffer.mapped;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < r->light_count; ++i) {
+        const Light* l = &r->lights[i];
+        Vec3 color = vec3_scale(l->color, l->intensity);
+        float peak = fmaxf(color.x, fmaxf(color.y, color.z));
+        if (peak <= 0.0f) continue;
+        float range = 0.0f;
+        if (l->type != LIGHT_DIRECTIONAL) {
+            range = l->range > 0.0f ? l->range : sqrtf(peak / LIGHT_CUTOFF);
+            /* Its light stays within `range` of it: skip it if that cube is out of view. */
+            Vec3 reach = vec3(range, range, range);
+            if (!box_visible(r->frustum, vec3_sub(l->position, reach), vec3_add(l->position, reach))) continue;
+        }
+        if (count == MAX_LIGHTS) {
+            static bool warned;
+            if (!warned) LOG_WARN("More than %d lights in view; ignoring the rest", MAX_LIGHTS);
+            warned = true;
+            break;
+        }
+        /* glTF's spot falloff: cos(angle to axis) * scale + offset, clamped, then squared. */
+        float cos_outer = cosf(l->outer_cone), cos_inner = cosf(l->inner_cone);
+        float scale = 1.0f / fmaxf(cos_inner - cos_outer, 1e-3f);
+        out[count++] = (GpuLight){
+            .position_range = vec4_from_vec3(l->position, range),
+            .direction_type = vec4_from_vec3(vec3_length(l->direction) > 0.0f ? vec3_normalize(l->direction)
+                                                                              : vec3(0.0f, -1.0f, 0.0f),
+                                             (float)l->type),
+            .color = vec4_from_vec3(color, 0.0f),
+            .spot = l->type == LIGHT_SPOT ? vec4(scale, -cos_outer * scale, 0.0f, 0.0f) : vec4(0.0f, 1.0f, 0.0f, 0.0f),
+        };
+    }
+    return count;
 }
 
 static void record_skinning(Renderer* r, VkCommandBuffer cmd) {
@@ -935,8 +1018,10 @@ void renderer_end_frame(Renderer* r) {
                             has_bounds, scene_min, scene_max, &cascades);
 
     SceneData scene = build_scene_data(r, &r->frame_camera, lighting, renderer_aspect_ratio(r), &cascades, shadows_on);
-    memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
     frustum_planes(scene.view_proj, r->frustum);
+    r->stats_lights = upload_lights(r, f);
+    scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
+    memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
     r->stats_drawn = r->stats_total = 0;
 
     VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
@@ -957,11 +1042,13 @@ void renderer_end_frame(Renderer* r) {
     PostFxSettings post = {
         .exposure = lighting->exposure,
         .auto_exposure = lighting->auto_exposure,
+        .frame = r->frame_index,
         .dt = dt < 0.25f ? dt : 0.25f, /* after a hitch, adapt no faster than at 4 fps */
         .bloom_strength = lighting->bloom_strength,
         .fxaa = r->fxaa,
         .show_ao = r->show_ao,
     };
+    f->measured_exposure = post.auto_exposure && !post.show_ao;
     postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->swapchain.views[r->image_index],
                   r->swapchain.extent, &post);
 

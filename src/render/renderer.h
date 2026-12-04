@@ -32,7 +32,18 @@ typedef struct SceneData {
     Vec4 cascade_texel_size; /* world-space size of a shadow map texel, per cascade */
     Vec4 shadow;             /* x: on, y: 1 / map size, z: cascade blend band, w: tint cascades */
     Vec4 ao;                 /* x: radius, y: power, z: on */
+    Vec4 light_info;         /* x: number of lights in the light buffer */
 } SceneData;
+
+/* Matches `Light` in scene.glsl (std430). */
+typedef struct GpuLight {
+    Vec4 position_range;
+    Vec4 direction_type;
+    Vec4 color;
+    Vec4 spot;
+} GpuLight;
+
+#define MAX_LIGHTS 1024 /* per frame, after culling */
 
 typedef struct Camera {
     Vec3 position;
@@ -102,6 +113,8 @@ typedef struct FrameData {
     VkSemaphore image_available;
     VkFence in_flight;
     GpuBuffer scene_buffer; /* persistently mapped uniform buffer */
+    GpuBuffer light_buffer; /* persistently mapped, MAX_LIGHTS GpuLights */
+    bool measured_exposure; /* its post-processing ran auto exposure */
     VkDescriptorSet scene_set;
 } FrameData;
 
@@ -151,6 +164,8 @@ typedef struct Renderer {
      * queued: the rest were outside the view. */
     uint32_t stats_drawn;
     uint32_t stats_total;
+    uint32_t stats_lights; /* lights that reached the GPU last frame (the rest were out of view) */
+    float stats_exposure_stops; /* auto exposure correction a frame or two ago, + = brighter */
 
     /* The frame being built: begin_frame stores the view, draw_model queues,
      * end_frame records everything (shadows need all casters up front). */
@@ -164,6 +179,8 @@ typedef struct Renderer {
     uint32_t draw_count, draw_capacity;
     FrameSkinJob* skin_jobs;
     uint32_t skin_job_count, skin_job_capacity;
+    Light* lights; /* queued by renderer_draw_light and with models */
+    uint32_t light_count, light_capacity;
     struct SortedDraw* sorted; /* draw order within a pass */
     uint32_t sorted_capacity;
     Skinning skinning;
@@ -190,6 +207,9 @@ void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform);
 /* Same, in a pose (see animation.h), which must also stay alive until
  * renderer_end_frame. Skinned primitives are deformed by it. */
 void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform);
+/* Adds a light (see light.h) to this frame. Models' own lights are added by
+ * renderer_draw_model. Lights don't cast shadows; only the sun does. */
+void renderer_draw_light(Renderer* r, const Light* light);
 void renderer_end_frame(Renderer* r);
 
 #endif

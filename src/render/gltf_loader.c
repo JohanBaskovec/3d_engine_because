@@ -374,6 +374,31 @@ static void expand_joint_bounds(LoadContext* lc, const Primitive* prim, const Sk
     }
 }
 
+/* KHR_lights_punctual: the node places the light; it shines down the node's -Z. */
+static void add_light(LoadContext* lc, const cgltf_node* node) {
+    const cgltf_light* in = node->light;
+    Light light = {
+        .color = vec3(in->color[0], in->color[1], in->color[2]),
+        .intensity = in->intensity,
+        .range = in->range > 0.0f ? in->range : 0.0f,
+    };
+    switch (in->type) {
+    case cgltf_light_type_directional: light.type = LIGHT_DIRECTIONAL; break;
+    case cgltf_light_type_point: light.type = LIGHT_POINT; break;
+    case cgltf_light_type_spot:
+        light.type = LIGHT_SPOT;
+        /* The spec's defaults are 0 and pi/4 (cgltf fills them in); keep inner <= outer. */
+        light.outer_cone = fminf(fmaxf(in->spot_outer_cone_angle, 1e-3f), VM_PI * 0.5f);
+        light.inner_cone = fminf(fmaxf(in->spot_inner_cone_angle, 0.0f), light.outer_cone);
+        break;
+    default: return;
+    }
+    Mat4 world;
+    cgltf_node_transform_world(node, world.m);
+    uint32_t node_index = lc->animated ? lc->node_map[cgltf_node_index(lc->data, node)] : MODEL_NO_NODE;
+    model_builder_add_light(&lc->builder, &light, world, node_index);
+}
+
 static void add_node(LoadContext* lc, const cgltf_node* node, int depth) {
     if (depth > 256) return; /* guard against cyclic (invalid) hierarchies */
     if (node->mesh) {
@@ -399,6 +424,7 @@ static void add_node(LoadContext* lc, const cgltf_node* node, int depth) {
             }
         }
     }
+    if (node->light) add_light(lc, node);
     for (cgltf_size i = 0; i < node->children_count; ++i) add_node(lc, node->children[i], depth + 1);
 }
 
@@ -624,7 +650,7 @@ static void free_animation(LoadContext* lc) {
 
 static bool check_required_extensions(const cgltf_data* data) {
     static const char* const supported[] = {"KHR_materials_pbrSpecularGlossiness", "KHR_mesh_quantization",
-                                            "KHR_materials_emissive_strength"};
+                                            "KHR_materials_emissive_strength", "KHR_lights_punctual"};
     bool ok = true;
     for (cgltf_size i = 0; i < data->extensions_required_count; ++i) {
         bool known = false;
@@ -704,6 +730,12 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
                  "(%.2f s)",
                  path, out->draw_count, out->primitive_count, out->material_count, out->texture_count, vertices,
                  triangles, window_time() - start);
+        if (out->light_count) {
+            uint32_t counts[3] = {0};
+            for (uint32_t i = 0; i < out->light_count; ++i) ++counts[out->lights[i].light.type];
+            LOG_INFO("  %u lights: %u directional, %u point, %u spot", out->light_count, counts[LIGHT_DIRECTIONAL],
+                     counts[LIGHT_POINT], counts[LIGHT_SPOT]);
+        }
         if (out->skin_count || out->animation_count || out->weight_count) {
             LOG_INFO("  %u nodes, %u skins (%u joints), %u morph targets, %u animations", out->node_count,
                      out->skin_count, out->joint_count, out->morph_target_count, out->animation_count);

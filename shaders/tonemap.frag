@@ -5,7 +5,9 @@
 // works on. With auto exposure, the scene's adapted average luminance
 // (auto_exposure.comp) is pulled part of the way towards a fixed "key": a
 // dark interior gets brighter and a sunny square darker, but each still
-// looks darker or brighter than the other, as it does to our eyes.
+// looks darker or brighter than the other, as it does to our eyes. Scenes
+// lit very differently (lights in physical units: a sun of 100000 lux) are
+// corrected fully beyond the first few stops, so they stay viewable.
 
 layout(set = 0, binding = 0) uniform sampler2D hdr_image;
 layout(set = 0, binding = 1) uniform sampler2D ao_image;
@@ -17,7 +19,8 @@ layout(push_constant) uniform Push {
     float bloom_strength; // 0 = no bloom
     float bloom_scale;    // 1 / number of mips summed into bloom_image
     float key;            // auto exposure: luminance that needs no correction; 0 = off
-    float adaptation;     // fraction of the difference from the key corrected, in stops
+    float adaptation;     // fraction of the difference from the key corrected, in stops...
+    float partial_stops;  // ...for the first this many stops; all of it beyond
 } pc;
 
 layout(location = 0) out vec4 out_color;
@@ -58,7 +61,11 @@ void main() {
             color = mix(color, bloom, pc.bloom_strength);
         }
         float exposure = pc.exposure;
-        if (pc.key > 0.0) exposure *= pow(pc.key / max(auto_exposure.adapted_luminance, 1e-4), pc.adaptation);
+        if (pc.key > 0.0) {
+            float stops = log2(pc.key / max(auto_exposure.adapted_luminance, 1e-6));
+            float a = abs(stops);
+            exposure *= exp2(sign(stops) * (pc.adaptation * min(a, pc.partial_stops) + max(a - pc.partial_stops, 0.0)));
+        }
         color = tone_map_pbr_neutral(color * exposure);
     }
     vec3 encoded = linear_to_srgb(clamp(color, 0.0, 1.0));

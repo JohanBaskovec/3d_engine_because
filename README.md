@@ -17,15 +17,19 @@ Current state:
   diffuse light and roughness-dependent reflections from every direction
 - A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
   alpha-masked materials cast cut-out shadows)
+- Any number of point, spot and extra directional lights, from code or from glTF files
+  (`KHR_lights_punctual`)
 - Screen-space ambient occlusion (SSAO) at half resolution, which darkens environment light in
   creases and corners
 - A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
-- Auto exposure that adapts to the scene's brightness over time, like eyes do
+- Auto exposure that adapts to the scene's brightness over time, like eyes do (centre-weighted,
+  and metering the scene rather than the sky)
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Transparent primitives sorted back to front
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
-  spheres showing how metallic and roughness change a material, and overlapping tinted glass
+  spheres showing how metallic and roughness change a material, overlapping tinted glass, and
+  coloured lights (try `--night`)
 
 ## Building
 
@@ -65,7 +69,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 `assets/models/`, which git ignores):
 
 ```bash
-./tools/fetch_sample_models.sh            # small models: PBR test models, animated characters
+./tools/fetch_sample_models.sh            # small models: PBR tests, animated characters, lights
 ./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
 ./tools/fetch_sample_models.sh --hdri     # also HDR environments (~45 MB)
 ./build/engine assets/models/DamagedHelmet.glb
@@ -104,6 +108,7 @@ ctest --test-dir build
 | `--no-auto-exposure` | Use a fixed exposure instead of adapting to the scene |
 | `--sun-intensity X` | Directional sun strength (default 3.5, or 0 with `--env`) |
 | `--env-intensity X` | Environment light strength (default 1)           |
+| `--night`         | No sun and a dim sky, to show off the other lights   |
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
@@ -117,8 +122,9 @@ ctest --test-dir build
 | `--anim-time T`   | Start the animation T seconds in                     |
 | `--anim-speed X`  | Animation playback speed (default 1; 0 = frozen)     |
 
-The window title shows the frame rate and how many primitives were drawn out of those
-queued (the rest were outside the view).
+The window title shows the frame rate, how many primitives were drawn out of those queued (the
+rest were outside the view), how many lights besides the sun reached the GPU, and the auto
+exposure's correction in stops (EV; +1 is twice as bright).
 
 ### Controls
 
@@ -155,6 +161,7 @@ src/render/
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
   animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
   skinning          GPU skinning and morph targets (compute), per-frame posed vertex buffers
+  light             Point, spot and directional lights (Light)
   geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
   gltf_loader       glTF 2.0 -> Model, via cgltf
   renderer          Frame loop, synchronization, samplers, draw calls
@@ -215,7 +222,7 @@ takes per-pixel methods such as weighted blended order-independent transparency.
    its world matrix, bounding box and vertex buffer, which every pass then shares. Copy the
    posed models' joint matrices to the GPU. Fit the shadow cascades to the view and the drawn
    primitives, and write per-frame `SceneData` (camera, lights, cascades, AO settings) into a
-   persistently mapped uniform buffer.
+   persistently mapped uniform buffer, and the lights in view into a storage buffer.
 5. Record the passes, each with the barriers that hand its outputs to the next:
    0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
       vertices (`skin.comp`).
@@ -260,6 +267,8 @@ recreated along with the swapchain when the window is resized.
   tilts the normal within that frame.
 - **Sun**: Lambert diffuse plus a Cook-Torrance specular term (GGX distribution,
   height-correlated Smith visibility, Schlick Fresnel), times the shadow factor.
+- **Other lights**: the same terms for each point, spot and directional light (see below),
+  without shadows.
 - **Environment** (image-based lighting): diffuse light is looked up in the irradiance map by
   the surface normal. Reflections are looked up in the prefiltered map along the reflected
   view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
@@ -281,6 +290,34 @@ used. Shadows only block the sun, and screen-space AO only sees what's on screen
 radius. The light that leaks into Sponza's colonnades comes from openings several metres away,
 so it needs a real global illumination technique (light probes, baked or ray-traced
 occlusion).
+
+## How lights work
+
+Besides the sun, a frame can have any number of lights (`light.h`), following glTF's
+`KHR_lights_punctual`: **point** lights shine in every direction, **spot** lights within a cone,
+**directional** lights like a second sun. Add them with `renderer_draw_light` between
+`renderer_begin_frame` and `renderer_end_frame`. A glTF file's lights come with the model:
+`renderer_draw_model` places them by their nodes, so they follow its transform and, when posed,
+its animation.
+
+- **Falloff**: point and spot light falls off with the square of the distance, the physically
+  correct rate, times glTF's window `clamp(1 - (d / range)^4, 0, 1)`, which brings it smoothly
+  to exactly zero at the light's range. Lights without a range get one where they fall below
+  an illuminance of 0.01 (the demo's sunlit floor gets 3.5), so nothing has to light the whole
+  world.
+- **Spot cone**: full strength within the inner angle, none beyond the outer, with a smooth
+  (squared) transition between, as glTF specifies.
+- **Units**: intensities are taken as they are. A point light of intensity 1 lights a surface
+  1 m away, facing it, as brightly as a directional light of intensity 1 does, and the default
+  sun is 3.5. glTF intends candela and lux, so files made with physical values are far brighter
+  than the demo; auto exposure takes care of that.
+- **Culling**: at the end of the frame, each light whose range (as a cube around it) is
+  entirely out of view is dropped, and the rest (up to 1024) are written to a per-frame storage
+  buffer. `mesh.frag` loops over all of them for every pixel. That's fine for tens of lights.
+  For hundreds, the usual next step is tiled or clustered shading: split the screen (or view
+  volume) into cells, list the lights that reach each cell, and loop only over those.
+- **The sun**: only it casts shadows, so a model's first directional light, if it has one,
+  replaces the default sun, keeping its shadows (`take_model_sun` in `main.c`).
 
 ## How image-based lighting works
 
@@ -364,23 +401,31 @@ aren't in the prepass, so they get none. `--show-ao` displays the buffer.
 a dim interior isn't murky and a sunny square isn't washed out:
 
 - `luminance_histogram.comp` reads every fourth pixel (one in each 2×2 block) and counts its
-  luminance into one of 256 bins spaced in log2, i.e. in photographic stops, from about 0.001
-  to 256. Each workgroup counts in shared memory, then adds its totals to the global
-  histogram with one atomic per bin.
-- `auto_exposure.comp` (one workgroup) takes the mean log2 luminance of the pixels, leaving
-  out the darkest 10% and the brightest 5% so a lamp or a deep shadow doesn't swing it. It
-  then eases the stored "adapted luminance" towards that, exponentially and in stops: in about
-  a third of a second when the scene gets brighter, about twice as slowly when it gets darker.
-  It also clears the histogram for the next frame. On the first frame it jumps straight there.
-- `tonemap.frag` multiplies the image by `(key / adapted)^0.4`. A scene whose average is the
-  key (0.38, the demo scene's, so it looks as it did with a fixed exposure) is left alone.
-  Others are corrected by 40% of their difference in stops, not all of it: Sponza's colonnade
-  is almost four stops darker than the demo and gets 1.5 stops brighter, so it still
-  looks like a shaded interior. `--exposure` adjusts on top of it; `--no-auto-exposure` turns
-  it off.
+  luminance into one of 256 bins spaced in log2, i.e. in photographic stops, from about 0.0002
+  to 4096. Metering is centre-weighted, like a camera's: a pixel in the middle counts 8 times
+  as much as one in a corner. Pixels where nothing was drawn (the sky, by the depth buffer) go
+  into a second histogram. Each workgroup counts in shared memory, then adds its totals to the
+  global histograms with one atomic per bin.
+- `auto_exposure.comp` (one workgroup) takes the mean log2 luminance of the geometry's pixels,
+  leaving out the darkest 10% and the brightest 5% so a lamp or a deep shadow doesn't swing it.
+  It meters the scene, not the sky, as photographers do: a small model in front of a big sky
+  is exposed for the model. Only when geometry covers almost nothing (under 2%) does the sky
+  count. It then eases the stored "adapted luminance" towards that, exponentially and in stops:
+  in about a third of a second when the scene gets brighter, about twice as slowly when it gets
+  darker. It also clears the histograms for the next frame. On the first frame it jumps
+  straight there.
+- `tonemap.frag` corrects the exposure by the adapted luminance's difference from a key, in
+  stops. A scene whose average is the key (0.38, the demo scene's, so it looks as it did with a
+  fixed exposure) is left alone. Of the difference, 40% of the first 4 stops is corrected, and
+  all of the rest. Eyes don't fully adapt either: Sponza's colonnade is almost four stops darker
+  than the demo and gets 1.5 stops brighter, so it still looks like a shaded interior. Scenes
+  lit in physical units, like `PlaysetLightTest` (a sun of 512 lux, 7 stops brighter than the
+  demo), are corrected fully past the first 4 stops, so nothing ends up more than 2.4 stops off.
+  `--exposure` adjusts on top of it; `--no-auto-exposure` turns it off.
 
-The adapted luminance lives in a small GPU buffer that persists across frames. No CPU
-readback is involved, so the GPU never has to wait for the CPU.
+The adapted luminance lives in a small GPU buffer that persists across frames. The GPU never
+waits for the CPU. A copy goes to a host-visible buffer per frame in flight, which the CPU
+reads once that frame's fence has signalled, to show the correction in the window title.
 
 **Bloom** follows the downsample/upsample scheme from Call of Duty: Advanced Warfare (Jimenez,
 SIGGRAPH 2014), in two compute shaders over a half-resolution image with up to 6 mips:
@@ -466,8 +511,9 @@ vertex, and blending more than two animations (such as a walk/run blend driven b
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - Animation blend trees and additive animations (e.g. a walk/run mix driven by speed)
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
-- Multiple lights
+- Shadows for spot and point lights (a shadow map per spot, a cube map per point light)
+- Tiled or clustered light culling, for hundreds of lights
 - A scene/entity system
 - Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
-- Lens effects on top of bloom: lens dirt, flares; centre-weighted metering for auto exposure
+- Lens effects on top of bloom: lens dirt, flares
 - Hot-reloading of shaders

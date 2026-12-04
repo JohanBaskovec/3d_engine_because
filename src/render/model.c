@@ -82,6 +82,7 @@ void model_builder_free(ModelBuilder* b, GpuContext* ctx) {
     free(b->indices);
     free(b->primitives);
     free(b->draws);
+    free(b->lights);
     free(b->materials);
     free(b->textures);
     free(b->skin_vertices);
@@ -176,6 +177,11 @@ void model_builder_add_morph_targets(ModelBuilder* b, uint32_t primitive, const 
         b->morph_target_max[b->morph_target_count + t] = hi;
     }
     b->morph_target_count += target_count;
+}
+
+void model_builder_add_light(ModelBuilder* b, const Light* light, Mat4 transform, uint32_t node) {
+    GROW(b->lights, b->light_count, b->light_capacity, 1);
+    b->lights[b->light_count++] = (ModelLight){.light = *light, .transform = transform, .node = node};
 }
 
 void model_builder_add_node_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform, uint32_t node, int32_t skin) {
@@ -384,6 +390,10 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
     out->primitive_count = b->primitive_count;
     out->draws = b->draws;
     out->draw_count = b->draw_count;
+    out->lights = b->lights;
+    out->light_count = b->light_count;
+    b->lights = NULL;
+    b->light_count = b->light_capacity = 0;
     out->textures = b->textures;
     out->texture_count = b->texture_count;
     b->primitives = NULL;
@@ -410,6 +420,7 @@ void model_destroy(Renderer* r, Model* m) {
     free(m->materials);
     free(m->primitives);
     free(m->draws);
+    free(m->lights);
     free(m->nodes);
     free(m->skins);
     free(m->joint_nodes);

@@ -3,6 +3,7 @@
 
 #include "math/vmath.h"
 #include "render/gpu_resources.h"
+#include "render/light.h"
 #include "render/texture.h"
 
 struct Renderer;
@@ -112,6 +113,14 @@ typedef struct ModelDraw {
     int32_t skin;     /* deformed by this skin (transform then unused), or -1 */
 } ModelDraw;
 
+/* A light carried by the model (glTF KHR_lights_punctual), placed like a draw.
+ * In the light's own space it sits at the origin and shines down -Z. */
+typedef struct ModelLight {
+    Light light;    /* type, colour, intensity, range, cone; position and direction unused */
+    Mat4 transform; /* the node's world transform in the rest pose */
+    uint32_t node;  /* animated transform comes from this node, or MODEL_NO_NODE */
+} ModelLight;
+
 /* ---------------------------------------------------------------------------
  * Animation data (see animation.h for playing it back)
  * ------------------------------------------------------------------------- */
@@ -182,6 +191,8 @@ typedef struct Model {
     uint32_t primitive_count;
     ModelDraw* draws;
     uint32_t draw_count;
+    ModelLight* lights; /* drawn along with the model */
+    uint32_t light_count;
     Material* materials;
     uint32_t material_count;
     Texture* textures;
@@ -228,6 +239,8 @@ typedef struct ModelBuilder {
     uint32_t primitive_count, primitive_capacity;
     ModelDraw* draws;
     uint32_t draw_count, draw_capacity;
+    ModelLight* lights;
+    uint32_t light_count, light_capacity;
     MaterialDesc* materials;
     uint32_t material_count, material_capacity;
     Texture* textures;
@@ -262,6 +275,8 @@ void model_builder_add_morph_targets(ModelBuilder* b, uint32_t primitive, const 
 void model_builder_add_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform);
 /* A draw that follows an animated node, or is deformed by a skin (-1 for none). */
 void model_builder_add_node_draw(ModelBuilder* b, uint32_t primitive, Mat4 transform, uint32_t node, int32_t skin);
+/* A light at `transform`'s origin, shining down its -Z (node: as for draws). */
+void model_builder_add_light(ModelBuilder* b, const Light* light, Mat4 transform, uint32_t node);
 
 /* Uploads everything to the GPU. The builder is left empty but must still be freed. */
 void model_builder_finish(ModelBuilder* b, struct Renderer* r, Model* out);

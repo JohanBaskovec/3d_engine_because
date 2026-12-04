@@ -1,0 +1,44 @@
+// Per-frame data shared by the mesh and skybox shaders (descriptor set 0).
+
+layout(set = 0, binding = 0) uniform SceneData {
+    mat4 view;
+    mat4 proj;
+    mat4 view_proj;
+    vec4 camera_position; // xyz; w unused
+    vec4 sun_direction;   // xyz, towards the sun
+    vec4 sun_color;       // rgb * intensity (black = no sun)
+    vec4 environment;     // x: environment intensity, y: max LOD of prefiltered_map
+    // Sun shadows: cascaded shadow maps (see shadows.c).
+    mat4 cascade_view_proj[4]; // world -> each cascade's shadow map
+    vec4 cascade_splits;       // view-space distance at which each cascade ends
+    vec4 cascade_texel_size;   // world-space size of one shadow map texel, per cascade
+    vec4 shadow;               // x: 1 = on, y: 1 / map size, z: cascade blend band, w: 1 = tint cascades
+    vec4 ao;                   // x: radius (world units), y: power, z: 1 = on
+    vec4 light_info;           // x: number of lights in light_buffer
+} scene;
+
+// Image-based lighting, baked from the environment (see environment.c).
+layout(set = 0, binding = 1) uniform samplerCube irradiance_map;  // diffuse light per normal direction
+layout(set = 0, binding = 2) uniform samplerCube prefiltered_map; // reflections, blurrier at higher mips
+layout(set = 0, binding = 3) uniform sampler2D brdf_lut;          // split-sum BRDF: (NdotV, roughness) -> scale, bias
+layout(set = 0, binding = 4) uniform samplerCube skybox_map;      // the environment itself
+layout(set = 0, binding = 5) uniform sampler2DArrayShadow shadow_map; // one layer per cascade, depth compare
+layout(set = 0, binding = 6) uniform sampler2D ao_map;               // screen-space ambient occlusion (1 = open)
+
+// Lights besides the sun (see light.h), visible this frame.
+const uint LIGHT_DIRECTIONAL = 0u, LIGHT_POINT = 1u, LIGHT_SPOT = 2u;
+struct Light {
+    vec4 position_range; // xyz: position; w: range (light is zero there)
+    vec4 direction_type; // xyz: unit direction the light travels; w: type
+    vec4 color;          // rgb * intensity
+    vec4 spot;           // x, y: cone scale and offset, cos(angle to axis) * x + y -> 0..1
+};
+layout(set = 0, binding = 7) readonly buffer LightBuffer { Light lights[]; } light_buffer;
+
+// View-space position of the pixel at `uv` (0..1) whose depth buffer value is
+// `depth`, by undoing scene.proj (see mat4_perspective).
+vec3 view_position_from_depth(vec2 uv, float depth) {
+    float z = -scene.proj[3][2] / (depth + scene.proj[2][2]);
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc * -z / vec2(scene.proj[0][0], scene.proj[1][1]), z);
+}

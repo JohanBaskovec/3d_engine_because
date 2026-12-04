@@ -1,0 +1,215 @@
+#ifndef ENGINE_RENDERER_H
+#define ENGINE_RENDERER_H
+
+#include "math/vmath.h"
+#include "render/animation.h"
+#include "render/environment.h"
+#include "platform/window.h"
+#include "render/gpu_context.h"
+#include "render/model.h"
+#include "render/pipeline.h"
+#include "render/shadows.h"
+#include "render/skinning.h"
+#include "render/postfx.h"
+#include "render/ssao.h"
+#include "render/swapchain.h"
+#include "render/texture.h"
+
+/* How many frames the CPU may record ahead of the GPU. */
+#define FRAMES_IN_FLIGHT 2
+
+/* Matches `SceneData` in the shaders (std140: only mat4/vec4 members, so no padding surprises). */
+typedef struct SceneData {
+    Mat4 view;
+    Mat4 proj;
+    Mat4 view_proj;
+    Vec4 camera_position; /* xyz; w unused */
+    Vec4 sun_direction;   /* xyz, towards the sun */
+    Vec4 sun_color;       /* rgb, premultiplied by intensity */
+    Vec4 environment;     /* x: environment intensity, y: max LOD of the prefiltered map */
+    Mat4 cascade_view_proj[SHADOW_CASCADE_COUNT]; /* world -> shadow map, per cascade */
+    Vec4 cascade_splits;     /* view-space distance where each cascade ends */
+    Vec4 cascade_texel_size; /* world-space size of a shadow map texel, per cascade */
+    Vec4 shadow;             /* x: on, y: 1 / map size, z: cascade blend band, w: tint cascades */
+    Vec4 ao;                 /* x: radius, y: power, z: on */
+    Vec4 light_info;         /* x: number of lights in the light buffer */
+} SceneData;
+
+/* Matches `Light` in scene.glsl (std430). */
+typedef struct GpuLight {
+    Vec4 position_range;
+    Vec4 direction_type;
+    Vec4 color;
+    Vec4 spot;
+} GpuLight;
+
+#define MAX_LIGHTS 1024 /* per frame, after culling */
+
+typedef struct Camera {
+    Vec3 position;
+    Vec3 target;
+    Vec3 up;
+    float fov_y_radians;
+    float near_z;
+    float far_z;
+} Camera;
+
+/* How the scene is lit. Light values are linear and can go above 1; the
+ * shader tone-maps the result into displayable range. */
+typedef struct Lighting {
+    Vec3 sun_direction; /* towards the sun */
+    Vec3 sun_color;
+    float sun_intensity; /* 0 = no sun (e.g. the environment map already has one) */
+    /* Light from the environment map (see renderer_load_environment):
+     * diffuse light and reflections from every direction. */
+    float environment_intensity;
+    float exposure; /* overall brightness multiplier before tone mapping */
+    /* Adapt the exposure to how bright the scene is, as eyes and cameras do;
+     * `exposure` then brightens or darkens on top of that. */
+    bool auto_exposure;
+    /* How far from the camera the sun casts shadows; 0 = no shadows. Shorter
+     * distances give sharper shadows. */
+    float shadow_distance;
+    /* Screen-space ambient occlusion darkens environment light in creases
+     * and enclosed spaces. Radius in world units (0 = off); power > 1 makes
+     * it stronger. */
+    float ao_radius;
+    float ao_power;
+    /* Glow around bright areas: how much of the blurred image is mixed in
+     * (0 = off). */
+    float bloom_strength;
+} Lighting;
+
+/* A renderer_draw_model call, recorded at the end of the frame. */
+typedef struct QueuedDraw {
+    const Model* model;
+    const ModelPose* pose; /* NULL = rest pose, no skinning */
+    Mat4 transform;
+} QueuedDraw;
+
+/* One primitive to draw this frame, resolved from the queue once and shared
+ * by the shadow, prepass and lighting passes. */
+typedef struct FrameDraw {
+    const Primitive* primitive;
+    const Material* material;
+    Mat4 world;                  /* the vertices' space -> world */
+    Vec3 local_min, local_max;   /* bounds in the vertices' space */
+    Vec3 world_min, world_max;   /* bounds in world space */
+    VkBuffer vertex_buffer;      /* the model's, or the posed vertices of a skinned primitive */
+    VkBuffer index_buffer;
+    int32_t vertex_offset;
+    bool mirrored;               /* world has a negative determinant: triangle winding flips */
+} FrameDraw;
+
+/* A skinning dispatch for this frame. */
+typedef struct FrameSkinJob {
+    SkinningJob job;
+    VkDescriptorSet model_set;
+} FrameSkinJob;
+
+typedef struct FrameData {
+    VkCommandPool command_pool;
+    VkCommandBuffer cmd;
+    VkSemaphore image_available;
+    VkFence in_flight;
+    GpuBuffer scene_buffer; /* persistently mapped uniform buffer */
+    GpuBuffer light_buffer; /* persistently mapped, MAX_LIGHTS GpuLights */
+    bool measured_exposure; /* its post-processing ran auto exposure */
+    VkDescriptorSet scene_set;
+} FrameData;
+
+/* Samplers are cached per (wrap_u, wrap_v) pair. The first three
+ * VkSamplerAddressMode values (repeat, mirrored repeat, clamp to edge) are 0..2. */
+#define SAMPLER_WRAP_MODES 3
+
+typedef struct Renderer {
+    Window* window;
+    GpuContext ctx;
+    Swapchain swapchain;
+
+    FrameData frames[FRAMES_IN_FLIGHT];
+    uint32_t frame_index;  /* which FrameData is being recorded */
+    uint32_t image_index;  /* which swapchain image is being rendered to */
+    bool frame_active;
+
+    VkDescriptorSetLayout scene_set_layout;    /* set 0: per frame */
+    VkDescriptorSetLayout material_set_layout; /* set 1: per material */
+    VkDescriptorPool descriptor_pool;
+    Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
+    Pipeline blend_pipeline;  /* alpha-blended materials */
+    Pipeline skybox_pipeline; /* environment behind everything */
+    Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
+
+    /* Screen-sized render targets, recreated with the swapchain (which owns
+     * the depth buffer). */
+    GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */
+    GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
+    VkSampler nearest_sampler;
+    Ssao ssao;
+    PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
+
+    VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
+    Texture white_texture;       /* bound for missing colour/data textures */
+    Texture flat_normal_texture; /* bound for missing normal maps */
+
+    GpuImage brdf_lut;       /* image-based lighting lookup table, environment independent */
+    Environment environment; /* skybox and the lighting maps baked from it */
+    ShadowMap shadows;       /* sun shadow cascades */
+    bool show_cascades;      /* debug: tint each shadow cascade */
+    bool show_ao;            /* debug: display the ambient occlusion buffer */
+    bool fxaa;               /* smooth jagged edges (on by default) */
+    double last_frame_time;  /* window_time() at the last end_frame, 0 = none */
+
+    /* Primitives drawn in the lighting pass last frame, and how many were
+     * queued: the rest were outside the view. */
+    uint32_t stats_drawn;
+    uint32_t stats_total;
+    uint32_t stats_lights; /* lights that reached the GPU last frame (the rest were out of view) */
+    float stats_exposure_stops; /* auto exposure correction a frame or two ago, + = brighter */
+
+    /* The frame being built: begin_frame stores the view, draw_model queues,
+     * end_frame records everything (shadows need all casters up front). */
+    Camera frame_camera;
+    Lighting frame_lighting;
+    Vec4 frustum[6]; /* camera frustum planes (inside: dot(xyz, p) + w >= 0) */
+    QueuedDraw* queue;
+    uint32_t queue_count;
+    uint32_t queue_capacity;
+    FrameDraw* draws;
+    uint32_t draw_count, draw_capacity;
+    FrameSkinJob* skin_jobs;
+    uint32_t skin_job_count, skin_job_capacity;
+    Light* lights; /* queued by renderer_draw_light and with models */
+    uint32_t light_count, light_capacity;
+    struct SortedDraw* sorted; /* draw order within a pass */
+    uint32_t sorted_capacity;
+    Skinning skinning;
+} Renderer;
+
+void renderer_init(Renderer* r, Window* window, bool enable_validation);
+void renderer_shutdown(Renderer* r);
+
+float renderer_aspect_ratio(const Renderer* r);
+VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
+
+/* Replace the environment (skybox + image-based lighting). The renderer
+ * starts with a procedural sky; these swap in another. Not during a frame. */
+void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction);
+bool renderer_load_environment(Renderer* r, const char* hdr_path);
+
+/* Returns false if no frame can be drawn right now (e.g. minimised window);
+ * in that case skip drawing and renderer_end_frame. */
+bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lighting);
+/* Draws every primitive of the model, placed by `transform`. Draws are queued
+ * and recorded by renderer_end_frame (opaque parts of every model first, then
+ * blended ones), so the model must stay alive until then. */
+void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform);
+/* Same, in a pose (see animation.h), which must also stay alive until
+ * renderer_end_frame. Skinned primitives are deformed by it. */
+void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform);
+/* Adds a light (see light.h) to this frame. Models' own lights are added by
+ * renderer_draw_model. Lights don't cast shadows; only the sun does. */
+void renderer_draw_light(Renderer* r, const Light* light);
+void renderer_end_frame(Renderer* r);
+
+#endif

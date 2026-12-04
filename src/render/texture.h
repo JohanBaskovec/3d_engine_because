@@ -1,0 +1,40 @@
+#ifndef ENGINE_TEXTURE_H
+#define ENGINE_TEXTURE_H
+
+#include <stddef.h>
+
+#include "render/gpu_resources.h"
+
+typedef struct Texture {
+    GpuImage image; /* in SHADER_READ_ONLY_OPTIMAL layout, with a full mip chain */
+} Texture;
+
+/* Uploads pixels of any format and, if `mipmaps` is set and the format
+ * supports it, generates a full mip chain on the GPU. */
+void texture_create(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, VkFormat format,
+                    uint32_t bytes_per_pixel, bool mipmaps, Texture* out);
+/* Records blits that fill mips 1..n from mip 0, for all layers. Expects every
+ * mip in TRANSFER_DST_OPTIMAL; leaves them all SHADER_READ_ONLY_OPTIMAL. */
+void texture_record_mip_chain(VkCommandBuffer cmd, const GpuImage* image);
+bool texture_format_can_mipmap(GpuContext* ctx, VkFormat format);
+
+/* Colour textures (albedo, base colour) should be sRGB; data textures
+ * (normal maps, roughness, ...) must not be, or the GPU will "decode" them. */
+void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, bool srgb,
+                          Texture* out);
+/* Decodes PNG / JPEG / TGA / BMP data. Returns false (and logs) on failure. */
+bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, bool srgb, Texture* out);
+bool texture_load_from_file(GpuContext* ctx, const char* path, bool srgb, Texture* out);
+void texture_destroy(GpuContext* ctx, Texture* tex);
+
+/* Procedural textures. Colours are 0xAABBGGRR (little-endian RGBA8). */
+void texture_create_solid(GpuContext* ctx, uint32_t rgba, Texture* out);
+void texture_create_checker(GpuContext* ctx, uint32_t size, uint32_t cells, uint32_t rgba_a, uint32_t rgba_b,
+                            Texture* out);
+/* 1x1 normal map pointing straight out of the surface (linear, not sRGB). */
+void texture_create_flat_normal(GpuContext* ctx, Texture* out);
+/* Normal map of a grid of `cells` x `cells` tiles with bevelled edges.
+ * `bevel` is the bevel width as a fraction of a tile. */
+void texture_create_tile_normals(GpuContext* ctx, uint32_t size, uint32_t cells, float bevel, Texture* out);
+
+#endif

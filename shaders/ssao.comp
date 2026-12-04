@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Screen-space ambient occlusion. For each pixel, points are scattered in
+// the hemisphere above the surface (oriented by the prepass normal, within
+// scene.ao.x of it); a point hidden behind the depth buffer counts as
+// blocked. The result is how open the surface is, from 0 (enclosed) to 1.
+// The sample pattern is rotated differently in each pixel of a 4x4 tile,
+// trading banding for noise that ssao_blur.comp then averages away.
+//
+// Runs at half resolution: each texel shades the top-left full-resolution
+// pixel of its 2x2 block, and ssao_blur.comp scales the result back up.
+
+#include "scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
+layout(set = 1, binding = 1) uniform sampler2D normal_buffer;
+layout(set = 1, binding = 2, r32f) uniform writeonly image2D ao_out;
+
+const int SAMPLE_COUNT = 16;
+const float TWO_PI = 6.28318530718;
+
+float radical_inverse(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+float radical_inverse_base3(uint i) {
+    float result = 0.0, scale = 1.0 / 3.0;
+    for (; i > 0u; i /= 3u, scale /= 3.0) result += float(i % 3u) * scale;
+    return result;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy); // half resolution
+    if (any(greaterThanEqual(p, imageSize(ao_out)))) return;
+    ivec2 size = textureSize(depth_buffer, 0); // full resolution
+    ivec2 fp = min(2 * p, size - 1);
+
+    float depth = texelFetch(depth_buffer, fp, 0).r;
+    if (depth >= 1.0) { // sky
+        imageStore(ao_out, p, vec4(1.0));
+        return;
+    }
+    vec3 pos = view_position_from_depth((vec2(fp) + 0.5) / vec2(size), depth);
+    vec3 n = normalize(texelFetch(normal_buffer, fp, 0).xyz * 2.0 - 1.0);
+
+    // Tangent frame around n, rotated by this pixel's angle in the 4x4 tile.
+    const float tile[16] = float[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+    float angle = (tile[(p.x & 3) + (p.y & 3) * 4] + 0.5) / 16.0 * TWO_PI;
+    vec3 helper = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t0 = normalize(cross(helper, n));
+    vec3 b0 = cross(n, t0);
+    vec3 t = cos(angle) * t0 + sin(angle) * b0;
+    vec3 b = cross(n, t);
+
+    float radius = scene.ao.x;
+    float bias = 0.03 * radius;
+    float occlusion = 0.0;
+    for (int i = 0; i < SAMPLE_COUNT; ++i) {
+        // Cosine-weighted direction (more samples near the normal, where
+        // blockers matter most), from a 2D low-discrepancy set...
+        float phi = (float(i) + 0.5) / float(SAMPLE_COUNT) * TWO_PI;
+        float u = radical_inverse(uint(i));
+        float r = sqrt(u);
+        vec3 dir = vec3(r * cos(phi), r * sin(phi), sqrt(1.0 - u));
+        // ...and an independent distance, mostly close to the surface. (Tying
+        // distance to direction would make all short samples point the same
+        // way, and miss nearby walls.)
+        float scale = radical_inverse_base3(uint(i) + 1u);
+        scale = mix(0.1, 1.0, scale * scale);
+        vec3 s = pos + (t * dir.x + b * dir.y + n * dir.z) * (radius * scale);
+
+        vec4 clip = scene.proj * vec4(s, 1.0);
+        vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+        if (any(lessThan(suv, vec2(0.0))) || any(greaterThanEqual(suv, vec2(1.0)))) continue;
+        float scene_depth = texelFetch(depth_buffer, ivec2(suv * vec2(size)), 0).r;
+        float scene_z = view_position_from_depth(suv, scene_depth).z;
+        // Blocked if the visible surface there is in front of the sample.
+        // Blockers far in front of us (a pillar between us and a wall) are
+        // faded out, or every silhouette would get a dark halo.
+        float in_range = smoothstep(0.0, 1.0, radius / max(abs(pos.z - scene_z), 1e-4));
+        occlusion += (scene_z >= s.z + bias ? 1.0 : 0.0) * in_range;
+    }
+    imageStore(ao_out, p, vec4(1.0 - occlusion / float(SAMPLE_COUNT)));
+}

@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+
+// Procedural sky for when no HDR environment is given: a blue gradient, a
+// bright horizon, a dark ground and a warm glow around the sun. The sun disk
+// itself is drawn by the skybox shader (its light comes from the directional
+// light, so it must not be counted twice).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D unused;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray out_cube;
+layout(push_constant) uniform Push {
+    vec4 sun_direction;
+} pc;
+
+vec3 sky(vec3 d) {
+    const vec3 zenith = vec3(0.18, 0.36, 0.80);
+    const vec3 horizon = vec3(0.70, 0.78, 0.90);
+    const vec3 ground = vec3(0.16, 0.15, 0.14);
+    vec3 c;
+    if (d.y >= 0.0) {
+        c = mix(horizon, zenith, pow(d.y, 0.45));
+    } else {
+        c = mix(horizon * 0.5, ground, pow(min(-d.y * 6.0, 1.0), 0.5));
+    }
+    vec3 s = normalize(pc.sun_direction.xyz);
+    float to_sun = max(dot(d, s), 0.0);
+    c += vec3(1.0, 0.85, 0.6) * (0.15 * pow(to_sun, 8.0) + 0.5 * pow(to_sun, 128.0)) * step(0.0, d.y + 0.05);
+    // Overall level, relative to the sun's intensity of 3.5 in main.c: the
+    // sky must stay well below the sun or the lighting looks flat.
+    return c * 0.7;
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(out_cube).xy;
+    if (id.x >= size.x || id.y >= size.y) return;
+    vec3 d = cube_direction(uint(id.z), (vec2(id.xy) + 0.5) / vec2(size));
+    imageStore(out_cube, id, vec4(sky(d), 1.0));
+}

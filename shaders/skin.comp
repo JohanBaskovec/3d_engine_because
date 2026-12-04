@@ -1,0 +1,98 @@
+#version 450
+
+// Deforms one primitive's vertices: adds its morph targets' deltas, scaled
+// by their weights, then moves each vertex by the weighted sum of its
+// joints' matrices (skinning). Writes a posed copy that the regular mesh
+// pipelines then draw like any other vertex buffer.
+
+layout(local_size_x = 64) in;
+
+// Vertex in the layout of the C `Vertex` struct: 16 floats.
+const uint VERTEX_FLOATS = 16;
+const uint POSITION = 0, NORMAL = 3, UV = 6, COLOR = 8, TANGENT = 12;
+// MorphDelta: position, normal and tangent deltas, 3 floats each.
+const uint DELTA_FLOATS = 9;
+
+struct SkinVertex {
+    uint joints01; // two 16-bit joint numbers each
+    uint joints23;
+    float weights[4];
+};
+
+// Set 0: per frame.
+layout(set = 0, binding = 0) readonly buffer Joints { mat4 joint_matrices[]; };
+layout(set = 0, binding = 1) writeonly buffer Posed { float posed[]; };
+layout(set = 0, binding = 2) readonly buffer Weights { float morph_weights[]; };
+// Set 1: per model.
+layout(set = 1, binding = 0) readonly buffer Source { float source[]; };
+layout(set = 1, binding = 1) readonly buffer Skin { SkinVertex skin[]; };
+layout(set = 1, binding = 2) readonly buffer Morph { float deltas[]; };
+
+layout(push_constant) uniform Push {
+    uint first_source_vertex;
+    uint first_skin_vertex;
+    uint first_joint;
+    uint first_posed_vertex;
+    uint vertex_count;
+    uint first_morph_delta; // deltas of vertex v, target t at first_morph_delta + v * morph_target_count + t
+    uint morph_target_count;
+    uint first_weight;
+    uint skinned;
+} pc;
+
+vec3 read3(uint base, uint offset) {
+    return vec3(source[base + offset], source[base + offset + 1], source[base + offset + 2]);
+}
+
+vec3 delta3(uint base, uint offset) {
+    return vec3(deltas[base + offset], deltas[base + offset + 1], deltas[base + offset + 2]);
+}
+
+void write3(uint base, uint offset, vec3 v) {
+    posed[base + offset] = v.x;
+    posed[base + offset + 1] = v.y;
+    posed[base + offset + 2] = v.z;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.vertex_count) return;
+
+    uint src = (pc.first_source_vertex + i) * VERTEX_FLOATS;
+    vec3 position = read3(src, POSITION);
+    vec3 normal = read3(src, NORMAL);
+    vec3 tangent = read3(src, TANGENT);
+
+    // Morph targets.
+    for (uint t = 0; t < pc.morph_target_count; ++t) {
+        float w = morph_weights[pc.first_weight + t];
+        if (w == 0.0) continue;
+        uint d = (pc.first_morph_delta + i * pc.morph_target_count + t) * DELTA_FLOATS;
+        position += w * delta3(d, 0);
+        normal += w * delta3(d, 3);
+        tangent += w * delta3(d, 6);
+    }
+
+    // Skinning.
+    if (pc.skinned != 0u) {
+        SkinVertex sv = skin[pc.first_skin_vertex + i];
+        uint j[4] = uint[](sv.joints01 & 0xFFFFu, sv.joints01 >> 16, sv.joints23 & 0xFFFFu, sv.joints23 >> 16);
+        mat4 m = sv.weights[0] * joint_matrices[pc.first_joint + j[0]] +
+                 sv.weights[1] * joint_matrices[pc.first_joint + j[1]] +
+                 sv.weights[2] * joint_matrices[pc.first_joint + j[2]] +
+                 sv.weights[3] * joint_matrices[pc.first_joint + j[3]];
+        // Joints are rigid in practice (rotation and translation, at most a
+        // uniform scale), so normals transform like directions.
+        position = (m * vec4(position, 1.0)).xyz;
+        normal = mat3(m) * normal;
+        tangent = mat3(m) * tangent;
+    }
+
+    uint dst = (pc.first_posed_vertex + i) * VERTEX_FLOATS;
+    write3(dst, POSITION, position);
+    write3(dst, NORMAL, normal * inversesqrt(max(dot(normal, normal), 1e-20)));
+    write3(dst, TANGENT, tangent * inversesqrt(max(dot(tangent, tangent), 1e-20)));
+    posed[dst + TANGENT + 3] = source[src + TANGENT + 3];
+    for (uint c = 0; c < 2; ++c) posed[dst + UV + c] = source[src + UV + c];
+    for (uint c = 0; c < 4; ++c) posed[dst + COLOR + c] = source[src + COLOR + c];
+}

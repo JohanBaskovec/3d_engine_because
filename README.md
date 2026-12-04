@@ -1,1 +1,523 @@
-Hello world
+# engine
+
+A small 3D engine written in C11 on top of Vulkan 1.3, built for fun and learning.
+
+Current state:
+
+- Physically based shading (PBR) with the glTF metallic-roughness model: base color,
+  metallic-roughness, normal, occlusion and emissive maps
+- Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
+  factors, alpha masking and blending, and double-sided materials
+- glTF animation: keyframed node transforms (step, linear and cubic spline), skinned
+  characters and morph targets (blend shapes), deformed on the GPU by a compute shader, with
+  cross-fades when switching animations
+- Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
+- Free-flying camera
+- Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
+  diffuse light and roughness-dependent reflections from every direction
+- A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
+  alpha-masked materials cast cut-out shadows)
+- Any number of point, spot and extra directional lights, from code or from glTF files
+  (`KHR_lights_punctual`)
+- Screen-space ambient occlusion (SSAO) at half resolution, which darkens environment light in
+  creases and corners
+- A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
+- Auto exposure that adapts to the scene's brightness over time, like eyes do (centre-weighted,
+  and metering the scene rather than the sky)
+- Bloom (a soft glow around bright light) and FXAA anti-aliasing
+- Frustum culling: primitives outside the camera's view aren't drawn
+- Transparent primitives sorted back to front
+- A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
+  spheres showing how metallic and roughness change a material, overlapping tinted glass, and
+  coloured lights (try `--night`)
+
+## Building
+
+Requirements:
+
+- A C11 compiler (GCC, Clang or MSVC)
+- CMake ≥ 3.20
+- Vulkan 1.3 headers and loader, plus `glslc` or `glslangValidator` (both ship with the
+  [LunarG Vulkan SDK](https://vulkan.lunarg.com/))
+- GLFW 3.3+
+- A GPU driver with Vulkan 1.3 support (validation layers are optional, but very useful)
+
+On Ubuntu/Debian:
+
+```bash
+sudo apt install build-essential cmake libvulkan-dev glslc vulkan-validationlayers libglfw3-dev
+```
+
+On Fedora:
+
+```bash
+sudo dnf install gcc cmake vulkan-loader-devel vulkan-headers glslc vulkan-validation-layers glfw-devel
+```
+
+On macOS, install the Vulkan SDK (it includes MoltenVK) and `brew install glfw cmake`.
+On Windows, install the Vulkan SDK and get GLFW through vcpkg (`vcpkg install glfw3`).
+
+Then:
+
+```bash
+cmake -S . -B build
+cmake --build build
+./build/engine                       # demo scene
+```
+
+To try real models, fetch some from the Khronos sample-asset repository (they are saved to
+`assets/models/`, which git ignores):
+
+```bash
+./tools/fetch_sample_models.sh            # small models: PBR tests, animated characters, lights
+./tools/fetch_sample_models.sh --sponza   # also the Sponza atrium (~50 MB)
+./tools/fetch_sample_models.sh --hdri     # also HDR environments (~45 MB)
+./build/engine assets/models/DamagedHelmet.glb
+./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15
+./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
+./build/engine --floor assets/models/Fox.glb   # press N to switch between its animations
+```
+
+The environments come from Khronos'
+[glTF-Sample-Environments](https://github.com/KhronosGroup/glTF-Sample-Environments). Each has
+its own license, and several allow non-commercial use only. Any equirectangular
+(latitude/longitude) Radiance `.hdr` file works, such as those from Poly Haven.
+
+When a model is loaded, the camera starts out framing the whole thing, and movement speed
+and clip planes are scaled to its size.
+
+The default build type is `Debug`, which turns on Vulkan validation layers. For an optimized
+build use `-DCMAKE_BUILD_TYPE=Release`.
+
+Without a display (CI, a remote machine), `tools/headless_run.sh OUT.png SECONDS [options]` runs
+the engine on a virtual X server (Xvfb) and saves a screenshot; Mesa's software Vulkan driver
+(lavapipe) is enough to run it.
+
+Unit tests (CPU only, for now the animation code) run with:
+
+```bash
+ctest --test-dir build
+```
+
+### Command-line options
+
+| Option            | Meaning                                              |
+|-------------------|------------------------------------------------------|
+| `--validation`    | Enable validation layers (default in Debug builds)   |
+| `--no-validation` | Disable them                                         |
+| `--frames N`      | Exit after N frames (handy for smoke tests)          |
+| `--camera X,Y,Z,YAW,PITCH` | Start the camera here (degrees; yaw 0 looks down −Z) |
+| `--env FILE.hdr`  | Light the scene with an HDR panorama instead of the procedural sky |
+| `--exposure X`    | Brightness multiplier before tone mapping, on top of auto exposure (default 1) |
+| `--no-auto-exposure` | Use a fixed exposure instead of adapting to the scene |
+| `--sun-intensity X` | Directional sun strength (default 3.5, or 0 with `--env`) |
+| `--env-intensity X` | Environment light strength (default 1)           |
+| `--night`         | No sun and a dim sky, to show off the other lights   |
+| `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
+| `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
+| `--show-cascades` | Tint each shadow cascade (debug view)                |
+| `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
+| `--ao-power X`    | Ambient occlusion strength (default 2)               |
+| `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
+| `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
+| `--no-fxaa`       | Disable anti-aliasing                                |
+| `--floor`         | Put a floor under the model (about ten times its size) |
+| `--animation N`   | Play the model's animation N (default 0; -1 = rest pose) |
+| `--anim-time T`   | Start the animation T seconds in                     |
+| `--anim-speed X`  | Animation playback speed (default 1; 0 = frozen)     |
+
+The window title shows the frame rate, how many primitives were drawn out of those queued (the
+rest were outside the view), how many lights besides the sun reached the GPU, and the auto
+exposure's correction in stops (EV; +1 is twice as bright).
+
+### Controls
+
+| Input                  | Action                      |
+|------------------------|-----------------------------|
+| Hold right mouse       | Look around                 |
+| W / A / S / D          | Move forward / left / back / right |
+| Space or E / Ctrl or Q | Move up / down              |
+| Shift                  | Move 4× faster              |
+| Mouse wheel            | Change movement speed (shown in the title bar) |
+| N                      | Cross-fade to the next animation (animated models) |
+| Esc                    | Quit                        |
+
+## Layout
+
+```
+shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/
+src/main.c          The "game": command line, demo scene or model, main loop
+src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O
+src/math/vmath.h    Header-only vectors, matrices and quaternions
+src/platform/       Window, keyboard and mouse input (GLFW)
+src/scene/
+  fly_camera        Free-flying camera controller
+src/render/
+  gpu_context       Instance, validation, device selection, queues
+  gpu_resources     Buffers, images, memory allocation, staging uploads
+  swapchain         Swapchain images and depth buffer, recreated on resize
+  pipeline          Graphics pipeline builder (dynamic rendering, no render passes)
+  texture           Texture upload, GPU mipmap generation, procedural textures
+  environment       HDR panorama loading, compute-shader baking of the lighting maps
+  shadows           Cascade fitting, shadow map resources and the shadow pass
+  ssao              Screen-space ambient occlusion and its blur (compute)
+  postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
+  model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
+  animation         Playing animations: keyframe interpolation, node and joint matrices (ModelPose)
+  skinning          GPU skinning and morph targets (compute), per-frame posed vertex buffers
+  light             Point, spot and directional lights (Light)
+  geometry          Procedural shapes (cube, plane, sphere), normal and tangent generation
+  gltf_loader       glTF 2.0 -> Model, via cgltf
+  renderer          Frame loop, synchronization, samplers, draw calls
+tests/              Unit tests (CTest)
+third_party/        cgltf and stb_image (single-header libraries)
+tools/              Helper scripts
+```
+
+## How models work
+
+Everything the renderer draws is a `Model`:
+
+- **One vertex buffer and one index buffer** for all of the model's geometry.
+- **Primitives**: ranges of the index buffer, each drawn with one material.
+- **Draws**: a primitive plus a transform. A glTF node that uses a mesh becomes one draw per
+  primitive of that mesh, with the node's world transform baked in (and, in animated models,
+  the node it follows, or the skin that deforms it).
+- **Materials**: a descriptor set (set 1) holding five textures (base color,
+  metallic-roughness, normal, occlusion, emissive) and a small uniform buffer with the matching
+  factors and the alpha cutoff, plus the alpha mode and double-sidedness. A missing texture is
+  replaced by a neutral default (white, or a flat normal map), so the shader never needs
+  special cases. Cull mode and
+  front face are dynamic state, so one pipeline handles both single- and double-sided materials,
+  and mirrored transforms too.
+- **Textures** owned by the model.
+
+Models are put together on the CPU with a `ModelBuilder` (`add_texture`, `add_material`,
+`add_primitive`, `add_draw`), then uploaded in one go with `model_builder_finish`. The glTF
+loader and the procedural shapes both go through the builder.
+
+`renderer_draw_model(r, model, transform)` draws the model in its rest pose;
+`renderer_draw_model_posed(r, model, pose, transform)` in a pose (see below). Either way, opaque
+and alpha-masked primitives are drawn first,
+then the alpha-blended ones with depth writes turned off. Each blended surface has to be
+blended over whatever is behind it, so blended primitives are drawn farthest first, by the
+distance from the camera to the centre of their bounding box. That's the classic approach and
+it has the classic limit: it sorts whole primitives, so two that cross each other (or one
+concave transparent mesh seen through itself) can't be put in the right order. Fixing that
+takes per-pixel methods such as weighted blended order-independent transparency.
+
+## Conventions
+
+- Right-handed world space, +Y up, the camera looks down −Z.
+- Matrices are column-major (`m[col * 4 + row]`), the same layout as GLSL, and vectors are
+  column vectors (`M * v`).
+- The projection targets Vulkan clip space: depth runs from 0 to 1, and Y is flipped in the
+  projection matrix so +Y points up on screen. Front faces wind counter-clockwise.
+- Fatal errors (failed Vulkan calls and the like) log and exit. Recoverable cases, such as an
+  out-of-date swapchain, are handled explicitly.
+
+## How a frame works
+
+1. Wait on the frame's fence, so the GPU is done with this frame's command buffer and uniform buffer.
+2. Acquire a swapchain image. If the swapchain is out of date, recreate it and skip this frame.
+3. `renderer_draw_model` calls only queue the model and its transform: the passes below need
+   every model before the first can start.
+4. In `renderer_end_frame`, turn the queue into a flat list of primitives to draw, each with
+   its world matrix, bounding box and vertex buffer, which every pass then shares. Copy the
+   posed models' joint matrices to the GPU. Fit the shadow cascades to the view and the drawn
+   primitives, and write per-frame `SceneData` (camera, lights, cascades, AO settings) into a
+   persistently mapped uniform buffer, and the lights in view into a storage buffer.
+5. Record the passes, each with the barriers that hand its outputs to the next:
+   0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
+      vertices (`skin.comp`).
+   1. **Shadows**: one depth-only render per cascade (`shadows.c`).
+   2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
+      view-space normals (`prepass.frag`).
+   3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
+      buffer, at half resolution then blurred back up to full (`ssao.c`).
+   4. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
+      opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
+      pixel is shaded once), and finally every blended one, farthest first.
+   5. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
+      and a second one turns it into the adapted average brightness (`postfx.c`).
+   6. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
+      back up (`postfx.c`).
+   7. **Tone mapping**: one full-screen triangle mixes in the bloom, applies the exposure and
+      maps the HDR target to an 8-bit image (`tonemap.frag`).
+   8. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
+      (`fxaa.frag`).
+6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
+   (there is one of these per swapchain image) and the fence.
+7. Present.
+
+Primitives are frustum-culled in the prepass and the lighting pass: the six planes of the
+camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
+its world-space bounding box is entirely behind one of them. Whole models are tested first.
+
+The screen-sized targets (depth, normals, HDR colour, AO, bloom, LDR colour) and the auto
+exposure buffers are shared by the frames in flight;
+each pass's barrier also waits for the previous frame to finish reading them. They are
+recreated along with the swapchain when the window is resized.
+
+## How shading works
+
+`shaders/mesh.frag` implements the glTF 2.0 metallic-roughness BRDF (glTF spec, Appendix B):
+
+- **Inputs**: base color, metallic and roughness come from textures times factors. Metals
+  have no diffuse color; their base color tints the reflection instead. Non-metals reflect
+  about 4% of light head-on, more at grazing angles.
+- **Normal mapping**: a tangent frame is built from the vertex normal and tangent. Tangents
+  come from the glTF file, or `geometry_compute_tangents` generates them. The normal map then
+  tilts the normal within that frame.
+- **Sun**: Lambert diffuse plus a Cook-Torrance specular term (GGX distribution,
+  height-correlated Smith visibility, Schlick Fresnel), times the shadow factor.
+- **Other lights**: the same terms for each point, spot and directional light (see below),
+  without shadows.
+- **Environment** (image-based lighting): diffuse light is looked up in the irradiance map by
+  the surface normal. Reflections are looked up in the prefiltered map along the reflected
+  view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
+  table (the "split sum" approximation). The material's occlusion map and the screen-space
+  ambient occlusion darken only this part, since the sun has real shadows.
+- **Emission** is added on top, and the result is written to the HDR target in linear light.
+  Blended surfaces blend there too, before tone mapping.
+- **Tone mapping** (`tonemap.frag`) mixes in the bloom, multiplies by the exposure (see auto
+  exposure below), applies
+  the Khronos PBR Neutral curve and encodes to sRGB into an 8-bit image, which FXAA then
+  copies to the sRGB swapchain (see below).
+
+Lighting is set with a `Lighting` struct (sun direction, color and intensity; environment
+intensity; exposure and auto exposure; shadow distance; AO radius and power; bloom strength), which is passed to
+`renderer_begin_frame`.
+
+Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
+used. Shadows only block the sun, and screen-space AO only sees what's on screen within its
+radius. The light that leaks into Sponza's colonnades comes from openings several metres away,
+so it needs a real global illumination technique (light probes, baked or ray-traced
+occlusion).
+
+## How lights work
+
+Besides the sun, a frame can have any number of lights (`light.h`), following glTF's
+`KHR_lights_punctual`: **point** lights shine in every direction, **spot** lights within a cone,
+**directional** lights like a second sun. Add them with `renderer_draw_light` between
+`renderer_begin_frame` and `renderer_end_frame`. A glTF file's lights come with the model:
+`renderer_draw_model` places them by their nodes, so they follow its transform and, when posed,
+its animation.
+
+- **Falloff**: point and spot light falls off with the square of the distance, the physically
+  correct rate, times glTF's window `clamp(1 - (d / range)^4, 0, 1)`, which brings it smoothly
+  to exactly zero at the light's range. Lights without a range get one where they fall below
+  an illuminance of 0.01 (the demo's sunlit floor gets 3.5), so nothing has to light the whole
+  world.
+- **Spot cone**: full strength within the inner angle, none beyond the outer, with a smooth
+  (squared) transition between, as glTF specifies.
+- **Units**: intensities are taken as they are. A point light of intensity 1 lights a surface
+  1 m away, facing it, as brightly as a directional light of intensity 1 does, and the default
+  sun is 3.5. glTF intends candela and lux, so files made with physical values are far brighter
+  than the demo; auto exposure takes care of that.
+- **Culling**: at the end of the frame, each light whose range (as a cube around it) is
+  entirely out of view is dropped, and the rest (up to 1024) are written to a per-frame storage
+  buffer. `mesh.frag` loops over all of them for every pixel. That's fine for tens of lights.
+  For hundreds, the usual next step is tiled or clustered shading: split the screen (or view
+  volume) into cells, list the lights that reach each cell, and loop only over those.
+- **The sun**: only it casts shadows, so a model's first directional light, if it has one,
+  replaces the default sun, keeping its shadows (`take_model_sun` in `main.c`).
+
+## How image-based lighting works
+
+An environment is a picture of the light arriving from every direction. `environment.c`
+turns one into the maps the shader needs, using compute shaders when it is loaded (well under
+a second, even on a software renderer):
+
+1. **Skybox**: the equirectangular panorama (or `sky_cube.comp`'s procedural sky) is
+   resampled into a 1024² cube map in half-float format, and its mip chain is generated.
+2. **Irradiance** (32², `irradiance.comp`): for each normal direction, the cosine-weighted
+   average of the incoming light over the hemisphere. That's all diffuse lighting needs.
+3. **Prefiltered reflections** (128², 6 mips, `prefilter.comp`): mip *m* is the environment
+   blurred by the GGX lobe of roughness *m*/5, sampled with importance sampling.
+   Reading blurrier source mips for low-probability samples keeps bright spots
+   from turning into speckles.
+4. **BRDF lookup table** (256², `brdf_lut.comp`): the rest of the specular integral, which
+   depends only on the viewing angle and roughness, so it is made once at startup.
+
+Panoramas are 32-bit float `.hdr` files. They are converted to 16-bit floats before upload
+because Vulkan doesn't guarantee filtering for 32-bit float images. The brightest pixel is
+taken to be the sun. With `--env`, the directional sun points there but is off by default,
+because the panorama already contains its light. Add it with `--sun-intensity N` to get
+shadows. The Khronos panoramas have clipped suns that carry almost none of the real sun's
+energy, so extracting the sun from them wouldn't give a usable light.
+
+The procedural sky has no sun disk in it. The skybox shader draws the disk where the
+directional light comes from, so the sun's light isn't counted twice.
+
+## How shadows work
+
+`shadows.c` implements cascaded shadow maps for the sun:
+
+- **Cascades**: the camera's view, up to the shadow distance, is cut into 4 slices (split
+  halfway between even and logarithmic spacing). Each slice gets a 2048² layer of one depth
+  array image, rendered with an orthographic projection looking along the sun. Close
+  shadows get fine detail and distant ones coarser detail.
+- **Stable fitting**: each cascade covers the bounding sphere of its slice, whose size
+  doesn't change as the camera turns, and its position is snapped to whole texels. Without
+  this, shadow edges would shimmer and crawl whenever the camera moves.
+- **Depth range**: each cascade's near plane is pulled back to the edge of the queued models'
+  bounds, so casters between the sun and the slice still land in the map.
+- **Shadow pass**: positions only, no fragment shader, except for alpha-masked materials,
+  which discard their cut-out parts. Primitives whose bounds miss a cascade are culled.
+  Both faces are rendered, with a slope-scaled depth bias. Blended materials cast no shadow.
+- **Lookup** (`mesh.frag`): pick the cascade by view depth, offset the position along the
+  surface normal by about a texel (against "shadow acne"), then take 3×3 hardware-filtered
+  depth comparisons for soft edges. In the last 10% of a cascade the result fades into the
+  next cascade, and past the shadow distance into no shadow, so there are no visible seams.
+
+`--show-cascades` tints the four cascades red, green, blue and yellow.
+
+## How ambient occlusion works
+
+`ssao.comp` estimates, for each pixel, how much of the hemisphere above the surface is
+blocked by nearby geometry:
+
+- The pixel's view-space position comes from the depth buffer (undoing the projection) and
+  its normal from the prepass. The prepass writes geometric normals; normal-map detail
+  would push samples below the surface.
+- 16 points are scattered in the hemisphere around the normal, within the AO radius: cosine
+  weighted, mostly close to the surface, with distance chosen independently of direction.
+  Each point is projected to the screen. If the depth buffer there shows a surface in front
+  of the point, the point is blocked. Blockers much farther than the radius are ignored, so
+  silhouettes don't get dark halos.
+- It runs at half resolution (a quarter of the pixels), using the depth and normal of one
+  full-resolution pixel in each 2×2 block. It's the most expensive pass by far on a software
+  renderer: this took the demo from 6 to 8 fps on lavapipe.
+- The pattern is rotated differently in each pixel of a 4×4 tile. `ssao_blur.comp` runs at
+  full resolution and averages the 4×4 half-resolution texels around each pixel, exactly one
+  tile, which removes the noise. Texels whose depth differs from the pixel's are left out, so
+  occlusion doesn't bleed across edges. That also upsamples the result without blurring the
+  edges: a pixel on a silhouette only takes AO from texels on its own surface. If none match
+  (a thin feature that fell between half-resolution texels), it takes the closest in depth.
+
+The result is raised to the AO power and multiplies the environment lighting. Blended surfaces
+aren't in the prepass, so they get none. `--show-ao` displays the buffer.
+
+## How post-processing works
+
+**Auto exposure** measures how bright the HDR image is and scales it before tone mapping, so
+a dim interior isn't murky and a sunny square isn't washed out:
+
+- `luminance_histogram.comp` reads every fourth pixel (one in each 2×2 block) and counts its
+  luminance into one of 256 bins spaced in log2, i.e. in photographic stops, from about 0.0002
+  to 4096. Metering is centre-weighted, like a camera's: a pixel in the middle counts 8 times
+  as much as one in a corner. Pixels where nothing was drawn (the sky, by the depth buffer) go
+  into a second histogram. Each workgroup counts in shared memory, then adds its totals to the
+  global histograms with one atomic per bin.
+- `auto_exposure.comp` (one workgroup) takes the mean log2 luminance of the geometry's pixels,
+  leaving out the darkest 10% and the brightest 5% so a lamp or a deep shadow doesn't swing it.
+  It meters the scene, not the sky, as photographers do: a small model in front of a big sky
+  is exposed for the model. Only when geometry covers almost nothing (under 2%) does the sky
+  count. It then eases the stored "adapted luminance" towards that, exponentially and in stops:
+  in about a third of a second when the scene gets brighter, about twice as slowly when it gets
+  darker. It also clears the histograms for the next frame. On the first frame it jumps
+  straight there.
+- `tonemap.frag` corrects the exposure by the adapted luminance's difference from a key, in
+  stops. A scene whose average is the key (0.38, the demo scene's, so it looks as it did with a
+  fixed exposure) is left alone. Of the difference, 40% of the first 4 stops is corrected, and
+  all of the rest. Eyes don't fully adapt either: Sponza's colonnade is almost four stops darker
+  than the demo and gets 1.5 stops brighter, so it still looks like a shaded interior. Scenes
+  lit in physical units, like `PlaysetLightTest` (a sun of 512 lux, 7 stops brighter than the
+  demo), are corrected fully past the first 4 stops, so nothing ends up more than 2.4 stops off.
+  `--exposure` adjusts on top of it; `--no-auto-exposure` turns it off.
+
+The adapted luminance lives in a small GPU buffer that persists across frames. The GPU never
+waits for the CPU. A copy goes to a host-visible buffer per frame in flight, which the CPU
+reads once that frame's fence has signalled, to show the correction in the window title.
+
+**Bloom** follows the downsample/upsample scheme from Call of Duty: Advanced Warfare (Jimenez,
+SIGGRAPH 2014), in two compute shaders over a half-resolution image with up to 6 mips:
+
+- `bloom_down.comp` builds each mip from the one above it (the first from the HDR target) with
+  a 13-tap filter that avoids the blockiness of a plain 2×2 average. The first pass weights
+  each group of samples by 1 / (1 + luma) (a "Karis average"), so a single very bright pixel,
+  such as a specular highlight, doesn't turn into a flickering square.
+- `bloom_up.comp` walks back up: each mip gets the one below it added on, blurred with a 3×3
+  tent filter. Mip 0 then holds the sum of blurs of every size, wide and narrow.
+- Tone mapping mixes it in: `mix(hdr, bloom / mips, strength)`. There is no brightness
+  threshold: everything glows a little, but only light far above 1 glows visibly, which keeps
+  it physically plausible (it mimics light scattering in a lens).
+
+**FXAA** (Lottes' Fast Approximate Anti-Aliasing, 3.11 "quality" variant, in `fxaa.frag`)
+works on the final image, so it needs no extra geometry work. Tone mapping writes sRGB-encoded
+colour to an 8-bit image, with its luma in alpha. For each pixel, FXAA:
+
+1. Skips it unless the luma contrast with its neighbours is high (not an edge).
+2. Decides whether the edge is horizontal or vertical, and which side is the other surface.
+3. Walks along the edge in both directions (up to 12 steps) until it ends.
+4. Blends with the neighbour across the edge, more near the edge's ends, where the stair
+   steps are, plus a little sub-pixel smoothing for thin features.
+
+The result is decoded back to linear, since the sRGB swapchain encodes it again on write.
+`--no-fxaa` copies the image unchanged.
+
+## How animation works
+
+glTF animation moves nodes. An animation is a set of **channels**, each driving the
+translation, rotation, scale or morph target weights of one node from a **sampler**: keyframe
+times plus a value per key, interpolated in steps, linearly (spherical linear interpolation for
+rotation quaternions) or along a cubic Hermite spline whose tangents are stored with each key.
+
+The loader keeps the node hierarchy, sorted so that parents come before children, with each
+node's rest transform. A `ModelPose` holds one instance's state; `model_pose_update` (in
+`animation.c`) evaluates an animation at a time:
+
+1. Start every node from its rest translation, rotation, scale and morph weights, and let the
+   animation's channels overwrite the parts they drive. During a **cross-fade** this is done
+   for both animations, and the results are mixed: translations, scales and weights linearly,
+   rotations with slerp. Pressing N fades into the next animation over 0.3 s, while the old
+   one keeps playing underneath.
+2. Walk the nodes in order: world = parent's world × local.
+3. For every joint of every skin: joint matrix = joint node's world × its inverse bind matrix.
+   The inverse bind matrix takes a vertex from the mesh's bind pose into the joint's space, so
+   the product moves it to where the joint is now.
+
+Nodes that carry meshes simply follow their node's world matrix. Two things can also change
+a mesh's shape:
+
+- **Morph targets** (blend shapes, used for facial expressions and the like) are alternative
+  versions of the mesh, stored as per-vertex offsets of position, normal and tangent. Each
+  target has a weight, set per node and animatable, and every vertex moves by the sum of its
+  offsets times their weights.
+- **Skinning**: each vertex has up to four joints and weights (`JOINTS_0` / `WEIGHTS_0`), and
+  moves by the weighted sum of those joints' matrices.
+
+Both happen on the GPU, in `skin.comp`, morphing first: every frame, one dispatch per
+deformed primitive reads the original vertices and writes posed copies (position, normal and
+tangent) into a vertex buffer owned by the frame in flight. The
+shadow, prepass and lighting passes then draw those copies like any other mesh, so none of
+their shaders or pipelines need a skinned variant, and each vertex is skinned once per frame
+rather than once per pass.
+
+Skinned meshes still get culled. At load time, each joint gets the bind-pose box of the vertices
+it moves. A posed vertex is a weighted average of where its joints' matrices put it, so it
+lies inside the union of those boxes, each transformed by its joint's matrix: a box that
+always contains the deformed mesh and stays close to it whatever the pose. Morphed meshes
+grow their box by each target's box of offsets, times its weight.
+
+`tests/animation_test.c` checks each interpolation mode (including the spline's tangent
+scaling), looping, the hierarchy, morph weights, cross-fades and the skinned and morphed
+bounds.
+
+Not supported yet: texture coordinate and colour morph targets, more than four joints per
+vertex, and blending more than two animations (such as a walk/run blend driven by speed).
+
+## Ideas for next steps
+
+- Light probes for indirect light that SSAO can't see
+- Order-independent transparency (weighted blended OIT) for crossing transparent surfaces
+- Loading textures in parallel, or compressed textures (KTX2/Basis)
+- Animation blend trees and additive animations (e.g. a walk/run mix driven by speed)
+- A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
+- Shadows for spot and point lights (a shadow map per spot, a cube map per point light)
+- Tiled or clustered light culling, for hundreds of lights
+- A scene/entity system
+- Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
+- Lens effects on top of bloom: lens dirt, flares
+- Hot-reloading of shaders

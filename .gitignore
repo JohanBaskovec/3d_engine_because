@@ -1,0 +1,11 @@
+build/
+build-*/
+cmake-build-*/
+.cache/
+compile_commands.json
+*.spv
+*.ppm
+.vscode/
+.idea/
+assets/models/
+assets/environments/

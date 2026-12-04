@@ -1,0 +1,1103 @@
+#include "render/renderer.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "core/log.h"
+
+_Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
+_Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
+
+typedef struct MeshPushConstants {
+    Mat4 model;
+    /* Upper 3x3: transforms normals. Element [3][3] holds the sign of the
+     * model matrix's determinant, which the shader needs to keep tangent
+     * frames right-handed under mirroring transforms. */
+    Mat4 normal_matrix;
+} MeshPushConstants;
+
+static VkImageAspectFlags depth_aspect(VkFormat format) {
+    bool has_stencil = format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    return VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
+
+/* ---------------------------------------------------------------------------
+ * Setup
+ * ------------------------------------------------------------------------- */
+
+static void create_frames(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    VkCommandPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = ctx->graphics_family,
+    };
+    VkSemaphoreCreateInfo sem_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    /* Created signalled so the first wait in begin_frame doesn't block forever. */
+    VkFenceCreateInfo fence_info = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    };
+
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        FrameData* f = &r->frames[i];
+        VK_CHECK(vkCreateCommandPool(ctx->device, &pool_info, NULL, &f->command_pool));
+        VkCommandBufferAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = f->command_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        VK_CHECK(vkAllocateCommandBuffers(ctx->device, &alloc, &f->cmd));
+        VK_CHECK(vkCreateSemaphore(ctx->device, &sem_info, NULL, &f->image_available));
+        VK_CHECK(vkCreateFence(ctx->device, &fence_info, NULL, &f->in_flight));
+
+        gpu_buffer_create(ctx, sizeof(SceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &f->scene_buffer);
+        gpu_buffer_create(ctx, sizeof(GpuLight) * MAX_LIGHTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &f->light_buffer);
+    }
+}
+
+#define SCENE_ENVIRONMENT_BINDINGS 4 /* bindings 1..4 */
+#define SCENE_SHADOW_BINDING 5
+#define SCENE_AO_BINDING 6
+#define SCENE_LIGHT_BINDING 7
+#define SCENE_BINDING_COUNT 8
+#define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+#define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
+
+#define CASCADE_BLEND_BAND 0.1f /* fraction of each cascade that fades into the next */
+
+/* Points every frame's set 0 at the current environment maps. Only call
+ * while no frame is in flight. */
+static void write_environment_descriptors(Renderer* r) {
+    VkSampler sampler = renderer_get_sampler(r, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    const GpuImage* images[SCENE_ENVIRONMENT_BINDINGS] = {
+        &r->environment.irradiance,
+        &r->environment.prefiltered,
+        &r->brdf_lut,
+        &r->environment.skybox,
+    };
+    VkDescriptorImageInfo infos[SCENE_ENVIRONMENT_BINDINGS];
+    for (uint32_t i = 0; i < SCENE_ENVIRONMENT_BINDINGS; ++i) {
+        infos[i] = (VkDescriptorImageInfo){
+            .sampler = sampler,
+            .imageView = images[i]->view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+    }
+    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
+        VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->frames[f].scene_set,
+            .dstBinding = 1,
+            .descriptorCount = SCENE_ENVIRONMENT_BINDINGS, /* consecutive bindings 1..4 */
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = infos,
+        };
+        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+    }
+}
+
+static void create_descriptors(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+
+    /* Set 1: one per material. Bindings 0..4 = the material's textures (see
+     * MaterialTextureSlot), binding 5 = MaterialData. */
+    VkDescriptorSetLayoutBinding material_bindings[MATERIAL_TEXTURE_COUNT + 1];
+    for (uint32_t i = 0; i <= MATERIAL_TEXTURE_COUNT; ++i) {
+        material_bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = i < MATERIAL_TEXTURE_COUNT ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                         : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+    }
+    VkDescriptorSetLayoutCreateInfo material_layout_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = MATERIAL_TEXTURE_COUNT + 1,
+        .pBindings = material_bindings,
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &material_layout_info, NULL, &r->material_set_layout));
+
+    /* Set 0: per-frame scene data (binding 0), the environment maps
+     * (bindings 1..4), the shadow map (binding 5), the ambient occlusion
+     * (binding 6) and the lights (binding 7); see scene.glsl. The SSAO
+     * compute shaders use it too. */
+    VkDescriptorSetLayoutBinding bindings[SCENE_BINDING_COUNT];
+    for (uint32_t i = 0; i < SCENE_BINDING_COUNT; ++i) {
+        bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = i == 0                     ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                              : i == SCENE_LIGHT_BINDING ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                                         : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+    }
+    VkDescriptorSetLayoutCreateInfo layout_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = SCENE_BINDING_COUNT,
+        .pBindings = bindings,
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &r->scene_set_layout));
+
+    VkDescriptorPoolSize pool_sizes[3] = {
+        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = FRAMES_IN_FLIGHT * (SCENE_BINDING_COUNT - 2)},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
+    };
+    VkDescriptorPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = FRAMES_IN_FLIGHT,
+        .poolSizeCount = 2,
+        .pPoolSizes = pool_sizes,
+    };
+    VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &r->descriptor_pool));
+
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        FrameData* f = &r->frames[i];
+        VkDescriptorSetAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = r->descriptor_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &r->scene_set_layout,
+        };
+        VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &f->scene_set));
+
+        VkDescriptorBufferInfo buffer_info = {
+            .buffer = f->scene_buffer.handle,
+            .offset = 0,
+            .range = sizeof(SceneData),
+        };
+        VkDescriptorImageInfo shadow_info = {
+            .sampler = r->shadows.sampler,
+            .imageView = r->shadows.image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkDescriptorBufferInfo light_info = {.buffer = f->light_buffer.handle, .offset = 0, .range = VK_WHOLE_SIZE};
+        VkWriteDescriptorSet writes[3] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set, .dstBinding = 0,
+             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &buffer_info},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
+             .dstBinding = SCENE_SHADOW_BINDING, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shadow_info},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = f->scene_set,
+             .dstBinding = SCENE_LIGHT_BINDING, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &light_info},
+        };
+        vkUpdateDescriptorSets(ctx->device, 3, writes, 0, NULL);
+    }
+}
+
+/* Screen-space buffers are read texel by texel; some of their formats can't
+ * be filtered linearly anyway. */
+static void create_nearest_sampler(Renderer* r) {
+    VkSamplerCreateInfo sampler = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    VK_CHECK(vkCreateSampler(r->ctx.device, &sampler, NULL, &r->nearest_sampler));
+}
+
+/* Screen-sized targets and everything that points at them. Only call while
+ * no frame is in flight. */
+static void create_targets(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    VkExtent2D extent = r->swapchain.extent;
+    gpu_image_create(ctx, extent, 1, HDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_target);
+    gpu_image_create(ctx, extent, 1, NORMAL_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, &r->normal_target);
+    ssao_resize(ctx, &r->ssao, extent, r->swapchain.depth.view, r->normal_target.view, r->nearest_sampler);
+
+    postfx_resize(ctx, &r->postfx, extent, r->hdr_target.view, r->ssao.result.view, r->swapchain.depth.view,
+                  r->nearest_sampler);
+
+    VkDescriptorImageInfo ao_info = {.sampler = r->nearest_sampler, .imageView = r->ssao.result.view,
+                                     .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[FRAMES_IN_FLIGHT];
+    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
+        writes[f] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->frames[f].scene_set,
+            .dstBinding = SCENE_AO_BINDING,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &ao_info,
+        };
+    }
+    vkUpdateDescriptorSets(ctx->device, FRAMES_IN_FLIGHT, writes, 0, NULL);
+}
+
+static void destroy_targets(Renderer* r) {
+    gpu_image_destroy(&r->ctx, &r->hdr_target);
+    gpu_image_destroy(&r->ctx, &r->normal_target);
+}
+
+static void create_pipelines(Renderer* r) {
+    VkPushConstantRange push_range = {
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        .offset = 0,
+        .size = sizeof(MeshPushConstants),
+    };
+    VkDescriptorSetLayout set_layouts[2] = {r->scene_set_layout, r->material_set_layout};
+    PipelineDesc desc = {
+        .vertex_shader_path = SHADER_DIR "/mesh.vert.spv",
+        .fragment_shader_path = SHADER_DIR "/mesh.frag.spv",
+        .vertex_bindings = &k_vertex_binding,
+        .vertex_binding_count = 1,
+        .vertex_attributes = k_vertex_attributes,
+        .vertex_attribute_count = VERTEX_ATTRIBUTE_COUNT,
+        .set_layouts = set_layouts,
+        .set_layout_count = 2,
+        .push_constant_ranges = &push_range,
+        .push_constant_range_count = 1,
+        .color_format = NORMAL_FORMAT,
+        .depth_format = r->swapchain.depth.format,
+        .depth_test = true,
+        .depth_write = true,
+        .alpha_blend = false,
+    };
+    /* The prepass writes depth (and normals); the lighting pass then only
+     * shades the surfaces that ended up in front. */
+    desc.fragment_shader_path = SHADER_DIR "/prepass.frag.spv";
+    pipeline_create(&r->ctx, &desc, &r->prepass_pipeline);
+
+    desc.fragment_shader_path = SHADER_DIR "/mesh.frag.spv";
+    desc.color_format = HDR_FORMAT;
+    desc.depth_equal_ok = true;
+    desc.depth_write = false;
+    pipeline_create(&r->ctx, &desc, &r->opaque_pipeline);
+
+    /* Transparent surfaces test against depth but don't write it, so things
+     * behind them still get drawn. (We don't sort them back to front yet.) */
+    desc.alpha_blend = true;
+    pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
+
+    /* The skybox is a full-screen triangle drawn before everything else, so
+     * it needs no depth at all. It keeps the same layout as the mesh
+     * pipelines so set 0 stays bound across the switch. */
+    PipelineDesc sky = {
+        .vertex_shader_path = SHADER_DIR "/skybox.vert.spv",
+        .fragment_shader_path = SHADER_DIR "/skybox.frag.spv",
+        .set_layouts = set_layouts,
+        .set_layout_count = 2,
+        .push_constant_ranges = &push_range,
+        .push_constant_range_count = 1,
+        .color_format = HDR_FORMAT,
+        .depth_format = r->swapchain.depth.format,
+    };
+    pipeline_create(&r->ctx, &sky, &r->skybox_pipeline);
+
+    postfx_create_pipelines(&r->ctx, &r->postfx, r->swapchain.format);
+
+    shadow_map_create_pipelines(&r->ctx, &r->shadows, set_layouts);
+}
+
+static void destroy_pipelines(Renderer* r) {
+    pipeline_destroy(&r->ctx, &r->opaque_pipeline);
+    pipeline_destroy(&r->ctx, &r->blend_pipeline);
+    pipeline_destroy(&r->ctx, &r->skybox_pipeline);
+    pipeline_destroy(&r->ctx, &r->prepass_pipeline);
+    postfx_destroy_pipelines(&r->ctx, &r->postfx);
+    shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
+}
+
+VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v) {
+    if ((uint32_t)wrap_u >= SAMPLER_WRAP_MODES) wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if ((uint32_t)wrap_v >= SAMPLER_WRAP_MODES) wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkSampler* slot = &r->samplers[wrap_u][wrap_v];
+    if (!*slot) {
+        VkSamplerCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = VK_FILTER_LINEAR,
+            .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+            .addressModeU = wrap_u,
+            .addressModeV = wrap_v,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .anisotropyEnable = r->ctx.max_anisotropy > 0.0f,
+            .maxAnisotropy = r->ctx.max_anisotropy > 16.0f ? 16.0f : r->ctx.max_anisotropy,
+            .maxLod = VK_LOD_CLAMP_NONE,
+        };
+        VK_CHECK(vkCreateSampler(r->ctx.device, &info, NULL, slot));
+    }
+    return *slot;
+}
+
+static void recreate_swapchain(Renderer* r) {
+    uint32_t w, h;
+    window_framebuffer_size(r->window, &w, &h);
+    if (w == 0 || h == 0) return; /* minimised: try again later */
+
+    vkDeviceWaitIdle(r->ctx.device);
+    Swapchain old = r->swapchain;
+    swapchain_create(&r->swapchain, &r->ctx, r->window, old.handle);
+    swapchain_destroy(&old, &r->ctx);
+    r->window->resized = false;
+    destroy_targets(r);
+    create_targets(r);
+
+    if (r->swapchain.format != old.format) {
+        destroy_pipelines(r);
+        create_pipelines(r);
+    }
+    LOG_INFO("Swapchain recreated: %ux%u", r->swapchain.extent.width, r->swapchain.extent.height);
+}
+
+void renderer_init(Renderer* r, Window* window, bool enable_validation) {
+    memset(r, 0, sizeof(*r));
+    r->window = window;
+    gpu_context_init(&r->ctx, window, enable_validation);
+    swapchain_create(&r->swapchain, &r->ctx, window, VK_NULL_HANDLE);
+    create_frames(r);
+    shadow_map_create(&r->ctx, &r->shadows);
+    create_descriptors(r);
+    create_nearest_sampler(r);
+    ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
+    postfx_create(&r->ctx, &r->postfx);
+    skinning_create(&r->ctx, &r->skinning);
+    create_targets(r);
+    create_pipelines(r);
+    texture_create_solid(&r->ctx, 0xFFFFFFFFu, &r->white_texture);
+    texture_create_flat_normal(&r->ctx, &r->flat_normal_texture);
+    environment_create_brdf_lut(r, &r->brdf_lut);
+    renderer_set_sky_environment(r, vec3(0.4f, 1.0f, 0.6f));
+    r->fxaa = true;
+    LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
+             r->swapchain.image_count);
+}
+
+void renderer_shutdown(Renderer* r) {
+    GpuContext* ctx = &r->ctx;
+    vkDeviceWaitIdle(ctx->device);
+
+    destroy_pipelines(r);
+    destroy_targets(r);
+    ssao_destroy(ctx, &r->ssao);
+    postfx_destroy(ctx, &r->postfx);
+    skinning_destroy(ctx, &r->skinning);
+    vkDestroySampler(ctx->device, r->nearest_sampler, NULL);
+    environment_destroy(ctx, &r->environment);
+    gpu_image_destroy(ctx, &r->brdf_lut);
+    shadow_map_destroy(ctx, &r->shadows);
+    free(r->queue);
+    free(r->draws);
+    free(r->skin_jobs);
+    free(r->sorted);
+    free(r->lights);
+    texture_destroy(ctx, &r->white_texture);
+    texture_destroy(ctx, &r->flat_normal_texture);
+    for (uint32_t u = 0; u < SAMPLER_WRAP_MODES; ++u) {
+        for (uint32_t v = 0; v < SAMPLER_WRAP_MODES; ++v) {
+            if (r->samplers[u][v]) vkDestroySampler(ctx->device, r->samplers[u][v], NULL);
+        }
+    }
+    vkDestroyDescriptorPool(ctx->device, r->descriptor_pool, NULL);
+    vkDestroyDescriptorSetLayout(ctx->device, r->scene_set_layout, NULL);
+    vkDestroyDescriptorSetLayout(ctx->device, r->material_set_layout, NULL);
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        FrameData* f = &r->frames[i];
+        gpu_buffer_destroy(ctx, &f->scene_buffer);
+        gpu_buffer_destroy(ctx, &f->light_buffer);
+        vkDestroyFence(ctx->device, f->in_flight, NULL);
+        vkDestroySemaphore(ctx->device, f->image_available, NULL);
+        vkDestroyCommandPool(ctx->device, f->command_pool, NULL);
+    }
+    swapchain_destroy(&r->swapchain, ctx);
+    gpu_context_shutdown(ctx);
+}
+
+static void replace_environment(Renderer* r, const Environment* env) {
+    vkDeviceWaitIdle(r->ctx.device);
+    environment_destroy(&r->ctx, &r->environment);
+    r->environment = *env;
+    write_environment_descriptors(r);
+}
+
+void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction) {
+    Environment env;
+    environment_create_sky(r, sun_direction, &env);
+    replace_environment(r, &env);
+}
+
+bool renderer_load_environment(Renderer* r, const char* hdr_path) {
+    Environment env;
+    if (!environment_load_hdr(r, hdr_path, &env)) return false;
+    replace_environment(r, &env);
+    return true;
+}
+
+float renderer_aspect_ratio(const Renderer* r) {
+    VkExtent2D e = r->swapchain.extent;
+    return e.height ? (float)e.width / (float)e.height : 1.0f;
+}
+
+/* ---------------------------------------------------------------------------
+ * Per frame
+ * ------------------------------------------------------------------------- */
+
+static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
+                          VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                          VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+                          VkImageLayout old_layout, VkImageLayout new_layout) {
+    VkImageMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = src_stage,
+        .srcAccessMask = src_access,
+        .dstStageMask = dst_stage,
+        .dstAccessMask = dst_access,
+        .oldLayout = old_layout,
+        .newLayout = new_layout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1},
+    };
+    VkDependencyInfo dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier,
+    };
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+static SceneData build_scene_data(const Renderer* r, const Camera* camera, const Lighting* lighting, float aspect,
+                                  const ShadowCascades* cascades, bool shadows_on) {
+    SceneData s;
+    memset(&s, 0, sizeof(s));
+    s.view = mat4_look_at(camera->position, camera->target, camera->up);
+    s.proj = mat4_perspective(camera->fov_y_radians, aspect, camera->near_z, camera->far_z);
+    s.view_proj = mat4_mul(s.proj, s.view);
+    s.camera_position = vec4_from_vec3(camera->position, 0.0f);
+    s.sun_direction = vec4_from_vec3(vec3_normalize(lighting->sun_direction), 0.0f);
+    s.sun_color = vec4_from_vec3(vec3_scale(lighting->sun_color, lighting->sun_intensity), 0.0f);
+    s.environment = vec4(lighting->environment_intensity, (float)(r->environment.prefiltered.mip_levels - 1), 0.0f,
+                         0.0f);
+    float splits[4], texels[4];
+    for (int i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
+        s.cascade_view_proj[i] = cascades->view_proj[i];
+        splits[i] = cascades->split_far[i];
+        texels[i] = cascades->texel_size[i];
+    }
+    s.cascade_splits = vec4(splits[0], splits[1], splits[2], splits[3]);
+    s.cascade_texel_size = vec4(texels[0], texels[1], texels[2], texels[3]);
+    s.shadow = vec4(shadows_on ? 1.0f : 0.0f, 1.0f / SHADOW_MAP_SIZE, CASCADE_BLEND_BAND,
+                    r->show_cascades ? 1.0f : 0.0f);
+    s.ao = vec4(lighting->ao_radius, lighting->ao_power, lighting->ao_radius > 0.0f ? 1.0f : 0.0f, 0.0f);
+    return s;
+}
+
+bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lighting) {
+    GpuContext* ctx = &r->ctx;
+
+    if (r->window->resized) recreate_swapchain(r);
+    uint32_t w, h;
+    window_framebuffer_size(r->window, &w, &h);
+    if (w == 0 || h == 0) return false;
+
+    FrameData* f = &r->frames[r->frame_index];
+
+    /* Wait until the GPU has finished with this frame's command buffer and uniforms. */
+    VK_CHECK(vkWaitForFences(ctx->device, 1, &f->in_flight, VK_TRUE, UINT64_MAX));
+    if (f->measured_exposure) r->stats_exposure_stops = postfx_exposure_stops(&r->postfx, r->frame_index);
+
+    VkResult acquire = vkAcquireNextImageKHR(ctx->device, r->swapchain.handle, UINT64_MAX, f->image_available,
+                                             VK_NULL_HANDLE, &r->image_index);
+    if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
+        recreate_swapchain(r);
+        return false;
+    }
+    if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
+        FATAL("vkAcquireNextImageKHR failed: %s", vk_result_string(acquire));
+    }
+
+    /* Only reset the fence once we know we'll submit work that signals it. */
+    VK_CHECK(vkResetFences(ctx->device, 1, &f->in_flight));
+
+    r->frame_camera = *camera;
+    r->frame_lighting = *lighting;
+    r->queue_count = 0;
+    r->light_count = 0;
+    r->frame_active = true;
+    return true;
+}
+
+/* Grows a dynamic array to hold at least `needed` elements. */
+static void* reserve(void* data, uint32_t* capacity, uint32_t needed, size_t elem_size) {
+    if (needed <= *capacity) return data;
+    uint32_t new_capacity = *capacity ? *capacity : 64;
+    while (new_capacity < needed) new_capacity *= 2;
+    data = realloc(data, new_capacity * elem_size);
+    if (!data) FATAL("Out of memory");
+    *capacity = new_capacity;
+    return data;
+}
+
+void renderer_draw_light(Renderer* r, const Light* light) {
+    if (!r->frame_active) return;
+    r->lights = reserve(r->lights, &r->light_capacity, r->light_count + 1, sizeof(Light));
+    r->lights[r->light_count++] = *light;
+}
+
+/* The model's lights, placed by its nodes (animated ones by the pose). */
+static void draw_model_lights(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform) {
+    for (uint32_t i = 0; i < model->light_count; ++i) {
+        const ModelLight* ml = &model->lights[i];
+        Mat4 node = pose && ml->node != MODEL_NO_NODE ? pose->node_world[ml->node] : ml->transform;
+        Mat4 world = mat4_mul(transform, node);
+        Light light = ml->light;
+        light.position = vec3(MAT4_AT(world, 0, 3), MAT4_AT(world, 1, 3), MAT4_AT(world, 2, 3));
+        /* Down -Z; scale doesn't change anything else about a light (glTF spec). */
+        Vec3 dir = vec3(-MAT4_AT(world, 0, 2), -MAT4_AT(world, 1, 2), -MAT4_AT(world, 2, 2));
+        light.direction = vec3_length(dir) > 0.0f ? vec3_normalize(dir) : vec3(0.0f, 0.0f, -1.0f);
+        renderer_draw_light(r, &light);
+    }
+}
+
+void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform) {
+    if (!r->frame_active) return;
+    draw_model_lights(r, model, pose, transform);
+    if (model->draw_count == 0 || !model->vertex_buffer.handle) return;
+    r->queue = reserve(r->queue, &r->queue_capacity, r->queue_count + 1, sizeof(QueuedDraw));
+    r->queue[r->queue_count++] = (QueuedDraw){model, pose, transform};
+}
+
+void renderer_draw_model(Renderer* r, const Model* model, Mat4 transform) {
+    renderer_draw_model_posed(r, model, NULL, transform);
+}
+
+static float mat4_determinant3(Mat4 m) {
+    Vec3 r0 = {MAT4_AT(m, 0, 0), MAT4_AT(m, 0, 1), MAT4_AT(m, 0, 2)};
+    Vec3 r1 = {MAT4_AT(m, 1, 0), MAT4_AT(m, 1, 1), MAT4_AT(m, 1, 2)};
+    Vec3 r2 = {MAT4_AT(m, 2, 0), MAT4_AT(m, 2, 1), MAT4_AT(m, 2, 2)};
+    return vec3_dot(r0, vec3_cross(r1, r2));
+}
+
+/* The six planes of the frustum a view-projection matrix sees (Gribb &
+ * Hartmann): a clip-space point is inside when -w <= x, y <= w and
+ * 0 <= z <= w, and each of those inequalities is a plane in world space. */
+static void frustum_planes(Mat4 vp, Vec4 out[6]) {
+    Vec4 row[4];
+    for (int i = 0; i < 4; ++i) {
+        row[i] = vec4(MAT4_AT(vp, i, 0), MAT4_AT(vp, i, 1), MAT4_AT(vp, i, 2), MAT4_AT(vp, i, 3));
+    }
+    for (int i = 0; i < 2; ++i) { /* x, y: w + row >= 0 and w - row >= 0 */
+        out[2 * i] = vec4(row[3].x + row[i].x, row[3].y + row[i].y, row[3].z + row[i].z, row[3].w + row[i].w);
+        out[2 * i + 1] = vec4(row[3].x - row[i].x, row[3].y - row[i].y, row[3].z - row[i].z, row[3].w - row[i].w);
+    }
+    out[4] = row[2]; /* near: z >= 0 */
+    out[5] = vec4(row[3].x - row[2].x, row[3].y - row[2].y, row[3].z - row[2].z, row[3].w - row[2].w); /* far */
+}
+
+/* False when the box is entirely outside one of the planes: test the
+ * corner furthest along the plane's normal. Boxes that straddle a corner
+ * of the frustum can pass while being outside; that only costs a draw. */
+static bool box_visible(const Vec4 planes[6], Vec3 lo, Vec3 hi) {
+    for (int i = 0; i < 6; ++i) {
+        Vec4 p = planes[i];
+        float x = p.x >= 0.0f ? hi.x : lo.x;
+        float y = p.y >= 0.0f ? hi.y : lo.y;
+        float z = p.z >= 0.0f ? hi.z : lo.z;
+        if (p.x * x + p.y * y + p.z * z + p.w < 0.0f) return false;
+    }
+    return true;
+}
+
+typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED } DrawPass;
+
+/* How a draw is deformed by the compute pass, if at all. */
+typedef struct Deform {
+    bool skinned;
+    uint32_t weight_count; /* morph targets to apply */
+    const float* weights;
+} Deform;
+
+static Deform draw_deform(const QueuedDraw* queued, const ModelDraw* draw) {
+    Deform d = {0};
+    const Model* model = queued->model;
+    if (!queued->pose || !model->skin_set) return d;
+    const Primitive* prim = &model->primitives[draw->primitive];
+    d.skinned = draw->skin >= 0 && prim->first_skin_vertex >= 0;
+    d.weight_count = model_draw_weights(model, queued->pose, draw, &d.weights);
+    return d;
+}
+
+/* Turns the queue into this frame's list of primitives: where each one is,
+ * which vertices it uses (posed ones for skinned or morphed primitives),
+ * and its bounds. Fills the frame's joint matrices and morph weights, and
+ * lists the deformation jobs. */
+static void resolve_draws(Renderer* r) {
+    /* First count what deformation needs, so its buffers can grow before any is written. */
+    uint32_t joint_total = 0, weight_total = 0, posed_total = 0, draw_total = 0;
+    for (uint32_t q = 0; q < r->queue_count; ++q) {
+        const QueuedDraw* queued = &r->queue[q];
+        const Model* model = queued->model;
+        draw_total += model->draw_count;
+        if (!queued->pose || !model->skin_set) continue;
+        joint_total += model->joint_count;
+        weight_total += model->weight_count;
+        for (uint32_t i = 0; i < model->draw_count; ++i) {
+            Deform d = draw_deform(queued, &model->draws[i]);
+            if (d.skinned || d.weight_count) posed_total += model->primitives[model->draws[i].primitive].vertex_count;
+        }
+    }
+    r->draws = reserve(r->draws, &r->draw_capacity, draw_total, sizeof(FrameDraw));
+    r->skin_jobs = reserve(r->skin_jobs, &r->skin_job_capacity, draw_total, sizeof(FrameSkinJob));
+    r->draw_count = r->skin_job_count = 0;
+    Mat4* joints = NULL;
+    float* weights = NULL;
+    VkBuffer posed_buffer = VK_NULL_HANDLE;
+    if (posed_total > 0) {
+        skinning_begin(&r->ctx, &r->skinning, r->frame_index, joint_total, weight_total, posed_total, &joints,
+                       &weights);
+        posed_buffer = r->skinning.frames[r->frame_index].vertices.handle;
+    }
+
+    uint32_t joint_cursor = 0, weight_cursor = 0, posed_cursor = 0;
+    for (uint32_t q = 0; q < r->queue_count; ++q) {
+        const QueuedDraw* queued = &r->queue[q];
+        const Model* model = queued->model;
+        const ModelPose* pose = queued->pose;
+        bool deforming = pose && model->skin_set && posed_total > 0;
+        uint32_t joint_base = joint_cursor, weight_base = weight_cursor;
+        if (deforming) {
+            memcpy(joints + joint_cursor, pose->joint_matrices, sizeof(Mat4) * model->joint_count);
+            memcpy(weights + weight_cursor, pose->weights, sizeof(float) * model->weight_count);
+            joint_cursor += model->joint_count;
+            weight_cursor += model->weight_count;
+        }
+
+        for (uint32_t i = 0; i < model->draw_count; ++i) {
+            const ModelDraw* draw = &model->draws[i];
+            const Primitive* prim = &model->primitives[draw->primitive];
+            FrameDraw* fd = &r->draws[r->draw_count++];
+            fd->primitive = prim;
+            fd->material = &model->materials[prim->material];
+            fd->vertex_buffer = model->vertex_buffer.handle;
+            fd->index_buffer = model->index_buffer.handle;
+            fd->vertex_offset = prim->vertex_offset;
+            fd->local_min = prim->bounds_min;
+            fd->local_max = prim->bounds_max;
+
+            Deform d = deforming ? draw_deform(queued, draw) : (Deform){0};
+            if (d.skinned || d.weight_count) {
+                r->skin_jobs[r->skin_job_count++] = (FrameSkinJob){
+                    .job = {.first_source_vertex = (uint32_t)prim->vertex_offset,
+                            .first_skin_vertex = d.skinned ? (uint32_t)prim->first_skin_vertex : 0,
+                            .first_joint = d.skinned ? joint_base + model->skins[draw->skin].first_joint : 0,
+                            .first_posed_vertex = posed_cursor,
+                            .vertex_count = prim->vertex_count,
+                            .first_morph_delta = prim->first_morph_delta,
+                            .morph_target_count = d.weight_count,
+                            .first_weight = d.weight_count ? weight_base + model->nodes[draw->node].first_weight : 0,
+                            .skinned = d.skinned ? 1u : 0u},
+                    .model_set = model->skin_set,
+                };
+                fd->vertex_buffer = posed_buffer;
+                fd->vertex_offset = (int32_t)posed_cursor;
+                posed_cursor += prim->vertex_count;
+            }
+            if (d.skinned) {
+                /* Posed in model space by the joints: only the instance transform remains. */
+                fd->world = queued->transform;
+                fd->local_min = pose->skin_min[draw->skin];
+                fd->local_max = pose->skin_max[draw->skin];
+            } else if (pose && draw->node != MODEL_NO_NODE) {
+                fd->world = mat4_mul(queued->transform, pose->node_world[draw->node]);
+                if (d.weight_count) {
+                    model_morphed_bounds(model, prim, d.weights, d.weight_count, &fd->local_min, &fd->local_max);
+                }
+            } else {
+                fd->world = mat4_mul(queued->transform, draw->transform);
+            }
+            fd->mirrored = mat4_determinant3(fd->world) < 0.0f;
+            aabb_transform(fd->world, fd->local_min, fd->local_max, &fd->world_min, &fd->world_max);
+        }
+    }
+}
+
+/* Below this illuminance a light is negligible: where a light without a
+ * range of its own ends. (The sun is about 3.5, a lit room's walls ~0.1.) */
+#define LIGHT_CUTOFF 0.01f
+
+/* Writes this frame's lights that can reach anything in view into the
+ * frame's light buffer, in the form the shader wants; returns how many. */
+static uint32_t upload_lights(Renderer* r, FrameData* f) {
+    GpuLight* out = f->light_buffer.mapped;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < r->light_count; ++i) {
+        const Light* l = &r->lights[i];
+        Vec3 color = vec3_scale(l->color, l->intensity);
+        float peak = fmaxf(color.x, fmaxf(color.y, color.z));
+        if (peak <= 0.0f) continue;
+        float range = 0.0f;
+        if (l->type != LIGHT_DIRECTIONAL) {
+            range = l->range > 0.0f ? l->range : sqrtf(peak / LIGHT_CUTOFF);
+            /* Its light stays within `range` of it: skip it if that cube is out of view. */
+            Vec3 reach = vec3(range, range, range);
+            if (!box_visible(r->frustum, vec3_sub(l->position, reach), vec3_add(l->position, reach))) continue;
+        }
+        if (count == MAX_LIGHTS) {
+            static bool warned;
+            if (!warned) LOG_WARN("More than %d lights in view; ignoring the rest", MAX_LIGHTS);
+            warned = true;
+            break;
+        }
+        /* glTF's spot falloff: cos(angle to axis) * scale + offset, clamped, then squared. */
+        float cos_outer = cosf(l->outer_cone), cos_inner = cosf(l->inner_cone);
+        float scale = 1.0f / fmaxf(cos_inner - cos_outer, 1e-3f);
+        out[count++] = (GpuLight){
+            .position_range = vec4_from_vec3(l->position, range),
+            .direction_type = vec4_from_vec3(vec3_length(l->direction) > 0.0f ? vec3_normalize(l->direction)
+                                                                              : vec3(0.0f, -1.0f, 0.0f),
+                                             (float)l->type),
+            .color = vec4_from_vec3(color, 0.0f),
+            .spot = l->type == LIGHT_SPOT ? vec4(scale, -cos_outer * scale, 0.0f, 0.0f) : vec4(0.0f, 1.0f, 0.0f, 0.0f),
+        };
+    }
+    return count;
+}
+
+static void record_skinning(Renderer* r, VkCommandBuffer cmd) {
+    if (r->skin_job_count == 0) return;
+    for (uint32_t i = 0; i < r->skin_job_count; ++i) {
+        skinning_dispatch(&r->skinning, cmd, r->frame_index, r->skin_jobs[i].model_set, &r->skin_jobs[i].job);
+    }
+    skinning_end(cmd);
+}
+
+typedef struct SortedDraw {
+    float key;
+    uint32_t index;
+} SortedDraw;
+
+/* Farthest first; ties keep submission order so the result doesn't flicker. */
+static int compare_back_to_front(const void* a, const void* b) {
+    const SortedDraw* x = a;
+    const SortedDraw* y = b;
+    if (x->key != y->key) return x->key < y->key ? 1 : -1;
+    return x->index < y->index ? -1 : (x->index > y->index);
+}
+
+/* Draws this frame's opaque (and alpha-masked) primitives, for the prepass
+ * or the lighting pass, or its blended primitives. Blended primitives don't
+ * write depth, so each must be blended over everything behind it: they are
+ * drawn farthest first, by the distance from the camera to their bounds'
+ * centre. (Sorting whole primitives can't untangle ones that overlap each
+ * other in depth; that needs per-pixel methods such as weighted blended OIT.) */
+static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
+    const Pipeline* pipeline = pass == DRAW_PREPASS  ? &r->prepass_pipeline
+                               : pass == DRAW_OPAQUE ? &r->opaque_pipeline
+                                                     : &r->blend_pipeline;
+    bool blended = pass == DRAW_BLENDED;
+    bool pipeline_bound = false;
+    VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
+    const Material* bound_material = NULL;
+
+    /* Gather the visible draws of this pass. */
+    r->sorted = reserve(r->sorted, &r->sorted_capacity, r->draw_count, sizeof(SortedDraw));
+    SortedDraw* sorted = r->sorted;
+    uint32_t count = 0;
+    Vec3 eye = r->frame_camera.position;
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        const FrameDraw* fd = &r->draws[i];
+        if ((fd->material->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
+        if (pass != DRAW_PREPASS) ++r->stats_total;
+        if (!box_visible(r->frustum, fd->world_min, fd->world_max)) continue;
+        if (pass != DRAW_PREPASS) ++r->stats_drawn;
+        Vec3 to_center = vec3_sub(vec3_scale(vec3_add(fd->world_min, fd->world_max), 0.5f), eye);
+        sorted[count++] = (SortedDraw){.key = vec3_dot(to_center, to_center), .index = i};
+    }
+    if (blended) qsort(sorted, count, sizeof(SortedDraw), compare_back_to_front);
+
+    for (uint32_t n = 0; n < count; ++n) {
+        const FrameDraw* fd = &r->draws[sorted[n].index];
+        const Material* mat = fd->material;
+
+        if (!pipeline_bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
+            pipeline_bound = true;
+        }
+        if (fd->vertex_buffer != bound_vertices) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &fd->vertex_buffer, &offset);
+            bound_vertices = fd->vertex_buffer;
+        }
+        if (fd->index_buffer != bound_indices) {
+            vkCmdBindIndexBuffer(cmd, fd->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+            bound_indices = fd->index_buffer;
+        }
+        if (mat != bound_material) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 1, 1, &mat->set, 0, NULL);
+            vkCmdSetCullMode(cmd, mat->double_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+            bound_material = mat;
+        }
+
+        vkCmdSetFrontFace(cmd, fd->mirrored ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+        MeshPushConstants pc = {.model = fd->world, .normal_matrix = mat4_normal_matrix(fd->world)};
+        MAT4_AT(pc.normal_matrix, 3, 3) = fd->mirrored ? -1.0f : 1.0f;
+        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+        vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, fd->vertex_offset, 0);
+    }
+}
+
+static void set_viewport(VkCommandBuffer cmd, VkExtent2D extent) {
+    VkViewport viewport = {.width = (float)extent.width, .height = (float)extent.height, .maxDepth = 1.0f};
+    VkRect2D scissor = {{0, 0}, extent};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+}
+
+static const VkPipelineStageFlags2 k_depth_stages =
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+/* Depth prepass: depth and view-space normals of every opaque surface. */
+static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
+    FrameData* f = &r->frames[r->frame_index];
+    GpuImage* depth = &r->swapchain.depth;
+
+    /* Both targets are shared by the frames in flight: wait for the previous
+     * frame to finish reading them, then discard their contents. */
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format),
+                  k_depth_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_NONE, k_depth_stages,
+                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    VkRenderingAttachmentInfo normal_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = r->normal_target.view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}, /* facing the camera */
+    };
+    VkRenderingAttachmentInfo depth_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth->view,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = {.depthStencil = {1.0f, 0}},
+    };
+    VkRenderingInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, r->swapchain.extent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &normal_attachment,
+        .pDepthAttachment = &depth_attachment,
+    };
+    vkCmdBeginRendering(cmd, &rendering);
+    set_viewport(cmd, r->swapchain.extent);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
+                            NULL);
+    draw_queue_pass(r, cmd, DRAW_PREPASS);
+    vkCmdEndRendering(cmd);
+
+    /* From here on depth is only read: by SSAO, and by the lighting pass's
+     * depth test. */
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), k_depth_stages,
+                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  k_depth_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* Lighting pass: sky, then the queued models, into the HDR target. */
+static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd) {
+    FrameData* f = &r->frames[r->frame_index];
+    GpuImage* depth = &r->swapchain.depth;
+
+    /* The previous frame's bloom and tone mapping may still be reading it. */
+    image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    VkRenderingAttachmentInfo color_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = r->hdr_target.view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, /* the sky covers every pixel */
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingAttachmentInfo depth_attachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = depth->view,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+    };
+    VkRenderingInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, r->swapchain.extent},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_attachment,
+        .pDepthAttachment = &depth_attachment,
+    };
+    vkCmdBeginRendering(cmd, &rendering);
+    set_viewport(cmd, r->swapchain.extent);
+
+    /* All mesh and sky pipelines have compatible layouts, so set 0 stays
+     * bound when switching between them. */
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->skybox_pipeline.handle);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->skybox_pipeline.layout, 0, 1, &f->scene_set, 0,
+                            NULL);
+    /* The sky goes first and fills the whole screen, so blended surfaces
+     * drawn later have something to blend over. */
+    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    draw_queue_pass(r, cmd, DRAW_OPAQUE);
+    draw_queue_pass(r, cmd, DRAW_BLENDED);
+    vkCmdEndRendering(cmd);
+
+    image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* World-space box around everything drawn this frame. */
+static bool frame_bounds(const Renderer* r, Vec3* out_min, Vec3* out_max) {
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        Vec3 lo = r->draws[i].world_min, hi = r->draws[i].world_max;
+        if (i == 0) {
+            *out_min = lo;
+            *out_max = hi;
+        } else {
+            *out_min = vec3(fminf(out_min->x, lo.x), fminf(out_min->y, lo.y), fminf(out_min->z, lo.z));
+            *out_max = vec3(fmaxf(out_max->x, hi.x), fmaxf(out_max->y, hi.y), fmaxf(out_max->z, hi.z));
+        }
+    }
+    return r->draw_count > 0;
+}
+
+void renderer_end_frame(Renderer* r) {
+    if (!r->frame_active) return;
+    r->frame_active = false;
+
+    GpuContext* ctx = &r->ctx;
+    FrameData* f = &r->frames[r->frame_index];
+    VkSemaphore render_finished = r->swapchain.render_finished[r->image_index];
+    const Lighting* lighting = &r->frame_lighting;
+
+    resolve_draws(r);
+
+    /* Fit the shadow cascades to this frame's view and everything drawn. */
+    Vec3 scene_min = {0}, scene_max = {0};
+    bool has_bounds = frame_bounds(r, &scene_min, &scene_max);
+    bool shadows_on = lighting->shadow_distance > 0.0f && lighting->sun_intensity > 0.0f && has_bounds;
+    ShadowCascades cascades;
+    shadow_compute_cascades(&r->frame_camera, renderer_aspect_ratio(r), lighting->sun_direction,
+                            lighting->shadow_distance > 0.0f ? lighting->shadow_distance : r->frame_camera.far_z,
+                            has_bounds, scene_min, scene_max, &cascades);
+
+    SceneData scene = build_scene_data(r, &r->frame_camera, lighting, renderer_aspect_ratio(r), &cascades, shadows_on);
+    frustum_planes(scene.view_proj, r->frustum);
+    r->stats_lights = upload_lights(r, f);
+    scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
+    memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
+    r->stats_drawn = r->stats_total = 0;
+
+    VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
+    VkCommandBufferBeginInfo begin = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
+
+    record_skinning(r, f->cmd);
+    shadow_record(r, f->cmd, &cascades, shadows_on);
+    record_prepass(r, f->cmd);
+    ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
+    record_lighting_pass(r, f->cmd);
+    double now = window_time();
+    float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;
+    r->last_frame_time = now;
+    PostFxSettings post = {
+        .exposure = lighting->exposure,
+        .auto_exposure = lighting->auto_exposure,
+        .frame = r->frame_index,
+        .dt = dt < 0.25f ? dt : 0.25f, /* after a hitch, adapt no faster than at 4 fps */
+        .bloom_strength = lighting->bloom_strength,
+        .fxaa = r->fxaa,
+        .show_ao = r->show_ao,
+    };
+    f->measured_exposure = post.auto_exposure && !post.show_ao;
+    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->swapchain.views[r->image_index],
+                  r->swapchain.extent, &post);
+
+    image_barrier(f->cmd, r->swapchain.images[r->image_index], VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    VK_CHECK(vkEndCommandBuffer(f->cmd));
+
+    /* Don't write to the swapchain image until it has actually been acquired. */
+    VkSemaphoreSubmitInfo wait = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = f->image_available,
+        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    };
+    VkSemaphoreSubmitInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = render_finished,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+    };
+    VkCommandBufferSubmitInfo cmd_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = f->cmd,
+    };
+    VkSubmitInfo2 submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = 1,
+        .pWaitSemaphoreInfos = &wait,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmd_info,
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos = &signal,
+    };
+    VK_CHECK(vkQueueSubmit2(ctx->graphics_queue, 1, &submit, f->in_flight));
+
+    VkPresentInfoKHR present = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &render_finished,
+        .swapchainCount = 1,
+        .pSwapchains = &r->swapchain.handle,
+        .pImageIndices = &r->image_index,
+    };
+    VkResult result = vkQueuePresentKHR(ctx->present_queue, &present);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+        r->window->resized = true; /* recreate at the start of the next frame */
+    } else if (result != VK_SUCCESS) {
+        FATAL("vkQueuePresentKHR failed: %s", vk_result_string(result));
+    }
+
+    r->frame_index = (r->frame_index + 1) % FRAMES_IN_FLIGHT;
+}

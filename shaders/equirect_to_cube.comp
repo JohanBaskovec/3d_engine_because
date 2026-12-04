@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+
+// Resamples an equirectangular (latitude/longitude) panorama into a cube map.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D panorama;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray out_cube;
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(out_cube).xy;
+    if (id.x >= size.x || id.y >= size.y) return;
+
+    vec3 d = cube_direction(uint(id.z), (vec2(id.xy) + 0.5) / vec2(size));
+    // Longitude 0 (the panorama's centre column) faces -Z; latitude 0 (top row) is +Y.
+    vec2 uv = vec2(atan(d.x, -d.z) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI);
+    vec3 c = textureLod(panorama, uv, 0.0).rgb;
+    imageStore(out_cube, id, vec4(c, 1.0));
+}

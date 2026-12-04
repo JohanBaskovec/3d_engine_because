@@ -1,0 +1,53 @@
+#version 450
+
+// Auto exposure, step 1: a histogram of how bright the HDR image is. Each
+// thread looks at one pixel of every 2x2 block and counts its luminance into
+// one of 256 bins spaced evenly in log2 (that is, in photographic stops).
+// Bin 0 holds black pixels, which say nothing about how bright the scene is.
+// Metering is centre-weighted, like a camera's: a pixel in the middle counts
+// 8 times as much as one in a corner, since that's where the subject usually is.
+// And it meters the scene, not the sky: pixels where the depth buffer shows
+// nothing (the skybox) go into a second histogram, which auto_exposure.comp
+// only falls back to when there's next to no geometry in view.
+// Each workgroup counts into shared memory first, then adds its counts to the
+// global histogram: far fewer global atomics than one per pixel.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hdr_image;
+layout(set = 0, binding = 1) uniform sampler2D depth_buffer; // 1 = far: nothing drawn there
+layout(set = 0, binding = 2) buffer Histogram { uint bins[512]; } histogram; // geometry, then sky
+layout(push_constant) uniform Push {
+    float min_log2;       // luminance of the bottom of bin 1, in stops
+    float inv_log2_range; // 1 / stops covered by bins 1..255
+} pc;
+
+shared uint local_bins[512];
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    local_bins[t] = 0u;
+    local_bins[t + 256u] = 0u;
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 p = 2 * ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(hdr_image, 0);
+    if (all(lessThan(p, size))) {
+        float lum = dot(texelFetch(hdr_image, p, 0).rgb, vec3(0.2126, 0.7152, 0.0722));
+        uint bin = 0u; // also NaN
+        if (lum > 1e-6) bin = uint(clamp((log2(lum) - pc.min_log2) * pc.inv_log2_range, 0.0, 1.0) * 254.0 + 1.0);
+        // 0 at the centre, 1 in the corners.
+        float r = length((vec2(p) + 0.5) / vec2(size) * 2.0 - 1.0) * 0.70710678;
+        float falloff = 1.0 - r;
+        bool sky = texelFetch(depth_buffer, p, 0).r >= 1.0;
+        atomicAdd(local_bins[bin + (sky ? 256u : 0u)], 1u + uint(7.0 * falloff * falloff + 0.5));
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint i = t; i < 512u; i += 256u) {
+        uint count = local_bins[i];
+        if (count > 0u) atomicAdd(histogram.bins[i], count);
+    }
+}

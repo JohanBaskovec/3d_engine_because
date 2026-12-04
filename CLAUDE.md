@@ -1,0 +1,76 @@
+# CLAUDE.md
+
+A small 3D engine in C11 on Vulkan 1.3, built for fun and learning. `README.md` is the main
+documentation: features, options, controls, source layout, conventions, and a "How X works"
+section per technique. Read it before changing a subsystem.
+
+## Build and test
+
+```bash
+cmake -S . -B build && cmake --build build                    # Debug: validation layers on
+cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release && cmake --build build-rel
+CC=clang cmake -S . -B build-clang && cmake --build build-clang
+(cd build && ctest)                                          # unit tests (tests/)
+```
+
+- Keep every build free of warnings, with GCC and Clang (`-Wall -Wextra -Wpedantic -Wshadow`).
+- Shaders are found by a glob: after adding one, re-run the `cmake -S . -B build` configure step.
+- Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds,
+  blending). Add tests there for new CPU-side math.
+
+## Running without a display
+
+`tools/headless_run.sh OUT.png SECONDS [engine options]` starts the engine on Xvfb, then saves a
+screenshot and prints the window title and log. With no GPU, Mesa's lavapipe (software Vulkan)
+works, slowly: the demo runs at about 8 fps.
+
+- **Validation**: pass `--validation`, then check the log for `VUID` or `[error]` lines. A
+  feature isn't done until the demo, Sponza, an animated model and a window resize are all
+  clean.
+- **Window title**: shows fps, primitives drawn out of queued, lights sent to the GPU, and the
+  auto exposure correction in EV.
+- **Resizing**: `xdotool windowsize $W 641 359` (try odd sizes and `1 1`). The log prints
+  "Swapchain recreated".
+- **Keys**: GLFW ignores `xdotool key --window`. Use `xdotool windowfocus --sync $W`, then
+  `keydown n` and `keyup n`.
+- **Test models**: `tools/fetch_sample_models.sh [--sponza] [--hdri]` downloads Khronos sample
+  models into `assets/models/` (gitignored, like `assets/environments/`). Never commit assets.
+- **Sponza view**: `--camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15`. `--camera` takes degrees, with
+  yaw 0 looking down −Z: to face a target, yaw = atan2(dx, −dz).
+
+## Checking changes
+
+- **Refactors must not change pixels.** Render before and after, then compare:
+  `compare -metric AE before.png after.png null:` (ImageMagick) should report 0. Use Sponza or a
+  loaded model with `--no-auto-exposure` and a fixed `--camera`. The demo scene moves with time,
+  so it can't be compared pixel for pixel. This check has caught real bugs.
+- **Visual changes**: save before/after crops side by side and look at them. A "fixed" artifact
+  is only fixed once you've seen it gone.
+- **Mutation-test unit tests**: break the code they cover and confirm they fail.
+
+## Invariants that are easy to break
+
+- **Shared GPU structs**: `SceneData` (std140, vec4 and mat4 members only) and `GpuLight`
+  (std430) exist in both C (`renderer.h`) and GLSL (`scene.glsl`). Change both together.
+- **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`
+  in `renderer.c`, `postfx_create`, the model's material pool).
+- **Frames in flight (2)**: per-frame resources are duplicated and guarded by `_Static_assert`s.
+  Screen-sized targets and the auto exposure buffers are shared between frames, so each pass's
+  first barrier must wait for the previous frame's reads of them.
+- **Frame flow**: `renderer_draw_model` and `renderer_draw_light` only queue. `renderer_end_frame`
+  resolves the queue into `FrameDraw`s, which the shadow, prepass and lighting passes all share,
+  then records every pass.
+- **Demo scene**: it is only created and drawn when no model is loaded.
+- **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should
+  read about 0 EV in the title (Sponza: +1.5). Recheck after changing how bright things are.
+- **Matrices**: column-major. Use `MAT4_AT(m, row, col)`. The projection flips Y, and front faces
+  are counter-clockwise.
+
+## Style
+
+- C11 with no dependencies beyond Vulkan, GLFW and the single-header libraries in `third_party/`.
+- Comments explain why and what a technique does, for someone learning graphics. The README's
+  "How X works" sections are written the same way.
+- When a feature is added or changed, update the README: the "Current state" list, the options
+  table, the frame steps, the matching "How X works" section, and "Ideas for next steps".
+- Fatal Vulkan errors log and exit (`VK_CHECK`). Recoverable cases are handled explicitly.

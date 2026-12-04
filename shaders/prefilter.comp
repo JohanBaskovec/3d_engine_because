@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+
+// Specular prefiltering: blurs the environment as a GGX reflection of the
+// given roughness would. One mip level per roughness value, sharpest at mip 0.
+// Assumes the view direction equals the normal (the "split sum"
+// approximation), which lets the result depend on the reflection direction alone.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform samplerCube environment;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray out_cube;
+layout(push_constant) uniform Push {
+    float roughness;
+    uint sample_count;
+    float source_size;
+    float source_max_lod;
+} pc;
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(out_cube).xy;
+    if (id.x >= size.x || id.y >= size.y) return;
+    vec3 n = cube_direction(uint(id.z), (vec2(id.xy) + 0.5) / vec2(size));
+
+    if (pc.roughness <= 0.0) {
+        // A perfect mirror: just a downscaled copy of the environment.
+        float lod = log2(pc.source_size / float(size.x));
+        imageStore(out_cube, id, vec4(textureLod(environment, n, lod).rgb, 1.0));
+        return;
+    }
+
+    float alpha = pc.roughness * pc.roughness;
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    for (uint i = 0u; i < pc.sample_count; ++i) {
+        vec3 h = importance_sample_ggx(hammersley(i, pc.sample_count), n, alpha);
+        vec3 l = 2.0 * dot(n, h) * h - n;
+        float n_dot_l = dot(n, l);
+        if (n_dot_l <= 0.0) continue;
+        // pdf of l = D * NdotH / (4 VdotH), and with v == n that is D / 4.
+        float pdf = d_ggx(max(dot(n, h), 0.0), alpha) / 4.0;
+        float lod = lod_for_solid_angle(1.0 / (float(pc.sample_count) * pdf + 1e-4), pc.source_size);
+        sum += textureLod(environment, l, min(lod, pc.source_max_lod)).rgb * n_dot_l;
+        weight += n_dot_l;
+    }
+    imageStore(out_cube, id, vec4(sum / max(weight, 1e-4), 1.0));
+}

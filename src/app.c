@@ -238,7 +238,6 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
            100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
     append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
            renderer->stats_lights);
-    if (renderer->environment_probe[0]) append(text, sizeof(text), "\n%s", renderer->environment_probe);
     renderer_set_overlay_text(renderer, text);
 }
 

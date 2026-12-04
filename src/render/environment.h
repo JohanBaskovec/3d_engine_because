@@ -39,12 +39,6 @@ void environment_create_sky(struct Renderer* r, Vec3 sun_direction, Environment*
  * (and logs why) on failure. */
 bool environment_load_hdr(struct Renderer* r, const char* path, Environment* out);
 void environment_destroy(GpuContext* ctx, Environment* env);
-/* Temporary diagnostic for a black sky on one phone: reads the skybox and
- * reflection maps back at several mip levels, in three ways (through the
- * anisotropic sampler, the environment sampler, and texelFetch), and writes
- * the brightness found to `out`, for the stats overlay. Remove once solved. */
-void environment_probe(struct Renderer* r, const Environment* env, char* out, size_t size);
-
 /* The split-sum BRDF lookup table (scale and bias on F0 by NdotV and
  * roughness). Depends on nothing but the BRDF, so it is made once. */
 void environment_create_brdf_lut(struct Renderer* r, GpuImage* out);

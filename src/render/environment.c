@@ -156,18 +156,17 @@ static void baker_dispatch(Baker* b, const Pipeline* pipeline, VkImageView input
 /*
  * Shaders never write the cube maps directly. Each bake writes a plain 2D
  * array image (one layer per face), which is then copied into the cube map.
- * Writing a cube map's layers from a compute shader is allowed, and works on
- * desktops, but on at least one phone (Adreno 618, driver 512.502) the large
- * levels written that way then sampled as black through the cube view: the
- * sky vanished and mirror-like reflections went black, while the levels
- * filled by copies (the blitted mips) were fine. Copies let the driver lay
- * the data out however its cube maps need. It costs a temporary image and a
- * copy, once, when the environment is baked.
+ * Writing a cube map's layers from a compute shader is allowed too, but then
+ * the cube needs STORAGE usage, which on many GPUs keeps the image out of the
+ * compressed layout that makes sampling cheaper. The copy costs a temporary
+ * image, once, when the environment is baked.
  *
- * The maps also stay in VK_IMAGE_LAYOUT_GENERAL for their whole life (copied
- * into, blitted into their mips, then sampled), the first thing tried against
- * the black sky. Sampling from SHADER_READ_ONLY_OPTIMAL would be the usual
- * choice; GENERAL costs next to nothing for maps this small and rarely read.
+ * The maps stay in VK_IMAGE_LAYOUT_GENERAL for their whole life (copied into,
+ * blitted into their mips, then sampled). Sampling from
+ * SHADER_READ_ONLY_OPTIMAL would be the usual choice; GENERAL costs next to
+ * nothing for maps this small. (Both this and the copy were tried against a
+ * black sky on one phone, but the maps' data was fine there: see
+ * write_environment_descriptors in renderer.c.)
  */
 
 /* Starts `cube` (all its mips) as a copy destination, and returns a scratch
@@ -394,92 +393,6 @@ bool environment_load_hdr(Renderer* r, const char* path, Environment* out) {
     return true;
 }
 
-/* ---------------------------------------------------------------------------
- * Diagnostic (temporary, see environment.h)
- * ------------------------------------------------------------------------- */
-
-#define PROBE_COLUMNS 8
-#define PROBE_ROWS 4
-
-typedef struct ProbePush {
-    uint32_t row;
-    float lod_step; /* column x reads mip level x * lod_step */
-} ProbePush;
-
-/* All mips and layers of `image` as a sampled 2D array (for texelFetch). */
-static VkImageView baker_array_view(Baker* b, const GpuImage* image) {
-    if (b->view_count == BAKER_MAX_VIEWS) FATAL("Too many bake views");
-    VkImageViewCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = image->handle,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-        .format = image->format,
-        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                             .levelCount = image->mip_levels,
-                             .layerCount = image->layers},
-    };
-    VkImageView view;
-    VK_CHECK(vkCreateImageView(b->ctx->device, &info, NULL, &view));
-    b->views[b->view_count++] = view;
-    return view;
-}
-
-void environment_probe(Renderer* r, const Environment* env, char* out, size_t size) {
-    GpuContext* ctx = &r->ctx;
-    Baker b;
-    baker_begin(&b, r);
-    GpuImage result;
-    gpu_image_create(ctx, (VkExtent2D){PROBE_COLUMNS, PROBE_ROWS}, 1, VK_FORMAT_R32G32B32A32_SFLOAT,
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &result);
-    GpuBuffer readback;
-    gpu_buffer_create(ctx, sizeof(float) * 4 * PROBE_COLUMNS * PROBE_ROWS, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback);
-    gpu_image_barrier(b.cmd, &result, 0, 1, 0, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-
-    VkSampler aniso = renderer_get_sampler(r, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    const Pipeline* cube = baker_pipeline(&b, "probe_cube", sizeof(ProbePush));
-    const Pipeline* fetch = baker_pipeline(&b, "probe_fetch", sizeof(ProbePush));
-    float sky_step = (float)(env->skybox.mip_levels - 1) / (PROBE_COLUMNS - 1);
-    float prefiltered_step = (float)(env->prefiltered.mip_levels - 1) / (PROBE_COLUMNS - 1);
-    ProbePush pushes[PROBE_ROWS] = {{0, sky_step}, {1, sky_step}, {2, sky_step}, {3, prefiltered_step}};
-    for (uint32_t row = 0; row < PROBE_ROWS; ++row) {
-        if (row == 2) {
-            baker_dispatch(&b, fetch, baker_array_view(&b, &env->skybox), VK_IMAGE_LAYOUT_GENERAL,
-                           r->environment_sampler, &result, 0, &pushes[row], sizeof(ProbePush));
-        } else {
-            const GpuImage* image = row == 3 ? &env->prefiltered : &env->skybox;
-            baker_dispatch(&b, cube, image->view, VK_IMAGE_LAYOUT_GENERAL, row == 0 ? aniso : r->environment_sampler,
-                           &result, 0, &pushes[row], sizeof(ProbePush));
-        }
-        gpu_image_barrier(b.cmd, &result, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_IMAGE_LAYOUT_GENERAL);
-    }
-    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                              .imageExtent = {PROBE_COLUMNS, PROBE_ROWS, 1}};
-    vkCmdCopyImageToBuffer(b.cmd, result.handle, VK_IMAGE_LAYOUT_GENERAL, readback.handle, 1, &copy);
-    gpu_memory_barrier(b.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                       VK_ACCESS_HOST_READ_BIT);
-    baker_end(&b);
-
-    static const char* const names[PROBE_ROWS] = {"aniso", "plain", "fetch", "refl"};
-    const float* texels = readback.mapped;
-    size_t n = (size_t)snprintf(out, size, "Sky probe, brightness by mip:");
-    for (uint32_t row = 0; row < PROBE_ROWS && n < size; ++row) {
-        n += (size_t)snprintf(out + n, size - n, "\n  %-5s", names[row]);
-        for (uint32_t x = 0; x < PROBE_COLUMNS && n < size; ++x) {
-            const float* c = texels + 4 * (row * PROBE_COLUMNS + x);
-            n += (size_t)snprintf(out + n, size - n, " %.2f", 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]);
-        }
-    }
-    LOG_INFO("%s", out);
-    gpu_buffer_destroy(ctx, &readback);
-    gpu_image_destroy(ctx, &result);
-}
-
 void environment_destroy(GpuContext* ctx, Environment* env) {
     if (env->skybox.handle) gpu_image_destroy(ctx, &env->skybox);
     if (env->irradiance.handle) gpu_image_destroy(ctx, &env->irradiance);
@@ -494,7 +407,7 @@ void environment_create_brdf_lut(Renderer* r, GpuImage* out) {
     gpu_image_create(&r->ctx, (VkExtent2D){BRDF_LUT_SIZE, BRDF_LUT_SIZE}, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, out);
     /* A plain 2D image: written by the shader and sampled directly, in
-     * GENERAL like the cube maps (2D storage images were fine on the phone). */
+     * GENERAL like the cube maps. */
     gpu_image_barrier(b.cmd, out, 0, 1, 0, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     uint32_t samples = BRDF_LUT_SAMPLES;

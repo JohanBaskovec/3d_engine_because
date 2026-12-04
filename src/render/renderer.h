@@ -205,7 +205,6 @@ typedef struct Renderer {
     uint64_t timestamp_mask;    /* the bits a timestamp actually has */
 
     Overlay overlay; /* text over the picture, drawn last */
-    char environment_probe[384]; /* see environment_probe (temporary diagnostic) */
 
     /* The frame being built: begin_frame stores the view, draw_model queues,
      * end_frame records everything (shadows need all casters up front). */

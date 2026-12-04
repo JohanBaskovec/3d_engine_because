@@ -1,0 +1,5 @@
+[info]  GPU: llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan 1.4.318), validation on
+[info]  Shadow maps: 4 cascades of 2048x2048, D32
+[info]  Baked procedural sky environment (0.29 s)
+[info]  Swapchain: 1280x720, 4 images
+[info]  Quality: high

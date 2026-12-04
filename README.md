@@ -585,14 +585,19 @@ a second, even on a software renderer):
    depends only on the viewing angle and roughness, so it is made once at startup.
 
 The shaders don't write the cube maps themselves: each writes a plain array of six 2D images,
-which is then copied into the cube map. On at least one phone GPU (Adreno 618), the large
-levels of a cube map written by a compute shader read back as black, which made the sky and
-mirror-like reflections disappear.
+which is then copied into the cube map. The cube maps then never need storage usage, which
+lets a driver keep them in its compressed, faster-to-sample layout.
 
 The maps are sampled with their own sampler: trilinear, clamped, and without anisotropic
-filtering, which only helps textures seen at grazing angles. (It's also a suspect for the
-black sky on that phone: `environment_probe` reads the maps back through both samplers and
-shows the result in the stats overlay, until the cause is known.)
+filtering, which only helps textures seen at grazing angles.
+
+The four maps sit in four consecutive bindings of the scene's descriptor set, and each binding
+gets its own `VkWriteDescriptorSet`. Vulkan allows one write with `descriptorCount = 4` to
+spill over from binding to binding. On one phone (Adreno 618) only the first map was then
+found: the diffuse sky light worked while the sky, the reflections and the BRDF table read
+black. A compute shader reading the maps back on that phone found the data fine, so the
+fault was in how the draw found them, and the single spilling write was the one unusual
+thing there.
 
 Panoramas are 32-bit float `.hdr` files. They are converted to 16-bit floats before upload
 because Vulkan doesn't guarantee filtering for 32-bit float images. The brightest pixel is

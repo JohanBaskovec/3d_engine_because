@@ -187,16 +187,26 @@ static void write_environment_descriptors(Renderer* r) {
             .imageLayout = VK_IMAGE_LAYOUT_GENERAL, /* baked maps stay in GENERAL (see environment.c) */
         };
     }
+    /* One write per binding. Vulkan lets a single write with descriptorCount 4
+     * spill over into bindings 2, 3 and 4 ("consecutive binding updates"),
+     * but on one phone (Adreno 618) only the first map was found: the sky,
+     * the reflections and the BRDF table read black while the diffuse sky
+     * light worked, though a compute shader read all four maps back fine.
+     * Spelling each binding out is just as cheap, and leaves a driver
+     * nothing to get wrong. */
     for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
-        VkWriteDescriptorSet write = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = r->frames[f].scene_set,
-            .dstBinding = 1,
-            .descriptorCount = SCENE_ENVIRONMENT_BINDINGS, /* consecutive bindings 1..4 */
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = infos,
-        };
-        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+        VkWriteDescriptorSet writes[SCENE_ENVIRONMENT_BINDINGS];
+        for (uint32_t i = 0; i < SCENE_ENVIRONMENT_BINDINGS; ++i) {
+            writes[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = r->frames[f].scene_set,
+                .dstBinding = 1 + i,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &infos[i],
+            };
+        }
+        vkUpdateDescriptorSets(r->ctx.device, ARRAY_COUNT(writes), writes, 0, NULL);
     }
 }
 
@@ -309,8 +319,7 @@ static void create_nearest_sampler(Renderer* r) {
 
     /* The environment maps: trilinear, clamped, and no anisotropic
      * filtering. Anisotropy sharpens textures seen at a grazing angle, which
-     * a sky or a blurred reflection never needs. (It's also a suspect for
-     * the black sky on one phone, Adreno 618: see environment_probe.) */
+     * a sky or a blurred reflection never needs. */
     sampler.magFilter = VK_FILTER_LINEAR;
     sampler.minFilter = VK_FILTER_LINEAR;
     sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
@@ -643,7 +652,6 @@ static void replace_environment(Renderer* r, const Environment* env) {
     environment_destroy(&r->ctx, &r->environment);
     r->environment = *env;
     write_environment_descriptors(r);
-    environment_probe(r, &r->environment, r->environment_probe, sizeof(r->environment_probe));
 }
 
 void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction) {

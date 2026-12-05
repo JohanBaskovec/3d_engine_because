@@ -270,7 +270,10 @@ void model_pose_layers(const Model* model, ModelPose* pose, const AnimationLayer
             MAT4_AT(pose->node_world[i], 2, 3) = pose->pin_z;
         }
     }
+    model_pose_refresh(model, pose);
+}
 
+void model_pose_refresh(const Model* model, ModelPose* pose) {
     /* Joint matrices, and a box around each skin's deformed vertices: every
      * vertex is a weighted average of its joints' transforms of it, so it
      * lies within the boxes of those joints' vertices, transformed. */
@@ -532,4 +535,167 @@ Gait animation_measure_gait(const Model* model, int32_t animation) {
     free(speeds);
     model_pose_free(&pose);
     return gait;
+}
+
+/* ---- Foot IK -------------------------------------------------------------- */
+
+static Vec3 pose_position(const ModelPose* pose, int32_t node) {
+    Mat4 m = pose->node_world[node];
+    return vec3(MAT4_AT(m, 0, 3), MAT4_AT(m, 1, 3), MAT4_AT(m, 2, 3));
+}
+
+static bool is_joint(const Model* model, int32_t node) {
+    for (uint32_t j = 0; j < model->joint_count; ++j) {
+        if ((int32_t)model->joint_nodes[j] == node) return true;
+    }
+    return false;
+}
+
+/* The joints' height range in a pose. */
+static float skeleton_height(const Model* model, const ModelPose* pose, float* lowest_out) {
+    float lowest = FLT_MAX, highest = -FLT_MAX;
+    for (uint32_t i = 0; i < model->node_count; ++i) {
+        if (!is_joint(model, (int32_t)i)) continue;
+        float y = pose_position(pose, (int32_t)i).y;
+        lowest = fminf(lowest, y);
+        highest = fmaxf(highest, y);
+    }
+    *lowest_out = lowest;
+    return highest > lowest ? highest - lowest : 0.0f;
+}
+
+/* The chains shaped like legs in one pose (see model_find_legs). */
+static uint32_t legs_in_pose(const Model* model, const ModelPose* pose, LegChain* legs, uint32_t max_legs) {
+    float lowest;
+    float height = skeleton_height(model, pose, &lowest);
+    if (!(height > 0.0f)) return 0;
+    float near_ground = lowest + 0.2f * height;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < model->node_count && count < max_legs; ++i) {
+        int32_t foot = (int32_t)i;
+        if (!is_joint(model, foot) || pose_position(pose, foot).y > near_ground) continue;
+        int32_t knee = model->nodes[foot].parent;
+        if (knee < 0 || !is_joint(model, knee)) continue;
+        /* The top of the part near the ground (a paw, not its toes). */
+        if (pose_position(pose, knee).y <= near_ground) continue;
+        int32_t hip = model->nodes[knee].parent;
+        if (hip < 0 || !is_joint(model, hip)) continue;
+        /* A leg stands up from the foot, more down than across: a tail
+         * trailing behind on the ground doesn't. */
+        Vec3 down = vec3_sub(pose_position(pose, hip), pose_position(pose, foot));
+        if (down.y < 0.25f * height || down.y < sqrtf(down.x * down.x + down.z * down.z)) continue;
+        legs[count++] = (LegChain){hip, knee, foot};
+    }
+    return count;
+}
+
+#define LEG_SAMPLES 16
+uint32_t model_find_legs(const Model* model, int32_t animation, float gait_speed, bool root_motion, LegChain* legs,
+                         uint32_t max_legs) {
+    if (model->node_count == 0 || model->joint_count == 0) return 0;
+    float duration = animation >= 0 && animation < (int32_t)model->animation_count
+                         ? model->animations[animation].duration : 0.0f;
+    uint32_t samples = duration > 0.0f ? LEG_SAMPLES : 1;
+    /* Every chain shaped like a leg at some moment, and where each foot is
+     * at every moment. */
+    LegChain found[LEG_SAMPLES];
+    Vec3 feet[LEG_SAMPLES][LEG_SAMPLES]; /* [chain][moment] */
+    uint32_t found_count = 0;
+    ModelPose pose;
+    model_pose_init(model, &pose);
+    float lowest, height = skeleton_height(model, &pose, &lowest);
+    for (uint32_t s = 0; s < samples; ++s) {
+        model_pose_update(model, &pose, animation, duration * (float)s / (float)samples);
+        LegChain chains[LEG_SAMPLES];
+        uint32_t count = legs_in_pose(model, &pose, chains, LEG_SAMPLES);
+        for (uint32_t k = 0; k < count; ++k) {
+            bool known = false;
+            for (uint32_t i = 0; i < found_count; ++i) known = known || found[i].foot == chains[k].foot;
+            if (!known && found_count < LEG_SAMPLES) found[found_count++] = chains[k];
+        }
+    }
+    for (uint32_t s = 0; s < samples; ++s) {
+        model_pose_update(model, &pose, animation, duration * (float)s / (float)samples);
+        for (uint32_t i = 0; i < found_count; ++i) feet[i][s] = pose_position(&pose, found[i].foot);
+    }
+    model_pose_free(&pose);
+
+    /* A foot carries weight: while it's down, it slides backwards under the
+     * body at the walk's speed (or stays put, if the walk moves itself
+     * forward), as animation_measure_gait expects. A hand hanging as low
+     * swings, and a tail drags. Keep the feet that move like that for a
+     * quarter of the cycle or more. */
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < found_count && count < max_legs; ++i) {
+        if (gait_speed > 0.0f && samples > 1) {
+            float low = FLT_MAX;
+            for (uint32_t s = 0; s < samples; ++s) low = fminf(low, feet[i][s].y);
+            float dt = duration / (float)samples, expected = root_motion ? 0.0f : -gait_speed;
+            uint32_t planted = 0;
+            for (uint32_t s = 0; s < samples; ++s) {
+                Vec3 next = feet[i][(s + 1) % samples], previous = feet[i][(s + samples - 1) % samples];
+                float speed = (next.z - previous.z) / (2.0f * dt);
+                bool down = feet[i][s].y <= low + 0.05f * height;
+                if (down && fabsf(speed - expected) <= 0.35f * gait_speed) ++planted;
+            }
+            if (4 * planted < samples) continue;
+        }
+        legs[count++] = found[i];
+    }
+    return count;
+}
+
+/* Whether `node` is `root` or below it. */
+static bool in_subtree(const Model* model, int32_t node, int32_t root) {
+    for (int32_t n = node; n >= 0; n = model->nodes[n].parent) {
+        if (n == root) return true;
+    }
+    return false;
+}
+
+/* Turns the node `root` and everything below it by `angle` about `axis`,
+ * through `pivot` (model space). */
+static void rotate_subtree(const Model* model, ModelPose* pose, int32_t root, Vec3 pivot, Vec3 axis, float angle) {
+    if (fabsf(angle) < 1e-7f) return;
+    Mat4 turn = mat4_mul(mat4_translate(pivot), mat4_mul(mat4_rotate(axis, angle), mat4_translate(vec3_neg(pivot))));
+    for (uint32_t i = 0; i < model->node_count; ++i) {
+        if (in_subtree(model, (int32_t)i, root)) pose->node_world[i] = mat4_mul(turn, pose->node_world[i]);
+    }
+}
+
+static float angle_between(Vec3 a, Vec3 b) {
+    float d = vec3_dot(vec3_normalize(a), vec3_normalize(b));
+    return acosf(fmaxf(-1.0f, fminf(1.0f, d)));
+}
+
+void model_pose_two_bone_ik(const Model* model, ModelPose* pose, const LegChain* leg, Vec3 target) {
+    Vec3 a = pose_position(pose, leg->hip), b = pose_position(pose, leg->knee), c = pose_position(pose, leg->foot);
+    float upper = vec3_length(vec3_sub(b, a)), lower = vec3_length(vec3_sub(c, b));
+    if (!(upper > 0.0f) || !(lower > 0.0f)) return;
+    /* As far as the leg reaches: just short of straight, and not folded flat. */
+    float eps = 1e-3f * (upper + lower);
+    float reach = fmaxf(fabsf(upper - lower) + eps, fminf(upper + lower - eps, vec3_length(vec3_sub(target, a))));
+
+    /* The angles of the triangle hip-knee-foot now, and those it needs for
+     * the foot to be `reach` from the hip (the law of cosines). */
+    Vec3 ac = vec3_sub(c, a), ab = vec3_sub(b, a), ba = vec3_neg(ab), bc = vec3_sub(c, b), at = vec3_sub(target, a);
+    float hip_now = angle_between(ac, ab), knee_now = angle_between(ba, bc);
+    float hip_want = acosf(fmaxf(-1.0f, fminf(1.0f, (lower * lower - upper * upper - reach * reach) /
+                                                        (-2.0f * upper * reach))));
+    float knee_want = acosf(fmaxf(-1.0f, fminf(1.0f, (reach * reach - upper * upper - lower * lower) /
+                                                         (-2.0f * upper * lower))));
+    /* The leg bends in its own plane, the one through hip, knee and foot
+     * (straight, it has none: then sideways, model-space x). */
+    Vec3 bend = vec3_cross(ac, ab);
+    if (vec3_length(bend) < 1e-6f * upper * upper) bend = vec3(1.0f, 0.0f, 0.0f);
+    bend = vec3_normalize(bend);
+    /* 1. Bend the knee and the hip in that plane, so the foot is at the
+     *    right distance, along the same line from the hip as before. (A
+     *    positive turn about ac x ab turns ac towards ab: at the hip it
+     *    widens the hip's angle, at the knee it opens the knee.)
+     * 2. Swing the whole leg about the hip from that line to the target. */
+    rotate_subtree(model, pose, leg->knee, b, bend, knee_want - knee_now);
+    rotate_subtree(model, pose, leg->hip, a, bend, hip_want - hip_now);
+    Vec3 swing = vec3_cross(ac, at);
+    if (vec3_length(swing) > 1e-9f) rotate_subtree(model, pose, leg->hip, a, swing, angle_between(ac, at));
 }

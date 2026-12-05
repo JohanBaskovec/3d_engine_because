@@ -1,7 +1,7 @@
 /* Unit tests for animation playback (animation.c): keyframe interpolation,
  * the node hierarchy, skinned bounds, layers (mixed, masked, additive) and
  * synchronised cycles, gait measurement, the walking character
- * (character.c) and its collision with a level (collision.c). Runs on the CPU
+ * (character.c), its collision with a level (collision.c) and foot IK. Runs on the CPU
  * only. */
 
 #include <math.h>
@@ -572,6 +572,110 @@ static void test_character(void) {
     check_near("model +Z turned to the heading (z)", nose.z, 2.0f);
 }
 
+/* Foot IK (animation.c): a leg hip-knee-foot with toes, on a body with a tail. */
+static Vec3 pose_point(const ModelPose* pose, int32_t node) {
+    return node_position(pose, (uint32_t)node);
+}
+
+static void test_foot_ik(void) {
+    /* World positions: body 0 (1.2 up), hip 1 (1 up), knee 2 (forward a
+     * little: it bends that way), foot 3 on the ground, toe 4; a tail 5, 6
+     * sticking out behind and down to the ground. Then (used further down)
+     * an arm hanging down to the ground: shoulder 7, elbow 8, hand 9. */
+    Vec3 world[10] = {vec3(0, 1.2f, 0), vec3(0, 1, 0),        vec3(0, 0.5f, 0.1f),   vec3(0, 0, 0),
+                      vec3(0, 0, 0.1f), vec3(0, 0.8f, -0.5f), vec3(0, 0.02f, -1.4f), vec3(0.5f, 1, 0),
+                      vec3(0.5f, 0.5f, 0), vec3(0.5f, 0.03f, 0)};
+    int32_t parents[10] = {-1, 0, 1, 2, 3, 0, 5, 0, 7, 8};
+    ModelNode nodes[10];
+    for (int i = 0; i < 10; ++i) {
+        nodes[i] = rest_node(parents[i]);
+        Vec3 local = parents[i] >= 0 ? vec3_sub(world[i], world[parents[i]]) : world[i];
+        nodes[i].rest_local = mat4_translate(local);
+    }
+    uint32_t joint_nodes[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    Mat4 inverse_bind[10];
+    Vec3 no_min[10], no_max[10];
+    for (int i = 0; i < 10; ++i) {
+        inverse_bind[i] = mat4_translate(vec3_neg(world[i]));
+        no_min[i] = vec3(1, 1, 1); /* empty boxes: the joints move no vertex */
+        no_max[i] = vec3(-1, -1, -1);
+    }
+    Skin skin = {.first_joint = 0, .joint_count = 7};
+    Model model = {.nodes = nodes, .node_count = 7, .joint_nodes = joint_nodes, .joint_count = 7,
+                   .inverse_bind_matrices = inverse_bind, .joint_bounds_min = no_min, .joint_bounds_max = no_max,
+                   .skins = &skin, .skin_count = 1};
+    ModelPose pose;
+    model_pose_init(&model, &pose);
+    pose.pin_node = -1;
+    model_pose_layers(&model, &pose, NULL, 0);
+
+    LegChain legs[4];
+    uint32_t count = model_find_legs(&model, -1, 0.0f, false, legs, 4);
+    check(count == 1, "one leg (not the toes, not the tail)", (float)count, 1.0f);
+    check(legs[0].hip == 1 && legs[0].knee == 2 && legs[0].foot == 3, "hip, knee and foot", (float)legs[0].foot,
+          3.0f);
+
+    float upper = vec3_length(vec3_sub(world[2], world[1])), lower = vec3_length(vec3_sub(world[3], world[2]));
+    Vec3 targets[3] = {vec3(0, 0.3f, 0.05f), vec3(0.2f, 0.1f, 0), vec3(0, 0.25f, -0.2f)};
+    for (int k = 0; k < 3; ++k) {
+        model_pose_layers(&model, &pose, NULL, 0);
+        model_pose_two_bone_ik(&model, &pose, &legs[0], targets[k]);
+        Vec3 hip = pose_point(&pose, 1), knee = pose_point(&pose, 2), foot = pose_point(&pose, 3);
+        check(vec3_length(vec3_sub(foot, targets[k])) < 1e-4f, "foot reaches the target",
+              vec3_length(vec3_sub(foot, targets[k])), 0.0f);
+        check(vec3_length(vec3_sub(hip, world[1])) < 1e-5f, "hip stays", hip.y, 1.0f);
+        check_near("upper bone keeps its length", vec3_length(vec3_sub(knee, hip)), upper);
+        check_near("lower bone keeps its length", vec3_length(vec3_sub(foot, knee)), lower);
+        check_near("toes follow the foot", vec3_length(vec3_sub(pose_point(&pose, 4), foot)), 0.1f);
+    }
+    /* Raising the foot straight up bends the knee further forward. */
+    model_pose_layers(&model, &pose, NULL, 0);
+    model_pose_two_bone_ik(&model, &pose, &legs[0], vec3(0, 0.3f, 0));
+    check(pose_point(&pose, 2).z > 0.1f, "knee bends the way it pointed", pose_point(&pose, 2).z, 0.1f);
+    check_near("knee stays in the leg's plane", pose_point(&pose, 2).x, 0.0f);
+    /* Out of reach: the leg points at the target, almost straight. */
+    model_pose_layers(&model, &pose, NULL, 0);
+    model_pose_two_bone_ik(&model, &pose, &legs[0], vec3(0, -2, 0));
+    Vec3 foot = pose_point(&pose, 3);
+    check(fabsf(foot.x) < 1e-3f && fabsf(foot.z) < 1e-2f, "points at a target out of reach", foot.z, 0.0f);
+    check(foot.y < 1.0f - 0.99f * (upper + lower), "stretches towards it", foot.y, 1.0f - (upper + lower));
+    /* Not quite straight, so the knee still knows which way it bends. */
+    check(pose_point(&pose, 2).z > 1e-3f, "keeps a slight bend", pose_point(&pose, 2).z, 0.0f);
+    /* The joint matrices follow (model_pose_refresh). */
+    model_pose_refresh(&model, &pose);
+    Vec4 skinned = mat4_mul_vec4(pose.joint_matrices[3], vec4_from_vec3(world[3], 1.0f));
+    check_near("joint matrix moves the foot's vertices", skinned.y, foot.y);
+    model_pose_free(&pose);
+
+    /* From a walk: the foot starts lifted (it isn't near the ground at
+     * first), comes down, slides back 0.5 in 0.5 s (1 unit/s), and lifts
+     * again. The arm's hand, as low at rest, swings back at the same speed
+     * but held up, and only dips while swinging forward: shaped like a leg,
+     * but it doesn't carry the walk. */
+    model.node_count = 10;
+    model.joint_count = 10;
+    skin.joint_count = 10;
+    Vec3 f = vec3_sub(world[3], world[2]), h = vec3_sub(world[9], world[8]);
+    float times[4] = {0.0f, 0.25f, 0.75f, 1.0f};
+    float foot_keys[12] = {f.x, f.y + 0.3f, f.z, f.x, f.y, f.z + 0.25f, f.x, f.y, f.z - 0.25f, f.x, f.y + 0.3f, f.z};
+    float hand_keys[12] = {h.x, h.y, h.z, h.x, h.y + 0.2f, h.z + 0.25f, h.x, h.y + 0.2f, h.z - 0.25f, h.x, h.y, h.z};
+    AnimationSampler samplers[2] = {{times, foot_keys, 4, 3, ANIMATION_LINEAR},
+                                    {times, hand_keys, 4, 3, ANIMATION_LINEAR}};
+    AnimationChannel channels[2] = {{.node = 3, .path = ANIMATION_TRANSLATION, .sampler = 0},
+                                    {.node = 9, .path = ANIMATION_TRANSLATION, .sampler = 1}};
+    Animation walk = {.name = "Walk", .duration = 1.0f, .samplers = samplers, .sampler_count = 2,
+                      .channels = channels, .channel_count = 2};
+    model.animations = &walk;
+    model.animation_count = 1;
+    count = model_find_legs(&model, -1, 0.0f, false, legs, 4);
+    check(count == 2, "without the walk: the leg and the arm", (float)count, 2.0f);
+    count = model_find_legs(&model, 0, 1.0f, false, legs, 4);
+    check(count == 1 && legs[0].foot == 3, "the walk tells the foot from the hand", (float)count, 1.0f);
+    /* With root motion a planted foot stays put: one sliding back isn't. */
+    count = model_find_legs(&model, 0, 1.0f, true, legs, 4);
+    check(count == 0, "root motion: planted means still", (float)count, 0.0f);
+}
+
 /* Collision (collision.c): a level made of boxes, built from quads. */
 static Vec3 s_level_positions[1024];
 static uint32_t s_level_indices[2048];
@@ -828,6 +932,7 @@ int main(void) {
     test_gait();
     test_character();
     test_collision();
+    test_foot_ik();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

@@ -24,7 +24,8 @@ Current state:
   the ground; cycles that move themselves forward (root motion) are held in place
 - Levels to walk through (`--level`): the character collides with the level's walls, climbs
   steps, slides down slopes too steep to walk and falls off ledges, on the CPU, against a grid
-  of the level's triangles; the follow camera stays in front of walls
+  of the level's triangles; the follow camera stays in front of walls. Foot IK puts the feet
+  on steps and slopes, and four-legged models tilt to the ground
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -186,7 +187,8 @@ ctest --test-dir build
 | `--play`          | Start in play mode: walk the model around (needs animations named walk and run; N reaches it after the blend) |
 | `--level FILE`    | A level (a glTF model) for the models to stand in and, in play mode, walk through, colliding with it |
 | `--character-height H` | In a level, scale models to this height, in the level's units (default 1.2) |
-| `--spawn X,Y,Z`   | In a level, stand models on the floor below this point (default: below the level's middle) |
+| `--no-foot-ik`    | In a level, leave the feet as animated instead of on the ground |
+| `--spawn X,Y,Z[,H]` | In a level, stand models on the floor below this point (default: below the level's middle), facing H degrees (0 = +Z, 90 = +X) |
 
 Give several models to switch between them with M (the demo scene comes first, then the models
 in the order given; it starts on the first model): `./build/engine --floor a.glb b.gltf`.
@@ -1564,11 +1566,46 @@ falls off ledges. All of it is on the CPU, in `collision.c`, against the level's
   the camera comes in front of it, so walls never hide the character (backed against a wall,
   the camera can end up inside the model).
 
+### Feet on the ground: foot IK
+
+The walk was animated on flat ground. On stairs, the character's middle stands on one step while
+its feet hang over the next or sink into it. Foot IK (inverse kinematics: working out the joint
+angles from where the foot should be) fixes that in `place_feet` (`app.c`), after the animation
+and before drawing, every frame, in a level:
+
+- **Finding the legs** (`model_find_legs`): rigs name their bones anything (the Fox's front paws
+  are "hands"), so the shape and the walk decide. A leg is a joint near the ground (the lowest
+  fifth of the skeleton), its parent (the knee) and grandparent (the hip), standing well above
+  it. In the walk, a foot is planted for a while: it slides backwards under the body at the
+  walk's measured speed. A hand that hangs as low (RobotExpressive's) swings instead, and is
+  left out. Rigs whose feet hang from a control bone rather than the leg (RobotExpressive's
+  again) don't get foot IK: bending the leg wouldn't move the foot.
+- **Tilting**: a model longer than it is tall (on four legs) pitches to the slope between the
+  ground half a body ahead and half behind, as an animal on stairs does. One on two legs stays
+  upright.
+- **Each foot's offset**: a ray down at each foot finds the ground there, and the offset is how
+  far it is from the (tilted) plane the animation assumes, within a step up or down. The body
+  goes down by the lowest offset, so that every leg can still reach; the other feet are lifted
+  by what remains. Offsets and tilt ease towards their targets (a rate of 15 per second), so a
+  foot crossing a step's edge doesn't pop.
+- **Two-bone IK** (`model_pose_two_bone_ik`): hip, knee and foot make a triangle whose two
+  sides (the bones) don't change length. For the foot to end up a distance d from the hip, the
+  law of cosines gives the angles at the hip and knee. The leg bends in its own plane (the
+  knee keeps pointing the way it pointed), so the foot lands on the line it was on, then the
+  whole leg swings about the hip onto the target. A target out of reach leaves the leg
+  pointing at it, just short of straight, so the knee still knows which way it bends. The
+  turns go on the node's world matrix and everything below it (the toes follow), and
+  `model_pose_refresh` recomputes the joint matrices and bounds.
+- On flat ground every offset is zero and nothing changes (pixel for pixel).
+
 `tests/animation_test.c` builds small levels from quads and checks the closest point, the
 ray-triangle test, raycasts through the grid (a nearer hit in a later column, a ray across the
 whole grid), and the character: floors, walls (one big move doesn't pass through), sliding,
 a step it climbs and one it can't, stepping down, falling off a ledge and landing, a slope
-too steep to walk up or stand on, and a low ceiling.
+too steep to walk up or stand on, and a low ceiling. For foot IK it checks which chains are
+legs (not toes, a tail, or a hand that doesn't carry the walk; with and without root motion),
+that the foot reaches targets with the hip in place and the bones' lengths kept, the knee's
+bend, a target out of reach, and the joint matrices.
 
 `tests/animation_test.c` checks each interpolation mode (including the spline's tangent
 scaling), looping, the hierarchy, morph weights, cross-fades, mixed, masked and additive
@@ -1576,8 +1613,8 @@ layers, shares, cycle synchronisation, gait measurement (in place, with root mot
 feet, a still root bone), pinning, the character's speed, turning, edges and blend, and the
 skinned and morphed bounds.
 
-Not supported yet: texture coordinate and colour morph targets, more than four joints per
-vertex, and feet that adapt to uneven ground (inverse kinematics).
+Not supported yet: texture coordinate and colour morph targets, and more than four joints per
+vertex.
 
 ## Ideas for next steps
 
@@ -1603,7 +1640,8 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
   drawing the farthest into the copy first
 - A second set of texture coordinates (`TEXCOORD_1`), which baked occlusion maps often use
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
-- Foot IK for play mode: plant the feet on slopes and steps, and lock them while they're down
+- Foot IK: lock planted feet in place while the body moves on, turn feet to
+  the slope, and IK for arms (reaching, holding)
 - Collision: jumping, moving platforms, a sphere cast for the camera (a ray lets it get too
   close to edges), and collision between characters
 - Turning on the spot and starting/stopping animations, picked by the character's state

@@ -115,6 +115,44 @@ typedef struct Gait {
  * those named like feet, if some are), when it is down near the ground. */
 Gait animation_measure_gait(const Model* model, int32_t animation);
 
+/*
+ * Foot IK (inverse kinematics): moving a foot to a point by bending its leg,
+ * for feet that stand on uneven ground instead of the flat plane the
+ * animation was made on.
+ *
+ * A leg is a two-bone chain: hip, knee and foot joints. The triangle they
+ * make has two sides of fixed length (the bones), so for the foot to be a
+ * given distance from the hip, the law of cosines gives the angles at the
+ * hip and the knee. The leg keeps bending in its plane (the knee points the
+ * way it pointed), then the whole leg swings about the hip to the target.
+ */
+typedef struct LegChain {
+    int32_t hip, knee, foot; /* nodes */
+} LegChain;
+
+/* The model's legs, from its walk (`animation`, sampled over a cycle; or the
+ * rest pose if -1).
+ * 1. Chains shaped like legs at some moment: a joint near the ground (in the
+ *    lowest fifth of the skeleton's height: ankles and wrists sit a little
+ *    above it), the top one of its kind (a paw rather than its toes), with
+ *    its parent as the knee and its grandparent as the hip, which must stand
+ *    well above it, more above than beside it (not a tail on the ground).
+ * 2. With the walk's speed (gait_speed > 0, model units per second, see
+ *    animation_measure_gait), only the feet that are planted for a quarter
+ *    of the cycle or more: down near their lowest, sliding backwards at that
+ *    speed (or still, with root_motion). Hands that hang as low swing.
+ * Returns how many, up to max_legs. */
+uint32_t model_find_legs(const Model* model, int32_t animation, float gait_speed, bool root_motion, LegChain* legs,
+                         uint32_t max_legs);
+
+/* Bends the leg so that its foot reaches `target` (model space), or points
+ * at it as far as the leg reaches. Changes pose->node_world of the leg and
+ * what hangs from it; call model_pose_refresh after the last leg. */
+void model_pose_two_bone_ik(const Model* model, ModelPose* pose, const LegChain* leg, Vec3 target);
+
+/* The joint matrices and bounds again, after node_world was changed. */
+void model_pose_refresh(const Model* model, ModelPose* pose);
+
 /* Allocates a pose and sets it to the rest pose. */
 void model_pose_init(const Model* model, ModelPose* pose);
 void model_pose_free(ModelPose* pose);

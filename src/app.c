@@ -1,11 +1,13 @@
 #include "app.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/array.h"
 #include "core/log.h"
 #include "render/gltf_loader.h"
 
@@ -295,10 +297,13 @@ static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
     float scale = app->opts.character_height / app->model_height;
     app->feet_offset = -bounds_min.y;
     app->character.position = app->spawn;
+    app->character.heading = app->opts.spawn_heading;
+    app->character.on_ground = true; /* the spawn point is on the floor */
     app->character.scale = scale;
     app->gaits.walk_speed *= scale;
     app->gaits.run_speed *= scale;
     float width = scale * fmaxf(bounds_max.x - bounds_min.x, bounds_max.z - bounds_min.z);
+    app->body_length = scale * (bounds_max.z - bounds_min.z); /* models face +Z */
     app->model_height *= scale;
     app->model_ground = 0.0f; /* the feet are at the character's position */
     app->model_size *= scale;
@@ -443,6 +448,21 @@ static void scene_load(App* app, uint32_t index, bool first) {
         app->pin_x = MAT4_AT(root, 0, 3);
         app->pin_z = MAT4_AT(root, 2, 3);
         model_pose_free(&first_frame);
+    }
+    app->leg_count = 0;
+    memset(app->leg_offsets, 0, sizeof(app->leg_offsets));
+    app->body_tilt = 0.0f;
+    if (in_level && app->posed && !opts->no_foot_ik) {
+        /* The legs, from the walk if there is one (the gaits' speeds are
+         * in level units by now: back to the model's), or what plays. */
+        const CharacterGaits* g = &app->gaits;
+        float scale = app->character.scale > 0.0f ? app->character.scale : 1.0f;
+        app->leg_count = model_find_legs(model, app->has_gaits ? g->walk : app->animation,
+                                         app->has_gaits ? g->walk_speed / scale : 0.0f, g->root_node >= 0, app->legs,
+                                         ARRAY_COUNT(app->legs));
+        for (uint32_t i = 0; i < app->leg_count; ++i) {
+            LOG_INFO("Foot IK: leg %u, foot '%s'", i, model->nodes[app->legs[i].foot].name);
+        }
     }
     float radius = bounds_radius(bounds_min, bounds_max);
     /* What the lighting fits: the level if there is one, else the model. */
@@ -735,6 +755,86 @@ static void start_follow_camera(App* app) {
     app->follow_distance = fmaxf(1.5f * app->model_size, fminf(2.5f * app->model_size, distance));
 }
 
+/* Foot IK: the animation was made on flat ground. In a level the ground
+ * under the character isn't flat, so:
+ * 1. A model longer than it is tall (on four legs) tilts to the slope of the
+ *    ground between its front and its back, as an animal on stairs does. One
+ *    on two legs stays upright.
+ * 2. Each foot is moved up or down by how far the ground under it is from
+ *    where the animation expects it (the tilted plane). The whole body goes
+ *    down as far as the lowest foot needs, so every leg can still reach;
+ *    then the legs whose ground is higher bend to lift their feet onto it
+ *    (model_pose_two_bone_ik).
+ * The tilt and the offsets ease towards the ground's, so a foot crossing a
+ * step's edge doesn't snap up. */
+#define FOOT_IK_RATE 15.0f /* per second: how fast the offsets follow the ground */
+#define FOOT_IK_MAX_TILT 0.5f /* radians */
+
+/* The height of the level's walkable ground below `top`, searching `reach`
+ * down; false if there is none. */
+static bool ground_below(App* app, Vec3 top, float reach, float* y) {
+    float t;
+    Vec3 normal;
+    if (!collision_raycast(&app->collision, top, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal)) return false;
+    if (normal.y < app->shape.max_slope) return false;
+    *y = top.y - t;
+    return true;
+}
+
+static void place_feet(App* app, float dt) {
+    Model* model = &app->model;
+    ModelPose* pose = &app->pose;
+    const Character* c = &app->character;
+    float ground_y = c->position.y, step = app->shape.step_height;
+    float scale = c->scale > 0.0f ? c->scale : 1.0f;
+    float follow = 1.0f - expf(-FOOT_IK_RATE * dt);
+    Vec3 forward = vec3(sinf(c->heading), 0.0f, cosf(c->heading));
+
+    /* 1. The tilt, from the ground half a body length ahead and behind. */
+    float tilt = 0.0f;
+    if (app->body_length > 1.2f * app->model_height && c->on_ground) {
+        float half = 0.5f * app->body_length, front = ground_y, back = ground_y;
+        Vec3 up = vec3(0.0f, 2.0f * step, 0.0f);
+        ground_below(app, vec3_add(vec3_add(c->position, vec3_scale(forward, half)), up), 4.0f * step, &front);
+        ground_below(app, vec3_add(vec3_sub(c->position, vec3_scale(forward, half)), up), 4.0f * step, &back);
+        tilt = fmaxf(-FOOT_IK_MAX_TILT, fminf(FOOT_IK_MAX_TILT, atanf((front - back) / app->body_length)));
+    }
+    app->body_tilt += (tilt - app->body_tilt) * follow;
+    /* Turned nose up about the character's feet (model x is its right). */
+    Mat4 base = mat4_mul(mat4_mul(mat4_translate(c->position), mat4_rotate(vec3(0.0f, 1.0f, 0.0f), c->heading)),
+                         mat4_rotate(vec3(1.0f, 0.0f, 0.0f), -app->body_tilt));
+    base = mat4_mul(base, mat4_mul(mat4_scale(vec3(scale, scale, scale)),
+                                   mat4_translate(vec3(0.0f, app->feet_offset, 0.0f))));
+
+    /* 2. Each foot's offset from the tilted plane to the ground under it. */
+    float slope = tanf(app->body_tilt), body = FLT_MAX;
+    Vec3 feet[ARRAY_COUNT(app->legs)];
+    for (uint32_t i = 0; i < app->leg_count; ++i) {
+        Mat4 m = pose->node_world[app->legs[i].foot];
+        feet[i] = vec3(MAT4_AT(m, 0, 3), MAT4_AT(m, 1, 3), MAT4_AT(m, 2, 3));
+        Vec4 w = mat4_mul_vec4(base, vec4_from_vec3(feet[i], 1.0f));
+        Vec3 world = vec3(w.x, w.y, w.z);
+        float plane = ground_y + slope * vec3_dot(vec3_sub(world, c->position), forward);
+        /* Within a step up or down. Falling, the legs stay as animated. */
+        float offset = 0.0f, ground;
+        if (c->on_ground && ground_below(app, vec3(world.x, plane + step, world.z), 2.0f * step, &ground)) {
+            offset = ground - plane;
+        }
+        app->leg_offsets[i] += (offset - app->leg_offsets[i]) * follow;
+        body = fminf(body, app->leg_offsets[i]);
+    }
+    app->model_transform = mat4_mul(mat4_translate(vec3(0.0f, body, 0.0f)), base);
+    /* The targets, in model space: a world height is 1/scale model units, up
+     * the tilted model's y (which is up, give or take the tilt's cosine). */
+    for (uint32_t i = 0; i < app->leg_count; ++i) {
+        float raise = (app->leg_offsets[i] - body) / (scale * cosf(app->body_tilt));
+        if (raise > 1e-6f * app->model_height / scale) {
+            model_pose_two_bone_ik(model, pose, &app->legs[i], vec3_add(feet[i], vec3(0.0f, raise, 0.0f)));
+        }
+    }
+    model_pose_refresh(model, pose);
+}
+
 /* A frame of play mode: looking turns the camera around the character,
  * moving walks it, relative to where the camera looks. */
 static void play_update(App* app, const Controls* controls, float dt) {
@@ -849,6 +949,7 @@ bool app_frame(App* app, const Controls* controls) {
         app->pose.pin_x = app->pin_x;
         app->pose.pin_z = app->pin_z;
         model_pose_layers(model, &app->pose, layers, n);
+        if (app->leg_count > 0) place_feet(app, dt);
     }
     Camera view = fly_camera_to_camera(&app->camera);
 

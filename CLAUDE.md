@@ -115,7 +115,9 @@ works, slowly: the demo runs at about 8 fps.
   speeds, `model_height`/`model_size`) and the lighting fits the level's bounds instead of the
   model's. Without `--level` nothing changes: pixel checks don't use one. Collision code is
   CPU-only and unit-tested in `tests/animation_test.c`; check it in the app with Sponza as the
-  level and the Fox (`--character-height 0.6 --play`), holding keys with xdotool.
+  level and the Fox (`--character-height 0.6 --play`), holding keys with xdotool. Foot IK
+  (`place_feet`) runs only in a level and must leave flat ground pixel-identical (compare with
+  `--no-foot-ik`); check it on steps with a hand-written level and `--spawn X,Y,Z,HEADING`.
 - **Quality presets** (`app.c`): desktop starts on high, Android on low. High is the reference
   look: pixel checks run there (it's the default). Presets only turn things off or down; changing
   one waits for the GPU and recreates targets, so anything sized by the render scale or the

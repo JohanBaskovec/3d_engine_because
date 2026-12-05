@@ -94,6 +94,8 @@ typedef struct AppOptions {
     float character_height; /* in a level, models are scaled to this height (level units, metres) */
     bool has_spawn;         /* in a level, models stand at `spawn` (else at its middle) */
     Vec3 spawn;
+    float spawn_heading;    /* radians, the way they face: 0 = +Z, pi/2 = +X */
+    bool no_foot_ik;        /* in a level, leave the feet as animated instead of on the ground */
 } AppOptions;
 
 AppOptions app_default_options(void);
@@ -165,6 +167,14 @@ typedef struct App {
     Vec3 spawn;           /* where models stand, on the level's floor */
     float feet_offset;    /* model units from the model's origin up to its feet */
     CharacterShape shape; /* the character's body, sized to the model */
+    /* Foot IK, in a level: each leg's foot, raised or lowered by how far the
+     * ground under it is above or below the ground under the character
+     * (eased, so steps don't snap). */
+    LegChain legs[4];
+    uint32_t leg_count;
+    float leg_offsets[4];
+    float body_length; /* along its heading */
+    float body_tilt;   /* radians, nose up: a long model follows the slope */
 
     Quality quality;
     float fog;     /* the amount shown (see AppOptions.fog); 0 = off */

@@ -377,6 +377,10 @@ a function and line:
 llvm-addr2line -f -e libengine.so 0x1234
 ```
 
+If a run dies while textures are being compressed (a GPU driver that can't run the encoder
+loses the device), the next run turns texture compression off on that phone and says so in the
+log (see "How compressed textures work").
+
 With a computer, logcat has everything, with the tag `engine` (including the status line,
 fps, primitives, lights and exposure, every five seconds):
 
@@ -536,6 +540,24 @@ rendered pictures the difference is hard to see (RMSE under 0.6% on the test sce
 says what a model's textures take, and what they would as RGBA8. On lavapipe the encoding runs
 on the CPU and Sponza takes 5 s to load instead of 2.5; a GPU encodes it in a fraction of a
 second. `--no-texture-compression` keeps RGBA8, for comparison.
+
+**Phones are less forgiving.** The first encoder kept each block's texels in a local array and
+its tables in constant arrays, all indexed by loop counters. lavapipe ran it without a
+complaint (and with GPU-assisted validation, which checks every buffer access); the Adreno 618
+lost the device (`VK_ERROR_DEVICE_LOST`) while loading the first model, most likely in the
+encoder. Phone
+shader compilers handle dynamically indexed local arrays badly (they move them to slow
+"scratch" memory, and some drivers have had bugs there), so now the texels live in shared
+memory (64 invocations × 16 texels × 16 bytes, the 16 KiB every device has) and the tables
+are written out as code. The blocks it writes are byte for byte the same.
+
+**The guard**, in case a driver still can't run it: a lost device ends the program, and would
+again on every run that loads a model. So a marker file
+(`texture_compression_started`, next to the pipeline cache) is written before the first texture
+is encoded and removed once four frames have finished after the last (or at a normal exit). A
+run that starts and finds it knows the last one died compressing textures, and turns compression
+off with a warning in the log. The marker holds the driver's version and a hash of the encoder,
+so a driver update or a new encoder tries again.
 
 ## Conventions
 

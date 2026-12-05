@@ -47,6 +47,12 @@ typedef struct GpuContext {
     uint32_t texture_compression;
     struct TextureEncoder* texture_encoder;
     uint64_t texture_bytes, texture_bytes_rgba8;
+    /* The marker file kept while compressed textures are unproven on this
+     * device ("" = none), its contents, and how many more frames must finish
+     * before it goes (0 = it isn't there). See texture_compression_guard_open. */
+    char texture_guard_path[WINDOW_PATH_MAX + 32];
+    char texture_guard_key[64];
+    uint32_t texture_guard_frames;
 } GpuContext;
 
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);

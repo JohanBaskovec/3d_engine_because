@@ -65,7 +65,23 @@ bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t wid
                             Texture* out);
 
 /* Frees the encoder's pipelines (made the first time a texture is
- * compressed). Call before the pipeline cache closes. */
+ * compressed), and removes the guard's marker. Call before the pipeline
+ * cache closes. */
 void texture_encoder_destroy(GpuContext* ctx);
+
+/*
+ * The guard: a GPU whose driver can't run the encoder loses the device
+ * (VK_ERROR_DEVICE_LOST), which ends the program, and would again on every
+ * run that loads a model. So while compressed textures are unproven, a
+ * marker file waits in `dir` (the pipeline cache's folder): it is written
+ * before the first texture is encoded and removed once a few frames have
+ * finished after the last one (or at a normal exit). If a run starts and
+ * finds it, the last one died compressing: compression is turned off, with
+ * a warning in the log. The marker names the driver version and the
+ * encoder shader, so a new driver or a new encoder tries again.
+ */
+void texture_compression_guard_open(GpuContext* ctx, const char* dir);
+/* Called once a frame has finished on the GPU. */
+void texture_compression_frame_done(GpuContext* ctx);
 
 #endif

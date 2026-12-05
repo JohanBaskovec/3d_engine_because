@@ -29,9 +29,12 @@
 // colours' main axis, refined once by least squares; for ETC2 and EAC every
 // table is tried. Better encoders search more and do better on gradients.
 //
-// They run once per texture at load time, so the phone guidelines for
-// shaders that run every frame (constant tables indexed by a variable,
-// private arrays) aren't followed here.
+// No array here is indexed by a variable except in shared memory: the
+// block's texels live there, and the tables are written out as code. The
+// first version kept them in local and constant arrays: lavapipe ran it
+// fine, but the Adreno 618 lost the device while loading the first model,
+// most likely in this shader (local arrays indexed in loops are a known weak
+// spot of phone shader compilers).
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -58,8 +61,12 @@ layout(push_constant) uniform Push {
     int height;
 } pc;
 
-// The block's texels as 0..255 bytes, row by row (index y * 4 + x).
-vec4 texels[16];
+// Each invocation's block, as 0..255 bytes, row by row (index y * 4 + x), in
+// shared memory: 64 invocations x 16 texels x 16 bytes = 16 KiB, the least
+// any device offers. Every invocation only touches its own 16, so no
+// barriers are needed.
+shared vec4 s_texels[64 * 16];
+#define TEXEL(i) s_texels[gl_LocalInvocationIndex * 16u + uint(i)]
 
 vec3 linear_to_srgb(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
@@ -76,8 +83,14 @@ void load_block(uvec2 block) {
         // An sRGB source reads back linear: encode it again, as the
         // compressed format holds sRGB values too (decoded after filtering).
         if (SRGB) t.rgb = linear_to_srgb(t.rgb);
-        texels[i] = round(clamp(t, 0.0, 1.0) * 255.0);
+        TEXEL(i) = round(clamp(t, 0.0, 1.0) * 255.0);
     }
+}
+
+// One channel of a texel (0 = r, 1 = g, 3 = a), without indexing a vector
+// by a variable.
+float channel_of(vec4 t, int channel) {
+    return channel == 0 ? t.r : channel == 1 ? t.g : channel == 2 ? t.b : t.a;
 }
 
 // Writes `bits` (already masked to `count` bits) at bit `pos` of a 64-bit
@@ -116,14 +129,14 @@ vec3 unpack_565(uint v) {
 // Indices for endpoints c0 > c1 (four-colour mode), and their error.
 float bc1_indices(uint c0, uint c1, out uint indices) {
     vec3 p0 = unpack_565(c0), p1 = unpack_565(c1);
-    vec3 palette[4] = vec3[4](p0, p1, (2.0 * p0 + p1) / 3.0, (p0 + 2.0 * p1) / 3.0);
     indices = 0u;
     float error = 0.0;
     for (uint i = 0u; i < 16u; ++i) {
         uint best = 0u;
         float best_error = 1e30;
         for (uint k = 0u; k < 4u; ++k) {
-            vec3 d = texels[i].rgb - palette[k];
+            // The four colours: the ends, then a third and two thirds of the way.
+            vec3 d = TEXEL(i).rgb - (k == 0u ? p0 : k == 1u ? p1 : k == 2u ? (2.0 * p0 + p1) / 3.0 : (p0 + 2.0 * p1) / 3.0);
             float e = dot(d, d);
             if (e < best_error) {
                 best_error = e;
@@ -152,7 +165,7 @@ float bc1_quantize(vec3 e0, vec3 e1, out uvec2 block) {
     if (c0 == c1) {
         vec3 p = unpack_565(c0);
         error = 0.0;
-        for (uint i = 0u; i < 16u; ++i) error += dot(texels[i].rgb - p, texels[i].rgb - p);
+        for (uint i = 0u; i < 16u; ++i) error += dot(TEXEL(i).rgb - p, TEXEL(i).rgb - p);
     } else {
         error = bc1_indices(c0, c1, indices);
     }
@@ -162,17 +175,17 @@ float bc1_quantize(vec3 e0, vec3 e1, out uvec2 block) {
 
 uvec2 encode_bc1() {
     vec3 mean = vec3(0.0);
-    for (uint i = 0u; i < 16u; ++i) mean += texels[i].rgb;
+    for (uint i = 0u; i < 16u; ++i) mean += TEXEL(i).rgb;
     mean /= 16.0;
     // The colours' main axis: the covariance matrix's largest eigenvector,
     // by power iteration.
     mat3 cov = mat3(0.0);
     vec3 lo = vec3(255.0), hi = vec3(0.0);
     for (uint i = 0u; i < 16u; ++i) {
-        vec3 d = texels[i].rgb - mean;
+        vec3 d = TEXEL(i).rgb - mean;
         cov += outerProduct(d, d);
-        lo = min(lo, texels[i].rgb);
-        hi = max(hi, texels[i].rgb);
+        lo = min(lo, TEXEL(i).rgb);
+        hi = max(hi, TEXEL(i).rgb);
     }
     vec3 axis = hi - lo;
     for (int k = 0; k < 8 && dot(axis, axis) > 1e-6; ++k) {
@@ -183,7 +196,7 @@ uvec2 encode_bc1() {
     axis = normalize(axis);
     float t_min = 1e30, t_max = -1e30;
     for (uint i = 0u; i < 16u; ++i) {
-        float t = dot(texels[i].rgb - mean, axis);
+        float t = dot(TEXEL(i).rgb - mean, axis);
         t_min = min(t_min, t);
         t_max = max(t_max, t);
     }
@@ -207,8 +220,8 @@ uvec2 encode_bc1() {
             aa += a * a;
             ab += a * b;
             bb += b * b;
-            ac += a * texels[i].rgb;
-            bc += b * texels[i].rgb;
+            ac += a * TEXEL(i).rgb;
+            bc += b * TEXEL(i).rgb;
         }
         float det = aa * bb - ab * ab;
         if (abs(det) > 1e-6) {
@@ -227,15 +240,15 @@ uvec2 encode_bc1() {
 uvec2 encode_bc4(int channel) {
     float lo = 255.0, hi = 0.0;
     for (uint i = 0u; i < 16u; ++i) {
-        lo = min(lo, texels[i][channel]);
-        hi = max(hi, texels[i][channel]);
+        lo = min(lo, channel_of(TEXEL(i), channel));
+        hi = max(hi, channel_of(TEXEL(i), channel));
     }
     uvec2 block = uvec2(uint(hi) | (uint(lo) << 8), 0u);
     if (hi == lo) return block; // index 0 everywhere: the first endpoint
     // With the first endpoint larger, the eight steps run evenly from it
     // (index 0) to the second (index 1) through indices 2..7.
     for (uint i = 0u; i < 16u; ++i) {
-        uint step = uint(round((hi - texels[i][channel]) / (hi - lo) * 7.0));
+        uint step = uint(round((hi - channel_of(TEXEL(i), channel)) / (hi - lo) * 7.0));
         uint index = step == 0u ? 0u : step == 7u ? 1u : step + 1u;
         put_bits(block, 16u + 3u * i, index, 3u);
     }
@@ -244,11 +257,12 @@ uvec2 encode_bc4(int channel) {
 
 // --- ETC2 (ETC1 modes) ------------------------------------------------------
 
-// Per table, the two offsets: an index picks +small, +large, -small, -large.
-const int ETC_MODIFIERS[16] = int[16](2, 8, 5, 17, 9, 29, 13, 42, 18, 60, 24, 80, 33, 106, 47, 183);
-
+// Per table, two offsets: an index picks +small, +large, -small, -large.
 int etc_modifier(uint table, uint index) {
-    int m = ETC_MODIFIERS[table * 2u + (index & 1u)];
+    ivec2 t = table == 0u ? ivec2(2, 8) : table == 1u ? ivec2(5, 17) : table == 2u ? ivec2(9, 29)
+            : table == 3u ? ivec2(13, 42) : table == 4u ? ivec2(18, 60) : table == 5u ? ivec2(24, 80)
+            : table == 6u ? ivec2(33, 106) : ivec2(47, 183);
+    int m = (index & 1u) != 0u ? t.y : t.x;
     return index >= 2u ? -m : m;
 }
 
@@ -267,7 +281,7 @@ float etc_half(vec3 base, uint flip, uint half_index, out uint best_table) {
             if (etc_second_half(i, flip) != (half_index == 1u)) continue;
             float e = 1e30;
             for (uint k = 0u; k < 4u; ++k) {
-                vec3 d = texels[i].rgb - clamp(base + float(etc_modifier(table, k)), 0.0, 255.0);
+                vec3 d = TEXEL(i).rgb - clamp(base + float(etc_modifier(table, k)), 0.0, 255.0);
                 e = min(e, dot(d, d));
             }
             error += e;
@@ -284,21 +298,24 @@ uvec2 encode_etc() {
     float best_error = 1e30;
     uvec2 best = uvec2(0u);
     for (uint flip = 0u; flip < 2u; ++flip) {
-        vec3 average[2] = vec3[2](vec3(0.0), vec3(0.0));
-        for (uint i = 0u; i < 16u; ++i) average[etc_second_half(i, flip) ? 1 : 0] += texels[i].rgb / 8.0;
+        vec3 average0 = vec3(0.0), average1 = vec3(0.0);
+        for (uint i = 0u; i < 16u; ++i) {
+            if (etc_second_half(i, flip)) average1 += TEXEL(i).rgb / 8.0;
+            else average0 += TEXEL(i).rgb / 8.0;
+        }
         for (uint differential = 0u; differential < 2u; ++differential) {
             // The base colours, as stored: 4 bits per channel each, or 5 bits
             // for the first and a 3-bit difference (-4..3) for the second.
             uvec3 q0, q1;
             vec3 base0, base1;
             if (differential == 0u) {
-                q0 = uvec3(round(average[0] * 15.0 / 255.0));
-                q1 = uvec3(round(average[1] * 15.0 / 255.0));
+                q0 = uvec3(round(average0 * 15.0 / 255.0));
+                q1 = uvec3(round(average1 * 15.0 / 255.0));
                 base0 = vec3(q0 * 17u);
                 base1 = vec3(q1 * 17u);
             } else {
-                ivec3 p0 = ivec3(round(average[0] * 31.0 / 255.0));
-                ivec3 p1 = ivec3(round(average[1] * 31.0 / 255.0));
+                ivec3 p0 = ivec3(round(average0 * 31.0 / 255.0));
+                ivec3 p1 = ivec3(round(average1 * 31.0 / 255.0));
                 // Within -4..3 of the first, so the sum stays in 0..31: a sum
                 // outside would make an ETC2 decoder read one of its other modes.
                 p1 = p0 + clamp(p1 - p0, ivec3(-4), ivec3(3));
@@ -334,7 +351,7 @@ uvec2 encode_etc() {
                 uint index = 0u;
                 float e_best = 1e30;
                 for (uint k = 0u; k < 4u; ++k) {
-                    vec3 d = texels[i].rgb - clamp(base + float(etc_modifier(table, k)), 0.0, 255.0);
+                    vec3 d = TEXEL(i).rgb - clamp(base + float(etc_modifier(table, k)), 0.0, 255.0);
                     float e = dot(d, d);
                     if (e < e_best) {
                         e_best = e;
@@ -353,16 +370,35 @@ uvec2 encode_etc() {
 
 // --- EAC ---------------------------------------------------------------------
 
-// Sixteen tables of eight offsets: four below the base, four above.
-const int EAC_MODIFIERS[128] = int[128](
-    -3, -6, -9, -15, 2, 5, 8, 14,  -3, -7, -10, -13, 2, 6, 9, 12,
-    -2, -5, -8, -13, 1, 4, 7, 12,  -2, -4, -6, -13, 1, 3, 5, 12,
-    -3, -6, -8, -12, 2, 5, 7, 11,  -3, -7, -9, -11, 2, 6, 8, 10,
-    -4, -7, -8, -11, 3, 6, 7, 10,  -3, -5, -8, -11, 2, 4, 7, 10,
-    -2, -6, -8, -10, 1, 5, 7, 9,   -2, -5, -8, -10, 1, 4, 7, 9,
-    -2, -4, -8, -10, 1, 3, 7, 9,   -2, -5, -7, -10, 1, 4, 6, 9,
-    -3, -4, -7, -10, 2, 3, 6, 9,   -1, -2, -3, -10, 0, 1, 2, 9,
-    -4, -6, -8, -9, 3, 5, 7, 8,    -3, -5, -7, -9, 2, 4, 6, 8);
+// Sixteen tables of eight offsets: four below the base (indices 0..3), four
+// above (4..7). Table t's are (low.x, low.y, low.z, low.w, high.x, ...).
+void eac_table(uint t, out ivec4 low, out ivec4 high) {
+    if (t < 8u) {
+        if (t < 4u) {
+            low = t == 0u ? ivec4(-3, -6, -9, -15) : t == 1u ? ivec4(-3, -7, -10, -13)
+                : t == 2u ? ivec4(-2, -5, -8, -13) : ivec4(-2, -4, -6, -13);
+            high = t == 0u ? ivec4(2, 5, 8, 14) : t == 1u ? ivec4(2, 6, 9, 12)
+                 : t == 2u ? ivec4(1, 4, 7, 12) : ivec4(1, 3, 5, 12);
+        } else {
+            low = t == 4u ? ivec4(-3, -6, -8, -12) : t == 5u ? ivec4(-3, -7, -9, -11)
+                : t == 6u ? ivec4(-4, -7, -8, -11) : ivec4(-3, -5, -8, -11);
+            high = t == 4u ? ivec4(2, 5, 7, 11) : t == 5u ? ivec4(2, 6, 8, 10)
+                 : t == 6u ? ivec4(3, 6, 7, 10) : ivec4(2, 4, 7, 10);
+        }
+    } else {
+        if (t < 12u) {
+            low = t == 8u ? ivec4(-2, -6, -8, -10) : t == 9u ? ivec4(-2, -5, -8, -10)
+                : t == 10u ? ivec4(-2, -4, -8, -10) : ivec4(-2, -5, -7, -10);
+            high = t == 8u ? ivec4(1, 5, 7, 9) : t == 9u ? ivec4(1, 4, 7, 9)
+                 : t == 10u ? ivec4(1, 3, 7, 9) : ivec4(1, 4, 6, 9);
+        } else {
+            low = t == 12u ? ivec4(-3, -4, -7, -10) : t == 13u ? ivec4(-1, -2, -3, -10)
+                : t == 14u ? ivec4(-4, -6, -8, -9) : ivec4(-3, -5, -7, -9);
+            high = t == 12u ? ivec4(2, 3, 6, 9) : t == 13u ? ivec4(0, 1, 2, 9)
+                 : t == 14u ? ivec4(3, 5, 7, 8) : ivec4(2, 4, 6, 8);
+        }
+    }
+}
 
 // What a texel decodes to. 8-bit alpha: base + offset * multiplier. 11-bit
 // (R11, measured in 0..2047): base * 8 + 4 + offset * multiplier * 8.
@@ -371,22 +407,29 @@ float eac_value(float base, float multiplier, int modifier, bool r11) {
                : clamp(base + float(modifier) * multiplier, 0.0, 255.0);
 }
 
+// The nearest of the table's eight values to `target`, as (error, index).
+vec2 eac_nearest(float target, float base, float multiplier, ivec4 low, ivec4 high, bool r11) {
+    vec2 best = vec2(1e30, 0.0);
+    for (int k = 0; k < 8; ++k) {
+        ivec4 half_table = k < 4 ? low : high;
+        int j = k & 3;
+        int modifier = j == 0 ? half_table.x : j == 1 ? half_table.y : j == 2 ? half_table.z : half_table.w;
+        float d = target - eac_value(base, multiplier, modifier, r11);
+        if (d * d < best.x) best = vec2(d * d, float(k));
+    }
+    return best;
+}
+
 float eac_error(uint table, float base, float multiplier, bool r11, int channel, bool store, inout uvec2 block) {
+    ivec4 low, high;
+    eac_table(table, low, high);
     float error = 0.0;
     for (uint i = 0u; i < 16u; ++i) {
-        float target = r11 ? texels[i][channel] * (2047.0 / 255.0) : texels[i][channel];
-        uint best = 0u;
-        float best_error = 1e30;
-        for (uint k = 0u; k < 8u; ++k) {
-            float d = target - eac_value(base, multiplier, EAC_MODIFIERS[table * 8u + k], r11);
-            if (d * d < best_error) {
-                best_error = d * d;
-                best = k;
-            }
-        }
-        error += best_error;
+        float value = channel_of(TEXEL(i), channel);
+        vec2 nearest = eac_nearest(r11 ? value * (2047.0 / 255.0) : value, base, multiplier, low, high, r11);
+        error += nearest.x;
         // Texels down the columns, the first one's index in bits 47..45.
-        if (store) put_bits(block, 45u - 3u * ((i & 3u) * 4u + (i >> 2)), best, 3u);
+        if (store) put_bits(block, 45u - 3u * ((i & 3u) * 4u + (i >> 2)), uint(nearest.y), 3u);
     }
     return error;
 }
@@ -395,8 +438,8 @@ uvec2 encode_eac(int channel, bool r11) {
     float scale = r11 ? 2047.0 / 255.0 : 1.0;
     float lo = 1e30, hi = -1e30;
     for (uint i = 0u; i < 16u; ++i) {
-        lo = min(lo, texels[i][channel] * scale);
-        hi = max(hi, texels[i][channel] * scale);
+        lo = min(lo, channel_of(TEXEL(i), channel) * scale);
+        hi = max(hi, channel_of(TEXEL(i), channel) * scale);
     }
     float unit = r11 ? 8.0 : 1.0, bias = r11 ? 4.0 : 0.0;
     float best_error = 1e30;
@@ -405,9 +448,13 @@ uvec2 encode_eac(int channel, bool r11) {
     uvec2 unused = uvec2(0u);
     for (uint table = 0u; table < 16u; ++table) {
         // Spread the table's offsets over the block's range, centred on it.
-        float low = float(EAC_MODIFIERS[table * 8u + 3u]), high = float(EAC_MODIFIERS[table * 8u + 7u]);
-        float m = clamp(floor((hi - lo) / ((high - low) * unit)), 1.0, 15.0);
-        for (float multiplier = m; multiplier <= min(m + 2.0, 15.0); multiplier += 1.0) {
+        ivec4 low_offsets, high_offsets;
+        eac_table(table, low_offsets, high_offsets);
+        float low = float(low_offsets.w), high = float(high_offsets.w);
+        int m = int(clamp(floor((hi - lo) / ((high - low) * unit)), 1.0, 15.0));
+        for (int step = 0; step < 3; ++step) {
+            float multiplier = float(m + step);
+            if (multiplier > 15.0) break;
             float base = clamp(round(((lo + hi) * 0.5 - bias) / unit - (low + high) * 0.5 * multiplier), 0.0, 255.0);
             float error = eac_error(table, base, multiplier, r11, channel, false, unused);
             if (error < best_error) {

@@ -1,9 +1,11 @@
 #include "render/texture_compress.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "core/array.h"
+#include "core/file.h"
 #include "core/log.h"
 #include "render/gpu_resources.h"
 #include "render/pipeline.h"
@@ -136,7 +138,69 @@ static const Pipeline* encoder_pipeline(GpuContext* ctx, TextureEncoder* e, Text
     return p;
 }
 
+/* --- The guard ------------------------------------------------------------ */
+
+/* Frames that must finish after the last texture was encoded before the
+ * encoder counts as proven: a lost device can first show at a later
+ * submission, as the frames in flight run after the encoding. */
+#define GUARD_FRAMES 4
+
+void texture_compression_guard_open(GpuContext* ctx, const char* dir) {
+    ctx->texture_guard_path[0] = '\0';
+    ctx->texture_guard_frames = 0;
+    if (!dir || !dir[0] || ctx->texture_compression == TEXTURE_COMPRESSION_NONE) return;
+    snprintf(ctx->texture_guard_path, sizeof(ctx->texture_guard_path), "%s/texture_compression_started", dir);
+    /* The key: the driver's version and a hash (FNV-1a) of the encoder. */
+    size_t size = 0;
+    uint8_t* spirv = file_read_all(SHADER_DIR "/texture_encode.comp.spv", &size);
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; spirv && i < size; ++i) hash = (hash ^ spirv[i]) * 16777619u;
+    free(spirv);
+    snprintf(ctx->texture_guard_key, sizeof(ctx->texture_guard_key), "driver %u encoder %08x",
+             ctx->properties.driverVersion, hash);
+
+    char* found = file_read_all(ctx->texture_guard_path, &size);
+    if (!found) return;
+    bool same = size == strlen(ctx->texture_guard_key) && memcmp(found, ctx->texture_guard_key, size) == 0;
+    free(found);
+    if (same) {
+        /* Left in place: it stays off on this device until the driver or
+         * the encoder changes. */
+        LOG_WARN("Texture compression is off: the last run stopped while compressing textures, which this "
+                 "GPU's driver may not handle (delete %s to try again)",
+                 ctx->texture_guard_path);
+        ctx->texture_compression = TEXTURE_COMPRESSION_NONE;
+        ctx->texture_guard_path[0] = '\0';
+    } else {
+        remove(ctx->texture_guard_path); /* another driver or encoder: try again */
+    }
+}
+
+static void guard_arm(GpuContext* ctx) {
+    if (!ctx->texture_guard_path[0]) return;
+    if (ctx->texture_guard_frames == 0) {
+        FILE* f = fopen(ctx->texture_guard_path, "wb");
+        if (f) {
+            fwrite(ctx->texture_guard_key, 1, strlen(ctx->texture_guard_key), f);
+            fclose(f);
+        }
+    }
+    ctx->texture_guard_frames = GUARD_FRAMES;
+}
+
+static void guard_disarm(GpuContext* ctx) {
+    if (ctx->texture_guard_frames == 0) return;
+    ctx->texture_guard_frames = 0;
+    remove(ctx->texture_guard_path);
+}
+
+void texture_compression_frame_done(GpuContext* ctx) {
+    if (ctx->texture_guard_frames == 0) return;
+    if (--ctx->texture_guard_frames == 0) remove(ctx->texture_guard_path);
+}
+
 void texture_encoder_destroy(GpuContext* ctx) {
+    guard_disarm(ctx);
     TextureEncoder* e = ctx->texture_encoder;
     if (!e) return;
     for (uint32_t f = 0; f < TEXTURE_BLOCK_FORMAT_COUNT; ++f) {
@@ -158,6 +222,7 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
                    bool srgb, Texture* out) {
     TextureEncoder* e = encoder_get(ctx);
     const Pipeline* pipeline = encoder_pipeline(ctx, e, format, srgb);
+    guard_arm(ctx);
 
     Texture source;
     texture_create(ctx, pixels, width, height, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, 4, true,

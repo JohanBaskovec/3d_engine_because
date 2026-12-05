@@ -157,7 +157,11 @@ works, slowly: the demo runs at about 8 fps.
   texture loading or the encoder should also be compared with `--no-texture-compression`,
   which must match the old RGBA8 path exactly. lavapipe can't sample ETC2: to test that
   encoder, dump its blocks and decode them on the CPU. Compressed normal maps read blue as 0 and
-  `surface.glsl` rebuilds z from x and y. The demo's procedural textures stay RGBA8.
+  `surface.glsl` rebuilds z from x and y. The demo's procedural textures stay RGBA8. The
+  encoder indexes no local or constant array with a variable (the Adreno 618 lost the device
+  loading a model with the first version, most likely there): keep it that way. If a run dies while compressing, the next one turns
+  compression off (`texture_compression_guard_open`; the marker is in the cache folder,
+  `~/.cache/engine` on desktop).
 - **Light probes** (`probes.c`): on for loaded models on medium and high. They bake over a
   few dozen frames after a model loads, and the shading only switches to them once the bake
   is complete, so a screenshot taken before the log says "Light probes: N baked" shows the

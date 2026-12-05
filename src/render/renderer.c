@@ -860,6 +860,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     r->window = window;
     gpu_context_init(&r->ctx, window, enable_validation);
     pipeline_cache_open(&r->ctx, window->cache_dir);
+    texture_compression_guard_open(&r->ctx, window->cache_dir);
     swapchain_create(&r->swapchain, &r->ctx, window, VK_NULL_HANDLE);
     r->depth_format = choose_depth_format(&r->ctx);
     r->render_scale = 1.0f;
@@ -1161,6 +1162,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
 
     /* Wait until the GPU has finished with this frame's command buffer and uniforms. */
     VK_CHECK(vkWaitForFences(ctx->device, 1, &f->in_flight, VK_TRUE, UINT64_MAX));
+    texture_compression_frame_done(ctx);
     if (f->measured_exposure) r->stats_exposure_stops = postfx_exposure_stops(&r->postfx, r->frame_index);
     read_timestamps(r, f);
 

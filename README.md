@@ -369,6 +369,11 @@ the GPU driver, say), there's no screen, but the same file gets the log and a ba
 On Android versions that refuse access to Download (10 and older), the file goes to
 `Android/data/dev.because.engine/files/` instead.
 
+A run without errors saves its log too, each time the app goes to the background (switch
+to the Files app, say): `Download/engine-run-log.txt`, kept apart so it never replaces an
+error report. It has the last 256 log lines, which say, among other things, how long each
+model took to load and where the time went.
+
 The backtrace lists library offsets. Each CI run also keeps `libengine.so` with its debug
 information (the `libengine-symbols` artifact), which turns an offset in `libengine.so` into
 a function and line:

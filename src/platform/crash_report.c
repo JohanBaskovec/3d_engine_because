@@ -47,15 +47,17 @@ static void put_hex(int fd, uintptr_t value) {
     put(fd, p);
 }
 
-static int open_report(const char** opened) {
-    int fd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    *opened = g_path;
-    if (fd < 0 && g_fallback_path[0]) {
-        fd = open(g_fallback_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        *opened = g_fallback_path;
+static int open_file(const char* path, const char* fallback_path, const char** opened) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    *opened = path;
+    if (fd < 0 && fallback_path && fallback_path[0]) {
+        fd = open(fallback_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        *opened = fallback_path;
     }
     return fd;
 }
+
+static int open_report(const char** opened) { return open_file(g_path, g_fallback_path, opened); }
 
 static void put_header(int fd, const char* what) {
     put(fd, what);
@@ -72,6 +74,15 @@ const char* crash_report_write(const char* reason) {
     if (fd < 0) return NULL;
     put(fd, "The engine stopped because of an error:\n");
     put_header(fd, reason);
+    close(fd);
+    return opened;
+}
+
+const char* crash_report_save_log(const char* path, const char* fallback_path) {
+    const char* opened;
+    int fd = open_file(path, fallback_path, &opened);
+    if (fd < 0) return NULL;
+    put_header(fd, "The engine's log so far (no error).");
     close(fd);
     return opened;
 }

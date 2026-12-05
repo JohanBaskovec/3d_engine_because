@@ -23,7 +23,7 @@ const char* vk_result_string(VkResult result);
  * when something goes wrong a platform without a terminal (Android) can show
  * them or save them to a file.
  */
-#define LOG_HISTORY_LINES 64
+#define LOG_HISTORY_LINES 256
 #define LOG_LINE_LENGTH 240
 /* Copies the kept messages, oldest first, one per line, into `out` (always
  * NUL-terminated, cut short if it doesn't fit). */

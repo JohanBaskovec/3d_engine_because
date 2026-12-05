@@ -39,6 +39,8 @@
 /* Error reports go to the shared Download folder, where the Files app shows
  * them. If Android refuses (older versions), to the app's own folder. */
 #define REPORT_PATH "/sdcard/Download/engine-log.txt"
+/* The log of a run without errors, saved each time the app goes to the background. */
+#define RUN_LOG_PATH "/sdcard/Download/engine-run-log.txt"
 #define MAX_BUNDLED_MODELS 64 /* models packed in the APK's assets/models */
 
 typedef struct AndroidState {
@@ -185,6 +187,14 @@ static void handle_command(struct android_app* android, int32_t command) {
             break;
         case APP_CMD_GAINED_FOCUS: s->focused = true; break;
         case APP_CMD_LOST_FOCUS: s->focused = false; break;
+        case APP_CMD_PAUSE: {
+            /* Leaving the app (to open the Files app, say) saves its log. */
+            char fallback[512];
+            snprintf(fallback, sizeof(fallback), "%s/engine-run-log.txt", android->activity->externalDataPath);
+            const char* saved = crash_report_save_log(RUN_LOG_PATH, fallback);
+            if (saved) LOG_INFO("Log saved to %s", saved);
+            break;
+        }
         default: break;
     }
 }

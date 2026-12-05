@@ -18,4 +18,10 @@ void crash_report_init(const char* path, const char* fallback_path, const char* 
 /* Saves a report for `reason`. Returns the path written, or NULL. */
 const char* crash_report_write(const char* reason);
 
+/* Saves the recent log of a run that is going fine to `path` (or
+ * `fallback_path`), a different file from the error reports so as not to
+ * replace one: on a phone it is the only way to read the log without a
+ * computer. Returns the path written, or NULL. */
+const char* crash_report_save_log(const char* path, const char* fallback_path);
+
 #endif

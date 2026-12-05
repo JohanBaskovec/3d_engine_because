@@ -103,8 +103,9 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 }
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
-    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "probes", "prepass", "ssao", "fog", "lighting",
-                                                       "exposure", "bloom",  "tonemap", "fxaa"};
+    static const char* const names[GPU_TIMER_COUNT] = {"shadows",  "probes",   "prepass", "ssao",
+                                                       "particles", "fog",     "lighting", "exposure",
+                                                       "bloom",    "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
 
@@ -416,6 +417,7 @@ static void create_targets(Renderer* r) {
     ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
     oit_resize(ctx, &r->oit, extent, r->depth.view, r->nearest_sampler);
     fog_resize(ctx, &r->fog, extent, r->depth.view, r->nearest_sampler);
+    particles_resize(ctx, &r->particles, r->depth.view, r->normal_target.view, r->nearest_sampler);
     transmission_resize(ctx, &r->transmission, extent, r->hdr_target.view, r->depth.view);
 
     postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
@@ -532,6 +534,7 @@ static void create_pipelines(Renderer* r) {
     pipeline_create(&r->ctx, &desc, &r->oit_pipeline);
     oit_create_pipelines(&r->ctx, &r->oit, r->lighting_pass);
     fog_create_pipelines(&r->ctx, &r->fog, r->lighting_pass);
+    particles_create_pipelines(&r->ctx, &r->particles, r->scene_set_layout, r->oit.pass, r->lighting_pass);
 
     /* The skybox is a full-screen triangle drawn before everything else, so
      * it needs no depth at all. It keeps the same layout as the mesh
@@ -561,6 +564,7 @@ static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->transmission_pipeline);
     oit_destroy_pipelines(&r->ctx, &r->oit);
     fog_destroy_pipelines(&r->ctx, &r->fog);
+    particles_destroy_pipelines(&r->ctx, &r->particles);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
     overlay_destroy_pipeline(&r->ctx, &r->overlay);
@@ -650,6 +654,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     oit_create(&r->ctx, r->depth_format, &r->oit);
     transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
+    particles_create(&r->ctx, r->scene_set_layout, &r->particles);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
     overlay_create(&r->ctx, &r->overlay);
@@ -662,6 +667,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     r->fxaa = true;
     r->use_oit = true;
     r->fog_steps = FOG_DEFAULT_STEPS;
+    r->particle_density = 1.0f;
     r->probes.batch = PROBE_DEFAULT_BATCH;
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
@@ -692,6 +698,7 @@ void renderer_shutdown(Renderer* r) {
     oit_destroy(ctx, &r->oit);
     transmission_destroy(ctx, &r->transmission);
     fog_destroy(ctx, &r->fog);
+    particles_destroy(ctx, &r->particles);
     probes_destroy(ctx, &r->probes);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
@@ -922,6 +929,7 @@ bool renderer_begin_frame(Renderer* r, const Camera* camera, const Lighting* lig
     r->frame_lighting = *lighting;
     r->queue_count = 0;
     r->light_count = 0;
+    r->particle_queue_count = 0;
     r->frame_active = true;
     return true;
 }
@@ -956,6 +964,23 @@ static void draw_model_lights(Renderer* r, const Model* model, const ModelPose* 
         light.direction = vec3_length(dir) > 0.0f ? vec3_normalize(dir) : vec3(0.0f, 0.0f, -1.0f);
         renderer_draw_light(r, &light);
     }
+}
+
+void renderer_create_particles(Renderer* r, const ParticleEmitter* emitter, ParticleSystem* out) {
+    particle_system_create(&r->ctx, &r->particles, emitter, out);
+}
+
+void renderer_destroy_particles(Renderer* r, ParticleSystem* system) {
+    vkDeviceWaitIdle(r->ctx.device); /* frames in flight may still use it */
+    particle_system_destroy(&r->ctx, &r->particles, system);
+}
+
+void renderer_draw_particles(Renderer* r, ParticleSystem* system) {
+    if (!r->frame_active || !system->buffer.handle) return;
+    for (uint32_t i = 0; i < r->particle_queue_count; ++i) {
+        if (r->particle_queue[i] == system) return; /* once a frame */
+    }
+    if (r->particle_queue_count < PARTICLE_SYSTEMS_MAX) r->particle_queue[r->particle_queue_count++] = system;
 }
 
 void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose* pose, Mat4 transform) {
@@ -1337,11 +1362,13 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
     draw_queue_pass(r, cmd, DRAW_PREPASS);
     vkCmdEndRenderPass(cmd);
 
-    /* From here on depth is only read: by SSAO, and by the lighting pass's
-     * depth test. */
+    /* From here on depth is only read: by SSAO, the fog and the particles'
+     * simulation, by the depth tests, and by the particles' fragment shader
+     * (soft particles), which can sample it while it is the depth attachment
+     * because nothing writes it. */
     image_barrier(cmd, depth->handle, depth_aspect(depth->format), k_depth_stages,
                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                  k_depth_stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  k_depth_stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     image_barrier(cmd, r->normal_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1359,8 +1386,9 @@ static bool pass_in_view(const Renderer* r, DrawPass pass) {
     return false;
 }
 
-/* OIT accumulation: every transparent primitive in view, in any order, into
- * the OIT targets, tested against the prepass's depth (see oit.h). */
+/* OIT accumulation: every transparent primitive in view and the particles,
+ * in any order, into the OIT targets, tested against the prepass's depth
+ * (see oit.h). */
 static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
     FrameData* f = &r->frames[r->frame_index];
     GpuImage* depth = &r->depth;
@@ -1369,6 +1397,8 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->oit_pipeline.layout, 0, 1, &f->scene_set, 0,
                             NULL);
     draw_queue_pass(r, cmd, DRAW_OIT);
+    particles_draw(&r->particles, cmd, f->scene_set, r->particle_queue, r->particle_queue_count, true,
+                   r->particle_density);
     oit_end(&r->oit, cmd);
     /* The pass stores depth, which counts as a write: finish it before the
      * lighting pass tests against depth. */
@@ -1379,7 +1409,8 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
 }
 
 /* Lighting pass: sky, then the queued models, into the HDR target. With
- * `oit`, the transparent ones are already in the OIT targets: composite them.
+ * `oit`, the transparent ones and the particles are already in the OIT
+ * targets: composite them.
  * With `fog`, the fog goes over everything. */
 static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit, bool fog) {
     FrameData* f = &r->frames[r->frame_index];
@@ -1404,8 +1435,15 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit, boo
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
     draw_queue_pass(r, cmd, DRAW_OPAQUE);
-    if (oit) oit_composite(&r->oit, cmd);
-    else draw_queue_pass(r, cmd, DRAW_BLENDED);
+    if (oit) {
+        oit_composite(&r->oit, cmd);
+    } else {
+        draw_queue_pass(r, cmd, DRAW_BLENDED);
+        /* Unsorted: wrong where they overlap, but without OIT that's the
+         * price of not sorting thousands of particles every frame. */
+        particles_draw(&r->particles, cmd, f->scene_set, r->particle_queue, r->particle_queue_count, false,
+                       r->particle_density);
+    }
     /* Over transparent surfaces too, though the fog was measured to the
      * opaque surface behind them: close enough, as fog changes slowly. */
     if (fog) fog_composite(&r->fog, cmd);
@@ -1540,20 +1578,28 @@ void renderer_end_frame(Renderer* r) {
     write_timestamp(r, f, GPU_TIMER_PREPASS);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
     write_timestamp(r, f, GPU_TIMER_SSAO);
+    /* Particles move by the time since the last frame, but no more than a
+     * tenth of a second: after a hitch (or a frame not drawn) they carry on
+     * rather than jump. */
+    double now = window_time();
+    float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;
+    r->last_frame_time = now;
+    if (r->particle_queue_count > 0) {
+        particles_simulate(&r->particles, f->cmd, f->scene_set, r->particle_queue, r->particle_queue_count,
+                           fminf(dt, 0.1f), r->particle_density);
+    }
+    write_timestamp(r, f, GPU_TIMER_PARTICLES);
     bool fog = lighting->fog_density > 0.0f && r->fog_steps > 0;
     if (fog) fog_record(&r->fog, f->cmd, f->scene_set);
     write_timestamp(r, f, GPU_TIMER_FOG);
     /* With nothing transparent in view, OIT would only cost a clear and a
      * full-screen pass: skip it. */
-    bool oit = r->use_oit && pass_in_view(r, DRAW_OIT);
+    bool oit = r->use_oit && (pass_in_view(r, DRAW_OIT) || r->particle_queue_count > 0);
     if (oit) record_oit_pass(r, f->cmd);
     record_lighting_pass(r, f->cmd, oit, fog);
     if (pass_in_view(r, DRAW_TRANSMISSION)) record_transmission_pass(r, f->cmd);
     finish_lighting(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_LIGHTING);
-    double now = window_time();
-    float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;
-    r->last_frame_time = now;
     PostFxSettings post = {
         .exposure = lighting->exposure,
         .auto_exposure = lighting->auto_exposure,

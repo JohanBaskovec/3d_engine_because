@@ -37,11 +37,11 @@ AppOptions app_default_options(void) {
  * none of the screen-space extras, light shadows or OIT's extra targets.
  * High is everything at full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0, 0},
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0, 0, 0.5f},
     [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2,
-                        PROBE_DEFAULT_BATCH / 4},
+                        PROBE_DEFAULT_BATCH / 4, 1.0f},
     [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true,
-                      FOG_DEFAULT_STEPS, PROBE_DEFAULT_BATCH},
+                      FOG_DEFAULT_STEPS, PROBE_DEFAULT_BATCH, 1.0f},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -68,6 +68,7 @@ static void apply_quality(App* app, Quality quality) {
     renderer->use_oit = preset->oit && !app->opts.no_oit;
     renderer->fog_steps = preset->fog_steps;
     renderer->probes.batch = app->probes ? preset->probe_batch : 0;
+    renderer->particle_density = preset->particles;
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {
@@ -312,6 +313,14 @@ static void scene_load(App* app, uint32_t index, bool first) {
      * where the environment map is right). */
     if (app->has_model) probes_set_volume(&renderer->probes, bounds_min, bounds_max);
     else probes_clear_volume(&renderer->probes);
+    /* Smoke sized to the model: the demo's is for a scene about 20 m across. */
+    app->has_smoke = app->has_model && opts->has_smoke;
+    if (app->has_smoke) {
+        ParticleEmitter smoke = demo_smoke_emitter(opts->smoke_position, radius / 10.0f);
+        renderer_create_particles(renderer, &smoke, &app->smoke);
+        LOG_INFO("Smoke at %.2f, %.2f, %.2f, %.2f times the demo's size", smoke.position.x, smoke.position.y,
+                 smoke.position.z, radius / 10.0f);
+    }
     app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
     if (app->has_model) frame_model(&app->camera, bounds_min, bounds_max);
 
@@ -394,6 +403,8 @@ static void scene_unload(App* app) {
     app->additive_mask = NULL;
     if (app->has_model) model_destroy(renderer, &app->model);
     else demo_scene_destroy(renderer, &app->demo);
+    if (app->has_smoke) renderer_destroy_particles(renderer, &app->smoke);
+    app->has_smoke = false;
     app->has_model = false;
 }
 
@@ -689,6 +700,7 @@ bool app_frame(App* app, const Controls* controls) {
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
     else if (!app->has_model) demo_scene_draw(renderer, &app->demo, t);
+    if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
     renderer_end_frame(renderer);
 
     ++app->frame_count;

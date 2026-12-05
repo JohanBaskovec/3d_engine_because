@@ -39,8 +39,8 @@ Current state:
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
-  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and the
-  light probes' baking speed. The picture can be rendered at a fraction of
+  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps, the
+  light probes' baking speed and how many particles are drawn. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
 - Order-independent transparency (weighted blended OIT): transparent surfaces that cross or
@@ -53,9 +53,13 @@ Current state:
 - Volumetric fog: the air scatters light from the sun, the lights and the sky towards the
   camera, and the shadow maps leave the air behind objects dark, which draws light shafts
   (`--fog`, or F, or a two-finger tap on a phone)
+- GPU particles: simulated, lit (by the sun and the lights through their shadow maps, and the
+  sky or the light probes) and drawn without leaving the GPU, blended without sorting through
+  OIT, fading softly into surfaces, and bouncing off what the depth buffer shows. Smoke and
+  sparks in the demo scene, and `--smoke` in a loaded model
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
-  spheres showing how metallic and roughness change a material, overlapping tinted glass, and
-  coloured lights (try `--night`)
+  spheres showing how metallic and roughness change a material, overlapping tinted glass,
+  coloured lights (try `--night`), smoke, and sparks thrown off one of the lights
 - Switching models while running: M cycles through the demo scene and the models given on the
   command line, and a model file dropped on the window opens
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
@@ -146,6 +150,7 @@ ctest --test-dir build
 | `--env-intensity X` | Environment light strength (default 1)           |
 | `--night`         | No sun and a dim sky, to show off the other lights   |
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
+| `--smoke X,Y,Z`   | Smoke rising from this point of the loaded models (GPU particles), scaled as the demo's would be in a scene of the model's size: a plume in a building like Sponza, a small puff by a single object |
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
 | `--no-light-shadows` | Point and spot lights cast no shadows, whatever the preset |
@@ -373,6 +378,7 @@ src/render/
   probes            Light probes: the grid, the bake (cube faces, then sums) and its shadow map
   oit               Weighted blended order-independent transparency: targets, composite
   transmission      The transmission pass: a copy of the picture with mips, and its render pass
+  particles         GPU particles: systems, their simulation (compute) and drawing
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
@@ -464,16 +470,20 @@ blended primitives go through weighted blended order-independent transparency in
       view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer, at half resolution then blurred back up to full (`ssao.c`).
+   3a. **Particles** (when a system is queued): a compute dispatch per system moves, bounces
+      and lights its particles (`particles.comp`, `particles.c`).
    3b. **Fog** (with `--fog` or F, not on low): two compute dispatches march the air in front of
       every surface at half resolution, then average it back up to full (`fog.c`).
-   4. **Transparency** (OIT, only when a blended primitive is in view): every blended
-      primitive, in any order, adds to two accumulation targets, tested against the prepass
-      depth (`mesh_oit.frag`, `oit.c`).
+   4. **Transparency** (OIT, only when a blended primitive is in view or particles are
+      queued): every blended primitive, in any order, then every particle, add to two
+      accumulation targets, tested against the prepass depth (`mesh_oit.frag`,
+      `particle_oit.frag`, `oit.c`).
    5. **Lighting**: into the HDR target, the skybox as one full-screen triangle, then every
       opaque primitive, re-using the prepass depth (test `LESS_OR_EQUAL`, no writes, so each
       pixel is shaded once), and finally the transparent layers: a full-screen triangle that
       blends the OIT result over the picture, or without OIT every blended primitive, farthest
-      first. Last, with fog, a full-screen triangle blends it over everything.
+      first, then the particles, unsorted. Last, with fog, a full-screen triangle blends it over
+      everything.
    5b. **Transmission** (only when a transmissive primitive is in view): the HDR target is
       copied into an image whose mips are made by halving it with blits, then the transmissive
       primitives are drawn over the picture, farthest first, reading that copy for what shows
@@ -489,8 +499,8 @@ blended primitives go through weighted blended order-independent transparency in
    10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
    A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
-   SSAO, fog, lighting (with transparency and transmission), auto exposure, bloom, tone mapping and FXAA (with the
-   overlay).
+   SSAO, the particles' simulation, fog, lighting (with transparency, the particles' drawing and transmission),
+   auto exposure, bloom, tone mapping and FXAA (with the overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -1045,6 +1055,82 @@ Try `--fog 1.5 --sun 0.2,0.2,-1` on the demo scene (looking towards a low sun), 
 `--fog 1.5 --camera -9,1.6,-0.3,95,8 --sun 1,0.7,0.1`. On the LightsPunctualLamp test model,
 `--fog 0.1 --night` is plenty: its studio lights are very bright and right by the camera.
 
+## How particles work
+
+A particle is a tiny thing with a position, a velocity, an age and a colour: smoke is a few
+hundred soft grey discs that rise, grow and fade; sparks are a few hundred glowing specks that
+fall and bounce. Each on its own is trivial, but a system has hundreds or thousands, and
+updating them on the CPU means sending them all to the GPU every frame. Here they live in a
+storage buffer on the GPU from start to end (`particles.c`): the CPU only sends the emitter's
+settings, 128 bytes of push constants, once a frame.
+
+**A life**: each particle (64 bytes: position and size, velocity and age, colour and opacity,
+lifetime and a few random numbers) waits, is born at the emitter, lives for its lifetime, then
+is born again. Its first wait is a different fraction of the longest lifetime for each one (its
+index times the golden ratio, wrapped to 0..1, which spreads any number of them evenly), so a
+system starts emitting right away at its steady rate, count ÷ average lifetime per second.
+Being born means a new position in a ball around the emitter, a velocity with a random part, a
+lifetime and a rotation, all from a hash (PCG) of the particle's index and how many lives it
+has had: no random state to keep, and every life is different.
+
+**Moving** (`particles.comp`, one thread per particle, after the depth prepass): the velocity
+gains the constant acceleration (gravity, or smoke's buoyancy) and loses a fraction to drag,
+then the position moves by the new velocity (semi-implicit Euler, which stays steadier than
+moving first). A frame's time is cut into steps of at most 1/60 s, and a slow frame counts as
+0.1 s at most, so a hitch doesn't throw particles through the floor.
+
+**Collisions, in screen space**: after each step, the particle's position is projected onto the
+screen, and the depth buffer gives the surface there. If the particle is now behind it, but by
+less than a small thickness (a quarter of its size plus twice the distance it just moved), it
+has hit that surface: the prepass's normal there says which way it faces. The part of the
+velocity going into the surface turns around, scaled by the emitter's bounce (0.45 for the
+sparks); the rest loses a fifth to friction; and the particle stays where it was. This costs
+two texel reads and knows nothing about what isn't on screen: particles out of view, or behind
+something else, fall through.
+
+**Lighting**: each particle is lit once, at its centre, in the compute shader, the way the fog
+lights each step of its march (both include `volume_light.glsl`): the sun where its shadow map
+says it gets through, each light with its falloff and shadow map, weighted by the
+Henyey–Greenstein phase function (smoke scatters a little forwards, g = 0.3), plus light from
+all around: the sky, a third of it in the sun's shadow, or where light probes are baked, the
+average of the eight around the particle. The fog's phase function spreads the light over the
+whole sphere (1/4π per unit of solid angle), right for thin air; a puff is thick, light bounces
+around inside it, and about as much comes out as off a matte surface (1/π), so the direct light
+counts four times. The colour is stored with the particle, so drawing it costs nothing more.
+Glowing particles (sparks) skip all that: their colour times a strength.
+
+**Drawing** (`particle.vert`, `particle.glsl`): one draw per system with six vertices per
+particle and no vertex buffer: `gl_VertexIndex / 6` is the particle, `% 6` the corner of two
+triangles. The corners are placed along the camera's right and up directions (the first two
+rows of the view matrix), turned by the particle's rotation: a billboard, always facing the
+camera. A particle that isn't alive has size 0, its six corners meet, and the triangles cover
+nothing. Sparks are stretched along their velocity on screen, head at the particle and tail
+behind, the way a camera's exposure smears something fast into a streak. The fragment shader
+draws a disc, densest in the middle ((1 − r²)²), with two sizes of value noise for smoke.
+
+**Soft particles**: where a sprite cuts into the floor, its flat edge would show as a hard
+line. The fragment shader reads the depth buffer at its own pixel, turns both depths into
+distances from the camera plane, and fades the particle out over its radius in front of the
+surface. Depth is the depth attachment of the pass at the same time, which Vulkan allows in the
+read-only layout (`DEPTH_STENCIL_READ_ONLY_OPTIMAL`) as long as nothing writes it.
+
+**Blending**: overlapping particles are the case sorting does worst: thousands of them, with
+their order changing every frame. With OIT (medium and high) they go into the same
+accumulation targets as the blended surfaces, after them, where order doesn't matter, and
+their colours average in with the glass behind or in front of them. On low (or with
+`--no-oit`) they're blended over the picture in buffer order, unsorted: wrong where they
+overlap, but cheap, and the low preset only draws half of each system.
+
+**Sharing between frames**: the buffers are written by one frame's simulation while the
+previous frame's draws may still be reading them, and read by the next simulation. A memory
+barrier before the dispatches waits for both (vertex shader and compute stages, shader writes
+visible to compute reads and writes), and one after makes the new state visible to the
+vertex shader.
+
+Try the demo scene (smoke where the spot light sweeps, sparks off the orange light, bouncing on
+the floor), with `--fog 1.5`, or Sponza with probes:
+`--smoke -2,0,0 --camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15`.
+
 ## How ambient occlusion works
 
 `ssao.comp` estimates, for each pixel, how much of the hemisphere above the surface is
@@ -1168,11 +1254,11 @@ stay in LDR texels, so it still finds the edges of the small image.
 
 **Presets** (`app.c`) trade other costs too:
 
-| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog steps | Probes baked per frame |
-|--------|--------------|-----------------|---------------|------|-------|------|-----|-----------|------------------------|
-| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog | no probes |
-| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 | 4 |
-| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 | 16 |
+| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog steps | Probes baked per frame | Particles |
+|--------|--------------|-----------------|---------------|------|-------|------|-----|-----------|------------------------|-----------|
+| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog | no probes | half |
+| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 | 4 | all |
+| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 | 16 | all |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
@@ -1336,6 +1422,10 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
   froxel grid (fog stored in cells of the view frustum), which transparent surfaces could read
   too
 - Reusing last frame's fog (temporal reprojection) to take fewer steps
+- Particles: flipbook textures (an animated puff or flame), emitters and effects described in
+  data rather than code, sorting them on the GPU for the low preset (a bitonic sort), light
+  from glowing sparks, particles casting shadows (into the shadow maps, as soft shadows), and
+  collisions with what's off screen (a height map or a distance field of the scene)
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
 - Transparent and transmissive surfaces that cast tinted shadows

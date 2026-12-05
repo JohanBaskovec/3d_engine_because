@@ -27,6 +27,7 @@ static void print_usage(const char* exe) {
            "  --show-cascades   tint each shadow cascade (debug view)\n"
            "  --no-light-shadows  no shadows from spot and point lights\n"
            "  --sun X,Y,Z       direction towards the sun\n"
+           "  --smoke X,Y,Z     smoke rising from this point of the model (GPU particles)\n"
            "  --ao-radius X     ambient occlusion radius in world units\n"
            "                    (default: fitted to the scene; 0 = off)\n"
            "  --ao-power X      ambient occlusion strength (default 2)\n"
@@ -157,6 +158,13 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
                 exit(EXIT_FAILURE);
             }
             opts.has_sun = true;
+        } else if (strcmp(argv[i], "--smoke") == 0 && i + 1 < argc) {
+            Vec3* p = &opts.smoke_position;
+            if (sscanf(argv[++i], "%f,%f,%f", &p->x, &p->y, &p->z) != 3) {
+                fprintf(stderr, "--smoke expects X,Y,Z\n");
+                exit(EXIT_FAILURE);
+            }
+            opts.has_smoke = true;
         } else if (argv[i][0] != '-') {
             /* Model files: argv lives as long as the program. */
             static const char* paths[64];

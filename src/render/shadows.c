@@ -417,8 +417,12 @@ static bool cascade_caster(const FrameDraw* fd, const void* user, uint32_t casca
 /* Moves all `layers` of a shadow image between being drawn and being
  * sampled. The previous frame may still be reading it before a pass: wait
  * for that, then discard the old contents. */
+/* The maps are read by fragment shaders and, for the fog and the particles,
+ * by compute shaders. */
+static const VkPipelineStageFlags k_readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
 static void barrier_to_draw(VkCommandBuffer cmd, VkImage image, uint32_t layers) {
-    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers, k_readers,
                           VK_ACCESS_SHADER_READ_BIT,
                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -428,7 +432,7 @@ static void barrier_to_draw(VkCommandBuffer cmd, VkImage image, uint32_t layers)
 static void barrier_to_sample(VkCommandBuffer cmd, VkImage image, uint32_t layers) {
     gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers,
                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, k_readers,
                           VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
@@ -436,9 +440,9 @@ static void barrier_to_sample(VkCommandBuffer cmd, VkImage image, uint32_t layer
 /* With nothing to draw, the shader won't look at the image, but it must
  * still be in the layout the descriptor promises. No need to clear it. */
 static void barrier_unused(VkCommandBuffer cmd, VkImage image, uint32_t layers) {
-    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                          VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    gpu_image_barrier_raw(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layers, k_readers, VK_ACCESS_SHADER_READ_BIT,
+                          k_readers, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 /* One depth-only pass into `framebuffer` (a layer) of `size` texels. */

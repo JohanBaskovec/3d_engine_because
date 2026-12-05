@@ -20,71 +20,12 @@
 // scatters mostly forwards, so looking towards the sun the haze glows).
 
 #include "scene.glsl"
+#include "volume_light.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D fog_out;      // rgb: scattered light; a: transmittance
 layout(set = 1, binding = 2, r32f) uniform writeonly image2D distance_out;   // view distance (-z) of the texel's surface
-
-const float PI = 3.14159265359;
-const float SHADED_SKY = 0.33; // the sky light left in the sun's shadow (see main)
-
-// Fraction of light travelling along one direction that is scattered into
-// a direction at angle theta from it, per unit solid angle.
-float henyey_greenstein(float cos_theta, float g) {
-    float g2 = g * g;
-    float denom = 1.0 + g2 - 2.0 * g * cos_theta;
-    return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
-}
-
-// How much sunlight reaches `p`, at `view_depth` from the camera: one
-// hardware 2x2 comparison in the cascade covering it. No filtering beyond
-// that: the steps' offsets and the upsample's average soften the edges.
-float sun_visibility(vec3 p, float view_depth) {
-    int count = int(scene.shadow.x);
-    int c = 0;
-    while (c < count && view_depth > scene.cascade_splits[c]) ++c;
-    if (c == count) return 1.0; // no shadow map here (or none at all)
-    vec4 s = scene.cascade_view_proj[c] * vec4(p, 1.0);
-    return texture(shadow_map, vec4(s.xy * 0.5 + 0.5, float(c), min(s.z, 1.0)));
-}
-
-// The same for a spot or point light (see local_shadow in mesh.glsl).
-float light_visibility(Light light, vec3 p) {
-    int layer = int(light.shadow.x);
-    if (layer < 0) return 1.0;
-    if (light.shadow.z != 0.0) {
-        vec3 d = p - light.position_range.xyz;
-        vec3 a = abs(d);
-        layer += a.x >= a.y && a.x >= a.z ? (d.x > 0.0 ? 0 : 1) : a.y >= a.z ? (d.y > 0.0 ? 2 : 3) : (d.z > 0.0 ? 4 : 5);
-    }
-    vec4 clip = scene.local_shadow_view_proj[layer] * vec4(p, 1.0);
-    vec3 ndc = clip.xyz / clip.w;
-    return texture(local_shadow_map, vec4(ndc.xy * 0.5 + 0.5, float(layer), ndc.z));
-}
-
-// Light from light_buffer.lights[i] scattered at `p` towards the camera
-// (the ray goes along `dir`, away from the camera).
-// `nearest` is how close a step may count as being to the light (see main).
-vec3 light_in_scattering(uint i, vec3 p, vec3 dir, float g, float nearest) {
-    Light light = light_buffer.lights[i];
-    uint type = uint(light.direction_type.w);
-    if (type == LIGHT_DIRECTIONAL) {
-        return light.color.rgb * henyey_greenstein(dot(-light.direction_type.xyz, dir), g);
-    }
-    vec3 to_light = light.position_range.xyz - p;
-    float d2 = max(dot(to_light, to_light), 1e-8);
-    float range = light.position_range.w;
-    float window = clamp(1.0 - pow(d2 / (range * range), 2.0), 0.0, 1.0);
-    if (window <= 0.0) return vec3(0.0);
-    vec3 l = to_light * inversesqrt(d2);
-    d2 = max(d2, nearest * nearest);
-    float cone = clamp(dot(light.direction_type.xyz, -l) * light.spot.x + light.spot.y, 0.0, 1.0);
-    if (cone <= 0.0) return vec3(0.0);
-    // Light heading along -l, scattered back along -dir: the angle between them.
-    return light.color.rgb * (window / d2 * cone * cone) * henyey_greenstein(dot(l, dir), g) *
-           light_visibility(light, p);
-}
 
 // A 4x4 ordered-dither pattern (Bayer matrix): 0..15, each once per tile,
 // neighbours far apart. Worked out bit by bit rather than looked up (see
@@ -120,10 +61,8 @@ void main() {
 
     float sigma = scene.fog.x;
     float g = scene.fog.y;
-    // The sky's light, the same from every direction (roughly: the irradiance
-    // map's cosine-weighted averages above and below), scattered evenly.
-    vec3 sky = 0.5 * (textureLod(irradiance_map, vec3(0.0, 1.0, 0.0), 0.0).rgb +
-                      textureLod(irradiance_map, vec3(0.0, -1.0, 0.0), 0.0).rgb) * scene.environment.x;
+    // The sky's light, scattered evenly.
+    vec3 sky = sky_in_scattering();
     vec3 sun = scene.sun_color.rgb * henyey_greenstein(dot(normalize(scene.sun_direction.xyz), dir), g);
     uint light_count = uint(scene.light_info.x);
 
@@ -143,9 +82,7 @@ void main() {
     for (int i = 0; i < steps; ++i) {
         float t = (float(i) + offset) * step_length;
         vec3 p = scene.camera_position.xyz + dir * t;
-        // Air the sun can't reach is often under something (a roof, an
-        // arcade) that hides most of the sky too; we can't tell how much, so
-        // in the sun's shadow the sky's share drops to a third.
+        // In the sun's shadow, only part of the sky (see SHADED_SKY).
         float sun_lit = sun_visibility(p, -view_dir.z * t);
         vec3 light = sky * (SHADED_SKY + (1.0 - SHADED_SKY) * sun_lit) + sun * sun_lit;
         for (uint l = 0u; l < light_count; ++l) light += light_in_scattering(l, p, dir, g, nearest);

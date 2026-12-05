@@ -133,6 +133,14 @@ works, slowly: the demo runs at about 8 fps.
   with transmission (the Lamp's shade) change with the lighting pass's last draws too.
   Khronos test models for the material extensions are in `fetch_sample_models.sh`'s default
   list.
+- **Particles** (`particles.c`): systems are simulated in compute after SSAO and drawn after
+  the blended primitives, into the OIT targets (the OIT pass runs whenever one is queued) or,
+  without OIT, unsorted in the lighting pass. Their buffers are shared by the frames in flight
+  (the barriers in `particles_simulate`). They light themselves with `volume_light.glsl`,
+  shared with `fog.comp`, and `probe_grid.glsl`, shared with `mesh.glsl`: changes there reach
+  all three. The demo scene has smoke and sparks; loaded models have none unless `--smoke`, so
+  pixel checks are unaffected. The fragment shader samples depth while it is the read-only
+  depth attachment: no pass that draws particles may write depth.
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

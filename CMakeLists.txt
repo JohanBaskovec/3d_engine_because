@@ -94,6 +94,7 @@ set(ENGINE_SOURCES
     src/render/fog.c
     src/render/probes.c
     src/render/transmission.c
+    src/render/particles.c
     src/render/postfx.c
     src/render/overlay.c
     src/render/skinning.c

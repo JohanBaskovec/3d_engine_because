@@ -26,6 +26,25 @@ void demo_create_floor(Renderer* r, Model* out) {
     model_builder_free(&b, &r->ctx);
 }
 
+ParticleEmitter demo_smoke_emitter(Vec3 position, float scale) {
+    /* Grey puffs drifting in a light breeze, growing and fading as they rise. */
+    ParticleEmitter smoke = particle_emitter_default();
+    smoke.position = position;
+    smoke.radius = 0.25f * scale;
+    smoke.velocity = vec3_scale(vec3(0.1f, 0.7f, 0.05f), scale);
+    smoke.spread = 0.25f * scale;
+    smoke.acceleration = vec3_scale(vec3(0.12f, 0.08f, 0.0f), scale);
+    smoke.drag = 0.4f;
+    smoke.life_min = 5.0f;
+    smoke.life_max = 7.0f;
+    smoke.size_start = 0.5f * scale;
+    smoke.size_end = 2.4f * scale;
+    smoke.color_start = vec4(0.5f, 0.5f, 0.52f, 0.35f);
+    smoke.color_end = vec4(0.65f, 0.65f, 0.67f, 0.0f);
+    smoke.count = 400;
+    return smoke;
+}
+
 void demo_scene_create(Renderer* r, DemoScene* scene) {
     ModelBuilder b;
     demo_create_floor(r, &scene->floor);
@@ -92,9 +111,36 @@ void demo_scene_create(Renderer* r, DemoScene* scene) {
         model_builder_finish(&b, r, &scene->bulbs[i]);
         model_builder_free(&b, &r->ctx);
     }
+
+    /* Smoke from a vent in the floor, on the circle the spot light sweeps:
+     * lit by the sun (and shadowed by the cubes), by the coloured lights,
+     * and brightly whenever the spot passes. */
+    ParticleEmitter smoke = demo_smoke_emitter(vec3(3.5f, 0.15f, -3.5f), 1.0f);
+    renderer_create_particles(r, &smoke, &scene->smoke);
+
+    /* Sparks: tiny, glowing, falling under gravity and bouncing on the floor
+     * (screen-space collisions), stretched into streaks by their speed. The
+     * emitter follows the orange light (see demo_scene_draw). */
+    ParticleEmitter sparks = particle_emitter_default();
+    sparks.radius = 0.05f;
+    sparks.spread = 1.8f;
+    sparks.acceleration = vec3(0.0f, -9.8f, 0.0f);
+    sparks.drag = 0.3f;
+    sparks.life_min = 1.2f;
+    sparks.life_max = 2.2f;
+    sparks.size_start = 0.04f;
+    sparks.size_end = 0.02f;
+    sparks.color_start = vec4(1.0f, 0.42f, 0.1f, 1.0f);
+    sparks.color_end = vec4(1.0f, 0.15f, 0.02f, 0.0f);
+    sparks.emissive = 6.0f;
+    sparks.bounce = 0.45f;
+    sparks.spin = 0.0f;
+    sparks.stretch = 0.04f;
+    sparks.count = 600;
+    renderer_create_particles(r, &sparks, &scene->sparks);
 }
 
-void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
+void demo_scene_draw(Renderer* r, DemoScene* scene, float t) {
     renderer_draw_model(r, &scene->floor, mat4_identity());
     renderer_draw_model(r, &scene->spheres, mat4_translate(vec3(0.0f, 0.0f, -6.5f)));
 
@@ -122,6 +168,14 @@ void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
             light.type = LIGHT_POINT;
             light.position = vec3(2.3f * cosf(a), 0.5f + 0.2f * sinf(t * 2.0f + (float)i), 2.3f * sinf(a));
             light.intensity = 2.5f;
+            if (i == 0) {
+                /* Sparks fly off it, carried along by its own motion (the
+                 * derivative of its position: a turns at -0.5 rad/s) and
+                 * thrown upwards. */
+                float speed = 2.3f * 0.5f;
+                scene->sparks.emitter.position = light.position;
+                scene->sparks.emitter.velocity = vec3(speed * sinf(a), 1.5f, -speed * cosf(a));
+            }
         } else {
             /* Hangs above the scene and sweeps a circle on the floor. */
             float a = t * 0.4f;
@@ -136,6 +190,8 @@ void demo_scene_draw(Renderer* r, const DemoScene* scene, float t) {
         renderer_draw_light(r, &light);
         renderer_draw_model(r, &scene->bulbs[i], mat4_translate(light.position));
     }
+    renderer_draw_particles(r, &scene->smoke);
+    renderer_draw_particles(r, &scene->sparks);
 }
 
 void demo_scene_destroy(Renderer* r, DemoScene* scene) {
@@ -144,4 +200,6 @@ void demo_scene_destroy(Renderer* r, DemoScene* scene) {
     model_destroy(r, &scene->spheres);
     model_destroy(r, &scene->glass);
     for (int i = 0; i < DEMO_LIGHTS; ++i) model_destroy(r, &scene->bulbs[i]);
+    renderer_destroy_particles(r, &scene->smoke);
+    renderer_destroy_particles(r, &scene->sparks);
 }

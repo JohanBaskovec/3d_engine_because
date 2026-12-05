@@ -13,6 +13,7 @@
 #include "render/skinning.h"
 #include "render/postfx.h"
 #include "render/oit.h"
+#include "render/particles.h"
 #include "render/fog.h"
 #include "render/probes.h"
 #include "render/ssao.h"
@@ -143,6 +144,7 @@ typedef enum GpuTimer {
     GPU_TIMER_PROBES,   /* baking light probes (only while they bake) */
     GPU_TIMER_PREPASS,  /* depth and normals */
     GPU_TIMER_SSAO,     /* ambient occlusion */
+    GPU_TIMER_PARTICLES, /* moving and lighting the particles (drawing them is part of lighting) */
     GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
     GPU_TIMER_LIGHTING, /* the lit scene and the sky */
     GPU_TIMER_EXPOSURE, /* auto exposure: luminance histogram and adaptation */
@@ -219,6 +221,8 @@ typedef struct Renderer {
     Oit oit;       /* weighted blended order-independent transparency */
     Transmission transmission;
     Fog fog;       /* volumetric fog */
+    Particles particles; /* what every particle system shares */
+    float particle_density; /* fraction of each system's particles simulated and drawn (1 = all) */
     LightProbes probes; /* indirect light (set probes.batch to 0 to turn off) */
     uint32_t environment_version; /* counts environment changes: the probes bake again */
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
@@ -265,6 +269,8 @@ typedef struct Renderer {
     uint32_t skin_job_count, skin_job_capacity;
     Light* lights; /* queued by renderer_draw_light and with models */
     uint32_t light_count, light_capacity;
+    ParticleSystem* particle_queue[PARTICLE_SYSTEMS_MAX]; /* queued by renderer_draw_particles */
+    uint32_t particle_queue_count;
     struct SortedDraw* sorted; /* draw order within a pass */
     uint32_t sorted_capacity;
     Skinning skinning;
@@ -308,6 +314,13 @@ void renderer_draw_model_posed(Renderer* r, const Model* model, const ModelPose*
 /* Adds a light (see light.h) to this frame. Models' own lights are added by
  * renderer_draw_model. Lights don't cast shadows; only the sun does. */
 void renderer_draw_light(Renderer* r, const Light* light);
+/* GPU particles (see particles.h). A system lives on the GPU: create it once,
+ * then queue it each frame it should move and be seen (it stands still in
+ * the frames it isn't queued). Its emitter may be changed between frames.
+ * Destroying waits for the GPU. */
+void renderer_create_particles(Renderer* r, const ParticleEmitter* emitter, ParticleSystem* out);
+void renderer_destroy_particles(Renderer* r, ParticleSystem* system);
+void renderer_draw_particles(Renderer* r, ParticleSystem* system);
 void renderer_end_frame(Renderer* r);
 
 /* Average GPU milliseconds per GpuTimer part since the last call. Returns

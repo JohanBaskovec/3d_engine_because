@@ -32,6 +32,7 @@ typedef struct QualityPreset {
     bool oit;   /* order-independent transparency, else blended surfaces are sorted */
     uint32_t fog_steps; /* volumetric fog's steps per ray (see renderer.fog_steps); 0 = no fog */
     uint32_t probe_batch; /* light probes baked per frame (see probes.h); 0 = no probes */
+    float particles;      /* fraction of each particle system drawn (see renderer.particle_density) */
 } QualityPreset;
 
 const QualityPreset* app_quality_preset(Quality quality);
@@ -84,6 +85,8 @@ typedef struct AppOptions {
     bool night;             /* no sun, dim sky */
     bool has_sun;           /* sun_direction given */
     Vec3 sun_direction;
+    bool has_smoke;         /* smoke rises from smoke_position in loaded models */
+    Vec3 smoke_position;
 } AppOptions;
 
 AppOptions app_default_options(void);
@@ -103,6 +106,8 @@ typedef struct App {
     DemoScene demo;
     Model model;
     bool has_model;
+    ParticleSystem smoke; /* --smoke, in a loaded model */
+    bool has_smoke;
     Model floor;       /* created once, if the options ask for a floor */
     bool floor_created;
     bool has_floor;    /* shown under the current model */

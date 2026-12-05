@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/array.h"
 #include "core/file.h"
 #include "core/log.h"
 
@@ -118,10 +119,15 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .colorWriteMask = blend_attachment.colorWriteMask,
     };
     VkPipelineColorBlendAttachmentState oit_attachments[2] = {oit_attachment, oit_attachment};
+    VkPipelineColorBlendAttachmentState plain_attachments[2] = {blend_attachment, blend_attachment};
+    if (desc->color_count > ARRAY_COUNT(plain_attachments)) FATAL("pipeline: too many colour attachments");
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = desc->oit_accumulate ? 2u : desc->has_color ? 1u : 0u,
-        .pAttachments = desc->oit_accumulate ? oit_attachments : &blend_attachment,
+        .attachmentCount = desc->oit_accumulate     ? 2u
+                           : desc->color_count > 1 ? desc->color_count
+                           : desc->has_color       ? 1u
+                                                   : 0u,
+        .pAttachments = desc->oit_accumulate ? oit_attachments : plain_attachments,
     };
     VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic = {

@@ -42,7 +42,9 @@ Current state:
   and metering the scene rather than the sky)
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Temporal anti-aliasing (TAA, `--taa` or T): a jittered sample per frame, reprojected and
-  averaged with the previous ones, which also calms shimmering highlights and thin lines
+  averaged with the previous ones, which also calms shimmering highlights and thin lines;
+  motion vectors from the prepass (each object's matrices, a skinned mesh's posed vertices of
+  this frame and the last) let moving and animated things keep their history
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
   cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and resolution, the
@@ -484,7 +486,8 @@ blended primitives go through weighted blended order-independent transparency in
       compute dispatch sums each into the probe grid (`probes.c`). The first batch of a bake
       also draws its own shadow map over the whole scene.
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
-      view-space normals (`prepass.frag`).
+      view-space normals (`prepass.frag`), and with TAA motion vectors too
+      (`mesh_velocity.vert`, `prepass_velocity.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer, at half resolution then blurred back up to full (`ssao.c`).
    3a. **Particles** (when a system is queued): a compute dispatch per system moves, bounces
@@ -1284,15 +1287,13 @@ average of them (`taa.c`, `taa.comp`, after the lighting pass, with `--taa` or T
    Halton sequence in bases 2 and 3 (`vm_halton`): a sequence that fills the square evenly
    however many of its points are taken, so a few frames already cover the pixel. Only
    `scene.view_proj` is jittered; culling uses the matrix without it, and so does the resolve.
-2. **Reprojection**: the camera moved since the last frame, so this pixel's surface was
-   somewhere else on the screen then. The depth buffer gives the surface's position, and
-   `previous_view_proj * inverse(view_proj)` (both without jitter) takes it straight from this
-   frame's screen to last frame's. The depth used is the nearest of the 3×3 neighbourhood, so
-   at the edge of something in front, the pixel moves with it rather than with the background.
-   Only the camera's motion is known: something that moves by itself (a turning cube, an
-   animated character) is reprojected as if it stood still, and step 3 alone stops it from
-   leaving trails. That works well at a high frame rate, where things move little in a frame;
-   at lavapipe's 8 fps, fast-turning objects smear a little.
+2. **Reprojection**: things moved since the last frame, the camera and the objects too, so
+   this pixel's surface was somewhere else on the screen then. The prepass writes that motion
+   for every pixel, as a *motion vector* (below). The one used is the nearest surface's in the
+   3×3 neighbourhood, so at the edge of something in front, the pixel moves with it rather than
+   with the background. Where nothing was drawn, the sky, only the camera's turning moves it:
+   `previous_view_proj * inverse(view_proj)` (both without jitter) takes the pixel's direction
+   straight from this frame's screen to last frame's.
 3. **Clipping**: the history there might show something else: what was behind an object that
    moved, or something off screen. The 3×3 neighbourhood's colours this frame give the range
    this pixel can plausibly have: their mean plus or minus 1.25 standard deviations (variance
@@ -1304,6 +1305,37 @@ average of them (`taa.c`, `taa.comp`, after the lighting pass, with `--taa` or T
    Very bright samples are tamed first: each colour is divided by 1 + its luma before averaging
    and multiplied back after (Karis 2014), so a sub-pixel highlight that comes and goes doesn't
    swing the whole average.
+
+**Motion vectors.** With TAA on, the prepass runs with another pipeline
+(`mesh_velocity.vert`, `prepass_velocity.frag`) that also writes an RG16F target: for each
+pixel, where its surface is on the image now minus where it was last frame, in fractions of the
+image. Each vertex goes through this frame's matrices, as always, and through last frame's:
+the draw's world matrix then, times last frame's `view_proj`. The fragment shader divides both
+by w and takes the difference. Interpolating clip-space positions across the triangle and
+dividing per pixel is exact; dividing per vertex and interpolating wouldn't be.
+
+- *Last frame's matrices.* The renderer keeps last frame's queue and draws (it swaps the arrays
+  at the end of a frame, so nothing is copied) and finds each draw again: the queued draw of the
+  same model that came as many times after that model's first one (the demo draws its cube model
+  over and over, each copy moving its own way), then the same draw of that model, checked by its
+  primitive. A draw that wasn't there last frame stood still.
+- *Skinned and morphed meshes* move inside their matrix: the compute pass poses their vertices
+  every frame. Last frame's posed vertices are still in the other frame in flight's buffer, so
+  the pipeline reads a second vertex buffer, last frame's positions, at their own place in it
+  (each vertex buffer is bound at its draw's first vertex; the draw's own vertex offset would
+  move both). Two guards make that safe: this frame's skinning waits for the last frame's
+  prepass to stop reading its buffer before overwriting it, and a posed buffer that must grow
+  waits for the GPU before it's freed.
+- *Jitter.* Both positions are projected with this frame's jitter, which cancels out of their
+  difference: a still camera over a still scene has motion vectors of exactly 0.
+- The normal matrix doesn't fit in the push constants next to last frame's matrix (128 bytes is
+  all a device has to offer), so `mesh_velocity.vert` builds it from the model matrix. Its
+  `gl_Position` is computed exactly like `mesh.vert`'s, so the lighting pass's depth test still
+  finds the prepass's depth.
+
+What's not followed: blended and transmissive surfaces and particles are not in the prepass,
+so they take the motion of whatever is behind them, and a light or shadow moving across a still
+surface isn't motion either; variance clipping (step 3) still keeps those from smearing.
 
 The history is read where the reprojection lands, which is between texels, with a Catmull-Rom
 filter: bilinear filtering would blur it a little more every frame, and the blur would build
@@ -1321,7 +1353,8 @@ after the images are made, or after a jump the history doesn't cover (off the sc
 uses this frame's colour alone.
 
 What it costs: a softer picture than FXAA's in motion (the clipping lets some blur through),
-and a compute pass over the picture with about fifteen reads per pixel. It's off by default,
+a compute pass over the picture with about fifteen reads per pixel, and a prepass about a
+tenth slower (the second vertex buffer, the matrix work and the motion vector target). It's off by default,
 so pixel checks run without it, and no preset turns it on: phones would want it with
 upscaling, where it pays for itself.
 
@@ -1650,9 +1683,7 @@ vertex.
   map instead of redrawing it
 - Tiled or clustered light culling, for hundreds of lights
 - A scene/entity system
-- TAA: motion vectors (a velocity target written by the prepass, from each object's matrix and
-  its last frame's, and the skinned vertices' previous positions) so moving objects keep their
-  history instead of trailing; a sharpening pass after it; reusing its history to denoise SSAO
+- TAA: a sharpening pass after it; reusing its history to denoise SSAO
   or take fewer fog steps; and upscaling with it (rendering smaller and resolving to the
   screen's size, like FSR 2), which would make it worth having on phones
 - Lens effects on top of bloom: lens dirt, flares

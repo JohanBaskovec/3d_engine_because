@@ -59,6 +59,14 @@ typedef struct MeshPushConstants {
     Mat4 normal_matrix;
 } MeshPushConstants;
 
+/* Push constants of mesh_velocity.vert, the prepass with TAA on (see
+ * taa.h's motion vectors). The normal matrix makes way for last frame's
+ * matrix; the shader builds it from `model` instead. */
+typedef struct MeshVelocityPushConstants {
+    Mat4 model;
+    Mat4 previous; /* last frame's world matrix, then its view_proj with this frame's jitter */
+} MeshVelocityPushConstants;
+
 /* Matches `Light` in scene.glsl (std430). */
 typedef struct GpuLight {
     Vec4 position_range;
@@ -131,6 +139,12 @@ typedef struct FrameDraw {
     VkBuffer index_buffer;
     int32_t vertex_offset;
     bool mirrored;               /* world has a negative determinant: triangle winding flips */
+    /* With TAA, for motion vectors: the same draw last frame (see
+     * match_previous_draws). Its world matrix, and its vertices: a skinned or
+     * morphed primitive's posed ones of last frame, else the same as now. */
+    Mat4 previous_world;
+    VkBuffer previous_vertex_buffer;
+    int32_t previous_vertex_offset;
 } FrameDraw;
 
 /* A skinning dispatch for this frame. */
@@ -215,11 +229,14 @@ typedef struct Renderer {
     Pipeline transmission_pipeline; /* transmissive materials, over a copy of the picture (transmission.h) */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
+    Pipeline prepass_velocity_pipeline; /* the same plus motion vectors, with TAA (made when first needed) */
     /* What those draw into (see render_pass.h). The passes are made with the
      * pipelines, the framebuffers with the screen-sized targets. */
     VkRenderPass prepass_pass;  /* normals and depth, both cleared */
     VkRenderPass lighting_pass; /* HDR colour, plus the prepass's depth (read-only) */
+    VkRenderPass prepass_velocity_pass; /* normals, motion vectors and depth, all cleared (with TAA) */
     VkFramebuffer prepass_framebuffer;
+    VkFramebuffer prepass_velocity_framebuffer; /* only with TAA */
     VkFramebuffer lighting_framebuffer;
 
     /* Screen-sized render targets, recreated with the swapchain and when the
@@ -232,6 +249,7 @@ typedef struct Renderer {
     GpuImage depth;
     GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */
     GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
+    GpuImage velocity_target; /* motion vectors from the prepass, for TAA (only with TAA) */
     VkSampler nearest_sampler;
     VkSampler environment_sampler; /* trilinear, clamped, no anisotropy (see create_nearest_sampler) */
     Ssao ssao;
@@ -292,6 +310,17 @@ typedef struct Renderer {
     uint32_t light_count, light_capacity;
     ParticleSystem* particle_queue[PARTICLE_SYSTEMS_MAX]; /* queued by renderer_draw_particles */
     uint32_t particle_queue_count;
+    /* Last frame's queue and draws, kept with TAA to find where each draw
+     * was (match_previous_draws): the arrays are swapped with the current
+     * ones at the end of a frame. previous_first[q] is the first draw of
+     * queued draw q. */
+    QueuedDraw* previous_queue;
+    uint32_t previous_queue_count, previous_queue_capacity;
+    uint32_t* previous_first;
+    uint32_t previous_first_capacity;
+    FrameDraw* previous_draws;
+    uint32_t previous_draw_count, previous_draw_capacity;
+    Mat4 velocity_previous_view_proj; /* last frame's view_proj, with this frame's jitter */
     struct SortedDraw* sorted; /* draw order within a pass */
     uint32_t sorted_capacity;
     Skinning skinning;

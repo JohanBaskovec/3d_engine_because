@@ -44,6 +44,10 @@ typedef struct PipelineDesc {
     /* What it draws into: any render pass with the same attachment formats. */
     VkRenderPass render_pass;
     bool has_color;        /* the pass has a colour attachment (blending state for it) */
+    /* More than one: the pass has this many colour attachments, all written
+     * the same way (blending, if any, is shared: per-attachment blending
+     * needs the independentBlend feature, which phones don't all have). */
+    uint32_t color_count;
     bool face_variants;    /* build the four PIPELINE_FACE_* variants; without, nothing is culled */
     bool depth_test;       /* compare against the depth buffer (LESS) */
     bool depth_equal_ok;   /* LESS_OR_EQUAL instead: redraw what a depth prepass laid down */

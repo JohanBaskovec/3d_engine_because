@@ -92,7 +92,13 @@ void skinning_begin(GpuContext* ctx, Skinning* skinning, uint32_t frame, uint32_
         changed = true;
     }
     if (vertex_count > f->vertex_capacity || !f->vertices.handle) {
-        if (f->vertices.handle) gpu_buffer_destroy(ctx, &f->vertices);
+        /* With TAA, the other frame in flight reads these posed vertices
+         * too (last frame's positions, for motion vectors), and may still
+         * be running: wait before freeing them. Growing is rare. */
+        if (f->vertices.handle) {
+            vkDeviceWaitIdle(ctx->device);
+            gpu_buffer_destroy(ctx, &f->vertices);
+        }
         f->vertex_capacity = grow_to(f->vertex_capacity, vertex_count);
         gpu_buffer_create(ctx, sizeof(Vertex) * f->vertex_capacity,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,

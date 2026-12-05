@@ -14,6 +14,7 @@ enum {
     TAA_BINDING_HISTORY,     /* sampled, bilinear: last frame's result */
     TAA_BINDING_HISTORY_OUT, /* storage */
     TAA_BINDING_RESOLVED,    /* storage */
+    TAA_BINDING_VELOCITY,    /* sampled: the prepass's motion vectors */
     TAA_BINDING_COUNT
 };
 
@@ -45,10 +46,10 @@ void taa_create(GpuContext* ctx, Taa* out) {
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &out->set_layout));
 
-    /* Two sets, one per history image being written: three samplers and two
+    /* Two sets, one per history image being written: four samplers and two
      * storage images each. */
     VkDescriptorPoolSize sizes[2] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 3 * 2},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 4 * 2},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 2 * 2},
     };
     VkDescriptorPoolCreateInfo pool_info = {
@@ -85,7 +86,7 @@ void taa_destroy_targets(GpuContext* ctx, Taa* taa) {
 }
 
 void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkImageView hdr_view, VkImageView depth_view,
-                VkSampler nearest, VkSampler linear) {
+                VkImageView velocity_view, VkSampler nearest, VkSampler linear) {
     taa_destroy_targets(ctx, taa);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     for (uint32_t i = 0; i < 2; ++i) {
@@ -111,6 +112,8 @@ void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkImageView hdr_vi
                                      .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
             [TAA_BINDING_HISTORY_OUT] = {.imageView = taa->history[s].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
             [TAA_BINDING_RESOLVED] = {.imageView = taa->resolved.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+            [TAA_BINDING_VELOCITY] = {.sampler = nearest, .imageView = velocity_view,
+                                      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         };
         VkWriteDescriptorSet writes[TAA_BINDING_COUNT];
         for (uint32_t i = 0; i < TAA_BINDING_COUNT; ++i) {
@@ -128,6 +131,16 @@ void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkImageView hdr_vi
     }
 }
 
+/* Shifts what `view_proj` projects by (ox, oy) in normalised device
+ * coordinates. */
+static Mat4 shift(Mat4 view_proj, float ox, float oy) {
+    for (int col = 0; col < 4; ++col) {
+        MAT4_AT(view_proj, 0, col) += ox * MAT4_AT(view_proj, 3, col);
+        MAT4_AT(view_proj, 1, col) += oy * MAT4_AT(view_proj, 3, col);
+    }
+    return view_proj;
+}
+
 Mat4 taa_jitter(Taa* taa, Mat4 view_proj, VkExtent2D extent) {
     /* Halton points 1..8, centred on the pixel: -0.5..0.5 pixels each way. */
     uint32_t index = taa->phase % TAA_JITTER_PHASES + 1;
@@ -138,13 +151,13 @@ Mat4 taa_jitter(Taa* taa, Mat4 view_proj, VkExtent2D extent) {
      * after the division by w means adding o * w to clip-space x: row 0 of
      * the matrix gains o times row 3 (the one that makes w). Done on the
      * image (after the pre-rotation), so it moves by image pixels. */
-    float ox = 2.0f * jx / (float)extent.width;
-    float oy = 2.0f * jy / (float)extent.height;
-    for (int col = 0; col < 4; ++col) {
-        MAT4_AT(view_proj, 0, col) += ox * MAT4_AT(view_proj, 3, col);
-        MAT4_AT(view_proj, 1, col) += oy * MAT4_AT(view_proj, 3, col);
-    }
-    return view_proj;
+    taa->jitter_x = 2.0f * jx / (float)extent.width;
+    taa->jitter_y = 2.0f * jy / (float)extent.height;
+    return shift(view_proj, taa->jitter_x, taa->jitter_y);
+}
+
+Mat4 taa_previous_view_proj(const Taa* taa, Mat4 view_proj) {
+    return shift(taa->has_previous ? taa->previous_view_proj : view_proj, taa->jitter_x, taa->jitter_y);
 }
 
 void taa_record(Taa* taa, VkCommandBuffer cmd, Mat4 view_proj) {

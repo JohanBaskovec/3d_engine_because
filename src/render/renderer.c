@@ -1,6 +1,7 @@
 #include "render/renderer.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -175,6 +176,10 @@ _Static_assert(SCENE_SAMPLER_COUNT + MATERIAL_TEXTURE_COUNT <= MATERIAL_SAMPLER_
                "too many samplers for some phones' fragment shaders");
 #define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 #define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
+/* Motion vectors: a fraction of the image per frame, small numbers that
+ * half floats keep fine (to about 1/2000 of a pixel at 1920 wide). A colour
+ * attachment format every device supports. */
+#define VELOCITY_FORMAT VK_FORMAT_R16G16_SFLOAT
 
 #define CASCADE_BLEND_BAND 0.1f /* fraction of each cascade that fades into the next */
 
@@ -422,8 +427,14 @@ static void create_targets(Renderer* r) {
     /* With TAA, post-processing reads its result instead of the HDR target. */
     VkImageView post_input = r->hdr_target.view;
     if (r->use_taa) {
-        taa_resize(ctx, &r->taa, extent, r->hdr_target.view, r->depth.view, r->nearest_sampler,
-                   r->environment_sampler);
+        gpu_image_create(ctx, extent, 1, VELOCITY_FORMAT,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                         &r->velocity_target);
+        VkImageView views[3] = {r->normal_target.view, r->velocity_target.view, r->depth.view};
+        r->prepass_velocity_framebuffer =
+            framebuffer_create_multi(ctx, r->prepass_velocity_pass, views, (uint32_t)ARRAY_COUNT(views), extent);
+        taa_resize(ctx, &r->taa, extent, r->hdr_target.view, r->depth.view, r->velocity_target.view,
+                   r->nearest_sampler, r->environment_sampler);
         post_input = r->taa.resolved.view;
     }
 
@@ -440,6 +451,11 @@ static void create_targets(Renderer* r) {
 static void destroy_targets(Renderer* r) {
     vkDestroyFramebuffer(r->ctx.device, r->prepass_framebuffer, NULL);
     vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
+    if (r->prepass_velocity_framebuffer) {
+        vkDestroyFramebuffer(r->ctx.device, r->prepass_velocity_framebuffer, NULL);
+        r->prepass_velocity_framebuffer = VK_NULL_HANDLE;
+    }
+    if (r->velocity_target.handle) gpu_image_destroy(&r->ctx, &r->velocity_target);
     oit_destroy_targets(&r->ctx, &r->oit);
     transmission_destroy_targets(&r->ctx, &r->transmission);
     taa_destroy_targets(&r->ctx, &r->taa);
@@ -551,6 +567,57 @@ static const Pipeline* mesh_pipeline(Renderer* r, DrawPass pass, uint32_t varian
 
 /* Render passes and the pipelines built against them. They depend on the
  * attachment formats only, so they survive resizes. */
+/* The prepass's pipeline with TAA on: mesh_velocity.vert and
+ * prepass_velocity.frag, which also write motion vectors. Made the first
+ * time TAA is on (it's off by default, and phones are slow to compile). It
+ * reads a second vertex buffer, binding 1: last frame's position of each
+ * vertex (FrameDraw.previous_vertex_buffer). */
+static const Pipeline* prepass_velocity_pipeline(Renderer* r) {
+    Pipeline* pipeline = &r->prepass_velocity_pipeline;
+    if (pipeline->layout) return pipeline;
+    VkVertexInputBindingDescription bindings[2] = {
+        k_vertex_binding,
+        {.binding = 1, .stride = sizeof(Vertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX},
+    };
+    VkVertexInputAttributeDescription attributes[VERTEX_ATTRIBUTE_COUNT + 1];
+    memcpy(attributes, k_vertex_attributes, sizeof(k_vertex_attributes));
+    attributes[VERTEX_ATTRIBUTE_COUNT] = (VkVertexInputAttributeDescription){
+        .location = VERTEX_ATTRIBUTE_COUNT,
+        .binding = 1,
+        .format = VK_FORMAT_R32G32B32_SFLOAT,
+        .offset = offsetof(Vertex, position),
+    };
+    /* The same layout as the other mesh pipelines (push constants of the
+     * same size), so set 0 stays bound across them. */
+    _Static_assert(sizeof(MeshVelocityPushConstants) == sizeof(MeshPushConstants), "mesh push constants differ");
+    VkPushConstantRange push_range = {
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        .offset = 0,
+        .size = sizeof(MeshVelocityPushConstants),
+    };
+    VkDescriptorSetLayout set_layouts[2] = {r->scene_set_layout, r->material_set_layout};
+    PipelineDesc desc = {
+        .vertex_shader_path = SHADER_DIR "/mesh_velocity.vert.spv",
+        .fragment_shader_path = SHADER_DIR "/prepass_velocity.frag.spv",
+        .vertex_bindings = bindings,
+        .vertex_binding_count = (uint32_t)ARRAY_COUNT(bindings),
+        .vertex_attributes = attributes,
+        .vertex_attribute_count = (uint32_t)ARRAY_COUNT(attributes),
+        .set_layouts = set_layouts,
+        .set_layout_count = (uint32_t)ARRAY_COUNT(set_layouts),
+        .push_constant_ranges = &push_range,
+        .push_constant_range_count = 1,
+        .render_pass = r->prepass_velocity_pass,
+        .has_color = true,
+        .color_count = 2,
+        .face_variants = true,
+        .depth_test = true,
+        .depth_write = true,
+    };
+    pipeline_create(&r->ctx, &desc, pipeline);
+    return pipeline;
+}
+
 static void create_pipelines(Renderer* r) {
     r->pipelines_format = r->swapchain.format;
     VkFormat depth_format = r->depth_format;
@@ -561,6 +628,14 @@ static void create_pipelines(Renderer* r) {
     AttachmentDesc prepass_depth = {depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
                                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     r->prepass_pass = render_pass_create(&r->ctx, &normal, &prepass_depth);
+    /* The same with motion vectors, for TAA. */
+    AttachmentDesc velocity_colors[2] = {
+        normal,
+        {VELOCITY_FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+    };
+    r->prepass_velocity_pass =
+        render_pass_create_multi(&r->ctx, velocity_colors, (uint32_t)ARRAY_COUNT(velocity_colors), &prepass_depth);
     /* Lighting: the sky covers every pixel, so the HDR target's old contents
      * don't matter. Depth is the prepass's, tested but not written. It is
      * still stored: Vulkan 1.1 has no "leave it as it is" store op (1.3's
@@ -653,10 +728,12 @@ static void destroy_pipelines(Renderer* r) {
     particles_destroy_pipelines(&r->ctx, &r->particles);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
+    if (r->prepass_velocity_pipeline.layout) pipeline_destroy(&r->ctx, &r->prepass_velocity_pipeline);
     overlay_destroy_pipeline(&r->ctx, &r->overlay);
     postfx_destroy_pipelines(&r->ctx, &r->postfx);
     shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
     vkDestroyRenderPass(r->ctx.device, r->prepass_pass, NULL);
+    vkDestroyRenderPass(r->ctx.device, r->prepass_velocity_pass, NULL);
     vkDestroyRenderPass(r->ctx.device, r->lighting_pass, NULL);
 }
 
@@ -800,6 +877,9 @@ void renderer_shutdown(Renderer* r) {
     shadow_map_destroy(ctx, &r->shadows);
     free(r->queue);
     free(r->draws);
+    free(r->previous_queue);
+    free(r->previous_first);
+    free(r->previous_draws);
     free(r->skin_jobs);
     free(r->sorted);
     free(r->lights);
@@ -1121,6 +1201,48 @@ static Deform draw_deform(const QueuedDraw* queued, const ModelDraw* draw) {
     return d;
 }
 
+/* Finds last frame's version of queued draw q: the queued draw of the same
+ * model that came as many times after the model's first one (the demo
+ * draws its cube model many times, each one moving its own way). -1 if
+ * there was none: the model is new, or there were fewer of it. */
+static int32_t match_previous_queued(const Renderer* r, uint32_t q) {
+    const Model* model = r->queue[q].model;
+    uint32_t occurrence = 0;
+    for (uint32_t i = 0; i < q; ++i) occurrence += r->queue[i].model == model;
+    for (uint32_t i = 0; i < r->previous_queue_count; ++i) {
+        if (r->previous_queue[i].model != model) continue;
+        if (occurrence == 0) return (int32_t)i;
+        --occurrence;
+    }
+    return -1;
+}
+
+/* With TAA, fills a draw's previous_* fields from last frame's draw `i` of
+ * queued draw `previous` (-1: none, so it stood still). A model's draws come
+ * in the same order every frame; checking the primitive guards against a
+ * model that was replaced by another at the same address. Posed vertices
+ * are only taken from last frame when both frames posed them: then last
+ * frame's are still in the other frame in flight's buffer, untouched until
+ * that frame's skinning runs again (after this frame's prepass, see
+ * record_skinning). */
+static void match_previous_draw(Renderer* r, FrameDraw* fd, const Model* model, int32_t previous, uint32_t i,
+                                bool posed) {
+    fd->previous_world = fd->world;
+    fd->previous_vertex_buffer = fd->vertex_buffer;
+    fd->previous_vertex_offset = fd->vertex_offset;
+    if (previous < 0) return;
+    uint32_t index = r->previous_first[previous] + i;
+    if (index >= r->previous_draw_count) return;
+    const FrameDraw* pd = &r->previous_draws[index];
+    if (pd->primitive != fd->primitive) return;
+    fd->previous_world = pd->world;
+    bool previous_posed = pd->vertex_buffer != model->vertex_buffer.handle;
+    if (posed && previous_posed) {
+        fd->previous_vertex_buffer = pd->vertex_buffer;
+        fd->previous_vertex_offset = pd->vertex_offset;
+    }
+}
+
 /* Turns the queue into this frame's list of primitives: where each one is,
  * which vertices it uses (posed ones for skinned or morphed primitives),
  * and its bounds. Fills the frame's joint matrices and morph weights, and
@@ -1159,6 +1281,7 @@ static void resolve_draws(Renderer* r) {
         const ModelPose* pose = queued->pose;
         bool deforming = pose && model->skin_set && posed_total > 0;
         uint32_t joint_base = joint_cursor, weight_base = weight_cursor;
+        int32_t previous = r->use_taa ? match_previous_queued(r, q) : -1;
         if (deforming) {
             memcpy(joints + joint_cursor, pose->joint_matrices, sizeof(Mat4) * model->joint_count);
             memcpy(weights + weight_cursor, pose->weights, sizeof(float) * model->weight_count);
@@ -1211,7 +1334,44 @@ static void resolve_draws(Renderer* r) {
             }
             fd->mirrored = mat4_determinant3(fd->world) < 0.0f;
             aabb_transform(fd->world, fd->local_min, fd->local_max, &fd->world_min, &fd->world_max);
+            if (r->use_taa) match_previous_draw(r, fd, model, previous, i, d.skinned || d.weight_count);
         }
+    }
+}
+
+/* With TAA, keeps this frame's queue and draws as last frame's for the
+ * next one (by swapping the arrays: nothing is copied but the first draw
+ * of each queued draw). Without, forgets them: turning TAA on starts from
+ * no history. */
+static void keep_previous_draws(Renderer* r) {
+    if (!r->use_taa) {
+        r->previous_queue_count = r->previous_draw_count = 0;
+        return;
+    }
+    QueuedDraw* queue = r->previous_queue;
+    uint32_t queue_capacity = r->previous_queue_capacity;
+    r->previous_queue = r->queue;
+    r->previous_queue_capacity = r->queue_capacity;
+    r->previous_queue_count = r->queue_count;
+    r->queue = queue;
+    r->queue_capacity = queue_capacity;
+    r->queue_count = 0;
+
+    FrameDraw* draws = r->previous_draws;
+    uint32_t draw_capacity = r->previous_draw_capacity;
+    r->previous_draws = r->draws;
+    r->previous_draw_capacity = r->draw_capacity;
+    r->previous_draw_count = r->draw_count;
+    r->draws = draws;
+    r->draw_capacity = draw_capacity;
+    r->draw_count = 0;
+
+    r->previous_first = reserve(r->previous_first, &r->previous_first_capacity, r->previous_queue_count,
+                                sizeof(uint32_t));
+    uint32_t first = 0;
+    for (uint32_t q = 0; q < r->previous_queue_count; ++q) {
+        r->previous_first[q] = first;
+        first += r->previous_queue[q].model->draw_count;
     }
 }
 
@@ -1327,6 +1487,12 @@ static uint32_t upload_lights(Renderer* r, FrameData* f, const LocalShadows* loc
 
 static void record_skinning(Renderer* r, VkCommandBuffer cmd) {
     if (r->skin_job_count == 0) return;
+    /* With TAA, last frame's prepass read this frame's posed vertices buffer
+     * (as its frame before: see match_previous_draw), and may still be
+     * running: wait for it before overwriting them. */
+    if (r->use_taa) {
+        gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+    }
     for (uint32_t i = 0; i < r->skin_job_count; ++i) {
         skinning_dispatch(&r->skinning, cmd, r->frame_index, r->skin_jobs[i].model_set, &r->skin_jobs[i].job);
     }
@@ -1357,7 +1523,9 @@ static int compare_back_to_front(const void* a, const void* b) {
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     /* The prepass and transmission have one pipeline; the others pick the
      * mesh shader variant per draw (below). */
-    const Pipeline* fixed = pass == DRAW_PREPASS        ? &r->prepass_pipeline
+    bool velocity = pass == DRAW_PREPASS && r->use_taa;
+    const Pipeline* fixed = velocity                    ? prepass_velocity_pipeline(r)
+                            : pass == DRAW_PREPASS      ? &r->prepass_pipeline
                             : pass == DRAW_TRANSMISSION ? &r->transmission_pipeline
                                                         : NULL;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
@@ -1396,7 +1564,16 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
             bound_pipeline = variant;
         }
-        if (fd->vertex_buffer != bound_vertices) {
+        if (velocity) {
+            /* Two vertex buffers, each from its own first vertex: this
+             * frame's and last frame's posed vertices of a skinned mesh are
+             * at different places. A draw's vertex offset would move both,
+             * so the binding offsets do it (and the draw's is 0, below). */
+            VkBuffer buffers[2] = {fd->vertex_buffer, fd->previous_vertex_buffer};
+            VkDeviceSize offsets[2] = {(VkDeviceSize)fd->vertex_offset * sizeof(Vertex),
+                                       (VkDeviceSize)fd->previous_vertex_offset * sizeof(Vertex)};
+            vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+        } else if (fd->vertex_buffer != bound_vertices) {
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &fd->vertex_buffer, &offset);
             bound_vertices = fd->vertex_buffer;
@@ -1410,6 +1587,15 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
             bound_material = mat;
         }
 
+        if (velocity) {
+            MeshVelocityPushConstants pc = {
+                .model = fd->world,
+                .previous = mat4_mul(r->velocity_previous_view_proj, fd->previous_world),
+            };
+            vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, 0, 0);
+            continue;
+        }
         MeshPushConstants pc = {.model = fd->world, .normal_matrix = mat4_normal_matrix(fd->world)};
         MAT4_AT(pc.normal_matrix, 3, 3) = fd->mirrored ? -1.0f : 1.0f;
         vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
@@ -1443,11 +1629,25 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-    VkClearValue clears[2] = {
-        {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}, /* a normal facing the camera */
-        {.depthStencil = {1.0f, 0}},
-    };
-    render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->render_extent, clears, 2);
+    /* With TAA, motion vectors too (shared like the others; TAA's resolve
+     * read them last frame). */
+    bool velocity = r->use_taa;
+    if (velocity) {
+        image_barrier(cmd, r->velocity_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+
+    VkClearValue normal_clear = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}; /* a normal facing the camera */
+    VkClearValue depth_clear = {.depthStencil = {1.0f, 0}};
+    if (velocity) {
+        VkClearValue clears[3] = {normal_clear, {.color = {{0.0f, 0.0f, 0.0f, 0.0f}}}, depth_clear};
+        render_pass_begin(cmd, r->prepass_velocity_pass, r->prepass_velocity_framebuffer, r->render_extent, clears,
+                          3);
+    } else {
+        VkClearValue clears[2] = {normal_clear, depth_clear};
+        render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->render_extent, clears, 2);
+    }
     set_viewport(cmd, r->render_extent);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
                             NULL);
@@ -1467,6 +1667,12 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (velocity) {
+        image_barrier(cmd, r->velocity_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
 }
 
 /* Whether any primitive of a pass is in view. */
@@ -1625,7 +1831,10 @@ void renderer_end_frame(Renderer* r) {
     /* TAA: everything drawn this frame lands a fraction of a pixel off;
      * the resolve needs the matrix without that. */
     Mat4 unjittered_view_proj = scene.view_proj;
-    if (r->use_taa) scene.view_proj = taa_jitter(&r->taa, scene.view_proj, r->render_extent);
+    if (r->use_taa) {
+        scene.view_proj = taa_jitter(&r->taa, scene.view_proj, r->render_extent);
+        r->velocity_previous_view_proj = taa_previous_view_proj(&r->taa, unjittered_view_proj);
+    }
     LocalShadows local;
     assign_local_shadows(r, &local);
     for (uint32_t i = 0; i < local.layer_count; ++i) scene.local_shadow_view_proj[i] = local.view_proj[i];
@@ -1743,6 +1952,7 @@ void renderer_end_frame(Renderer* r) {
     };
     VK_CHECK(vkQueueSubmit(ctx->graphics_queue, 1, &submit, f->in_flight));
     probes_end_frame(&r->probes, probe_batch);
+    keep_previous_draws(r);
 
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,

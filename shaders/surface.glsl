@@ -9,6 +9,15 @@ layout(location = 2) in vec2 v_uv;
 layout(location = 3) in vec4 v_color;
 layout(location = 4) in vec4 v_tangent;
 
+// The material's texture in `slot`, at this fragment. scene.ao.w is a mip
+// bias: 0, except with TAA upscaling (taa.h). The picture is then rendered
+// smaller than the screen, and the GPU would pick each texture's mip for the
+// small picture's pixels, blurrier than the screen's. TAA rebuilds the
+// screen's detail from many frames' samples, but only if each sample shows
+// it: the bias, log2(render width / screen width) (-1 at half size), reads
+// the mip the screen's pixels would. (The probe bake's SceneData leaves it 0.)
+vec4 material_texture(sampler2D t, uint slot) { return texture(t, material_uv(slot, v_uv), scene.ao.w); }
+
 // Shading normal: the interpolated vertex normal, perturbed by the normal map.
 vec3 shading_normal() {
     vec3 ng = normalize(v_normal);
@@ -20,7 +29,7 @@ vec3 shading_normal() {
     t = normalize(t);
     vec3 b = cross(ng, t) * (v_tangent.w < 0.0 ? -1.0 : 1.0);
 
-    vec3 tn = texture(normal_texture, material_uv(SLOT_NORMAL, v_uv)).xyz * 2.0 - 1.0;
+    vec3 tn = material_texture(normal_texture, SLOT_NORMAL).xyz * 2.0 - 1.0;
     tn.xy *= material.pbr.z;
     return normalize(mat3(t, b, ng) * tn);
 }

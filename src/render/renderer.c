@@ -456,13 +456,18 @@ static void create_targets(Renderer* r) {
                    r->surface_target.view, r->environment_target.view, r->nearest_sampler, r->environment_sampler);
         post_input = r->ssr.result.view;
     }
+    /* TAA resolves to the screen's size, from a picture rendered smaller
+     * with a render scale below 1 (TAA upscaling: see taa.h), and the steps
+     * after it run at that size. */
+    r->post_extent = extent;
     if (r->use_taa) {
-        taa_resize(ctx, &r->taa, extent, post_input, r->depth.view, r->velocity_target.view, r->nearest_sampler,
-                   r->environment_sampler);
+        r->post_extent = r->swapchain.extent;
+        taa_resize(ctx, &r->taa, extent, r->post_extent, post_input, r->depth.view, r->velocity_target.view,
+                   r->nearest_sampler, r->environment_sampler);
         post_input = r->taa.resolved.view;
     }
 
-    postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, post_input, r->ssao.result.view,
+    postfx_resize(ctx, &r->postfx, r->post_extent, r->swapchain.extent, post_input, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
     write_scene_image(r, SCENE_AO_BINDING, r->nearest_sampler, r->ssao.result.view,
@@ -1113,7 +1118,14 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
     s.cascade_texel_size = vec4(texels[0], texels[1], texels[2], texels[3]);
     s.shadow = vec4(shadows_on ? (float)r->shadows.cascades : 0.0f, 1.0f / (float)r->shadows.size, CASCADE_BLEND_BAND,
                     r->show_cascades ? 1.0f : 0.0f);
-    s.ao = vec4(lighting->ao_radius, lighting->ao_power, lighting->ao_radius > 0.0f ? 1.0f : 0.0f, 0.0f);
+    /* w: the material textures' mip bias. With TAA upscaling, the picture
+     * is smaller than the screen, and the mips the GPU picks for its pixels
+     * are too blurry for the screen's: the bias (-1 at half size) reads the
+     * screen's (surface.glsl). Without upscaling, it's 0. */
+    float mip_bias = 0.0f;
+    if (r->post_extent.width > r->render_extent.width && r->render_extent.width > 0)
+        mip_bias = log2f((float)r->render_extent.width / (float)r->post_extent.width);
+    s.ao = vec4(lighting->ao_radius, lighting->ao_power, lighting->ao_radius > 0.0f ? 1.0f : 0.0f, mip_bias);
     /* The fog reaches as far as the sun's shadows, where it can draw shafts. */
     float fog_distance = lighting->fog_distance > 0.0f       ? lighting->fog_distance
                          : lighting->shadow_distance > 0.0f ? lighting->shadow_distance
@@ -2012,7 +2024,7 @@ void renderer_end_frame(Renderer* r) {
         .step_user = r,
     };
     f->measured_exposure = post.auto_exposure && !post.show_ao;
-    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->image_index, r->render_extent,
+    postfx_record(&r->postfx, f->cmd, r->swapchain.images[r->image_index], r->image_index, r->post_extent,
                   r->swapchain.extent, &post);
     /* The final pass is still open: the overlay goes over the picture. */
     overlay_record(&r->overlay, f->cmd, r->frame_index, r->swapchain.extent, pre_rotation(r));

@@ -253,6 +253,7 @@ typedef struct Renderer {
      * phone; the final pass scales the picture up to the screen. */
     float render_scale;       /* 1 = full resolution */
     VkExtent2D render_extent;
+    VkExtent2D post_extent;   /* what post-processing runs at: the render size, or with TAA the screen's (it upscales) */
     VkFormat depth_format;
     GpuImage depth;
     GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */

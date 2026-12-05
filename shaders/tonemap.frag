@@ -51,7 +51,8 @@ void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec3 color;
     if (pc.view == 1u) {
-        color = vec3(texelFetch(ao_image, p, 0).r);
+        // (At the render resolution; the picture may be bigger: TAA upscales.)
+        color = vec3(texelFetch(ao_image, p * textureSize(ao_image, 0) / textureSize(hdr_image, 0), 0).r);
     } else {
         color = texelFetch(hdr_image, p, 0).rgb;
         if (pc.bloom_strength > 0.0) {

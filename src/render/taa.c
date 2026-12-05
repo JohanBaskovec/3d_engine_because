@@ -25,7 +25,7 @@ static bool is_storage(uint32_t binding) {
 /* taa.comp's push constants. */
 typedef struct TaaPush {
     Mat4 reproject; /* this frame's image (NDC and depth) -> last frame's, both without jitter */
-    Vec4 params;    /* x: 1 = the history is valid; y: how much of this frame to blend in */
+    Vec4 params;    /* x: 1 = the history is valid; y: how much of this frame to blend in; zw: the jitter, in uv */
 } TaaPush;
 
 void taa_create(GpuContext* ctx, Taa* out) {
@@ -85,14 +85,15 @@ void taa_destroy_targets(GpuContext* ctx, Taa* taa) {
     if (taa->resolved.handle) gpu_image_destroy(ctx, &taa->resolved);
 }
 
-void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkImageView hdr_view, VkImageView depth_view,
-                VkImageView velocity_view, VkSampler nearest, VkSampler linear) {
+void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkExtent2D output_extent, VkImageView hdr_view,
+                VkImageView depth_view, VkImageView velocity_view, VkSampler nearest, VkSampler linear) {
+    (void)extent; /* the inputs' size: the shader reads it from them */
     taa_destroy_targets(ctx, taa);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     for (uint32_t i = 0; i < 2; ++i) {
-        gpu_image_create(ctx, extent, 1, TAA_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &taa->history[i]);
+        gpu_image_create(ctx, output_extent, 1, TAA_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &taa->history[i]);
     }
-    gpu_image_create(ctx, extent, 1, TAA_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &taa->resolved);
+    gpu_image_create(ctx, output_extent, 1, TAA_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &taa->resolved);
     /* The histories stay in GENERAL, where they can be written and read. */
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
     for (uint32_t i = 0; i < 2; ++i) {
@@ -182,7 +183,8 @@ void taa_record(Taa* taa, VkCommandBuffer cmd, Mat4 view_proj) {
     Mat4 previous = taa->has_previous ? taa->previous_view_proj : view_proj;
     TaaPush push = {
         .reproject = mat4_mul(previous, mat4_inverse(view_proj)),
-        .params = vec4(taa->history_valid ? 1.0f : 0.0f, TAA_BLEND, 0.0f, 0.0f),
+        /* The jitter from normalised device coordinates (-1..1) to uv (0..1). */
+        .params = vec4(taa->history_valid ? 1.0f : 0.0f, TAA_BLEND, 0.5f * taa->jitter_x, 0.5f * taa->jitter_y),
     };
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, taa->pipeline.handle);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, taa->pipeline.layout, 0, 1, &taa->sets[cur], 0, NULL);

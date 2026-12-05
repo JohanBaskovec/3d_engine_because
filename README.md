@@ -47,7 +47,9 @@ Current state:
 - Temporal anti-aliasing (TAA, `--taa` or T): a jittered sample per frame, reprojected and
   averaged with the previous ones, which also calms shimmering highlights and thin lines;
   motion vectors from the prepass (each object's matrices, a skinned mesh's posed vertices of
-  this frame and the last) let moving and animated things keep their history
+  this frame and the last) let moving and animated things keep their history. With a render
+  scale below 1 it upscales: the jittered samples of a smaller picture fill in the screen's
+  pixels over frames (with a negative texture mip bias), much sharper than a plain upscale
 - Screen-space reflections (SSR, `--ssr` or R): smooth surfaces reflect what's on screen,
   found by following each reflected ray across the depth buffer, instead of the environment
   map's sky
@@ -185,7 +187,7 @@ ctest --test-dir build
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
-| `--taa`           | Temporal anti-aliasing instead of FXAA (T toggles it) |
+| `--taa`           | Temporal anti-aliasing instead of FXAA (T toggles it); with `--render-scale` below 1, it upscales to the window's size |
 | `--ssr`           | Screen-space reflections on smooth surfaces (R toggles them) |
 | `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
 | `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
@@ -536,7 +538,9 @@ blended primitives go through weighted blended order-independent transparency in
       (`ssr.comp`, `ssr.c`).
    5d. **TAA** (with `--taa` or T): a compute dispatch folds the picture (the HDR target, or
       SSR's) into the history of the previous frames and writes the result, which the steps
-      below read instead (`taa.comp`, `taa.c`). FXAA is then skipped.
+      below read instead (`taa.comp`, `taa.c`). FXAA is then skipped. The history and the
+      result are at the window's size: with a render scale below 1 this upscales, and the
+      steps below run at the window's size.
    6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
    7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
@@ -566,7 +570,8 @@ and the auto
 exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
 recreated along with the swapchain when the window is resized, and when the render scale
-changes. Their size is the window's times the render scale.
+changes. Their size is the window's times the render scale (with TAA, those after it,
+TAA's own and post-processing's, are the window's size).
 
 ## How render passes and barriers work
 
@@ -1417,9 +1422,9 @@ left out).
 Two history images take turns: each frame reads the one the last frame wrote and writes the
 other, and also writes `resolved`, which auto exposure, bloom and tone mapping read in place of
 the HDR target. The history images are shared by the frames in flight, like the screen-sized
-targets: each frame's resolve waits for the last one. Everything runs at the render
-resolution, before post-processing, and in HDR (the tone mapping's curve after it doesn't
-change the average's brightness, as averaging tone-mapped colours would). The first frame
+targets: each frame's resolve waits for the last one. It runs before post-processing, in HDR
+(the tone mapping's curve after it doesn't change the average's brightness, as averaging
+tone-mapped colours would). The first frame
 after the images are made, or after a jump the history doesn't cover (off the screen's edge),
 uses this frame's colour alone.
 
@@ -1427,8 +1432,40 @@ What it costs: a softer picture than FXAA's in motion (the clipping lets some bl
 a compute pass over the picture with about fifteen reads per pixel, and a prepass about a
 tenth slower (the second vertex buffer, the matrix work and the motion vector target; the
 prepass also writes screen-space reflections' targets, even with TAA alone). It's off by default,
-so pixel checks run without it, and no preset turns it on: phones would want it with
-upscaling, where it pays for itself.
+so pixel checks run without it, and no preset turns it on (presets only turn things off).
+
+**Upscaling.** The history doesn't have to be the size of the picture rendered: it's the
+window's size, and with a render scale below 1, TAA also upscales (as FSR 2 and DLSS do). Each
+frame's samples land at different places between the window's pixels, because the jitter moves
+them by a fraction of a *rendered* pixel, so over the eight jitter phases a picture rendered at
+half the size samples every window pixel at some point. The resolve, for each window pixel:
+
+- *Where are this frame's samples?* The jitter shifted the picture, so the sample in rendered
+  pixel i shows the scene at `(i + 0.5) / render size - jitter` (in image coordinates). The
+  window pixel's centre, measured in rendered pixels so that sample i sits at i, is at
+  `p = uv * render size - 0.5 + jitter * render size`, and its nearest sample at `round(p)`.
+- *This frame's colour here* is the 3×3 samples around `p`, each weighted by
+  `exp(-2.29 d²)`, with d its distance from the pixel's centre *in window pixels* (a narrow
+  Gaussian, about the shape of a Blackman-Harris window). Measured in rendered pixels, the
+  kernel would be twice as wide at half size, each frame's colour a blur, and the history would
+  converge to the blur.
+- *How much it counts*: the blend's 10% is scaled by the closest sample's weight. A frame whose
+  samples all fell between this pixel and the next brings little: it would only blur. A frame
+  that landed one right on it counts fully. At full size, a sample is always within half a
+  pixel, and this changes little.
+- The clipping box, the nearest depth and the motion all come from the rendered pixels around
+  `p`: the motion vectors are in image coordinates, the same at any size.
+
+Textures need one more thing. The GPU picks a texture's mip from how fast its coordinates change
+from one *rendered* pixel to the next, so at half size every texture is read a mip blurrier
+than the window would need, and no number of frames can bring that detail back. The material
+textures (`material_texture` in `surface.glsl`) are read with a mip bias of
+`log2(render width / window width)`, -1 at half size: each sample reads the mip the window's
+pixels would, and TAA averages away the aliasing that would make on its own (`scene.ao.w`; the
+probe bake leaves it 0). On Sponza at half size, the difference to a full-size render (RMSE)
+drops by a third compared with a plain upscale: the bricks, the lion's head and the ivy come
+back. What it can't do: what a rendered pixel never saw stays soft, and things that move or
+appear (disocclusion) start at the rendered resolution and sharpen over a few frames.
 
 ## How screen-space reflections work
 
@@ -1571,7 +1608,9 @@ the window's size times the render scale, and every pass up to tone mapping work
 Only the final pass draws at the swapchain's size: it reads the LDR image with bilinear
 filtering at `gl_FragCoord / output size`, which scales the picture up. At 0.5, a quarter of
 the pixels are shaded; the picture is softer but keeps its framing. FXAA's neighbour offsets
-stay in LDR texels, so it still finds the edges of the small image.
+stay in LDR texels, so it still finds the edges of the small image. With TAA on, TAA does the
+upscaling instead (see "How temporal anti-aliasing works"), and auto exposure, bloom and tone
+mapping run at the window's size.
 
 **Presets** (`app.c`) trade other costs too:
 
@@ -1858,8 +1897,10 @@ vertex.
   farthest depths) so rays skip empty space in big steps, and normal maps' detail in the ray's
   direction
 - TAA: a sharpening pass after it; reusing its history to denoise SSAO
-  or take fewer fog steps; and upscaling with it (rendering smaller and resolving to the
-  screen's size, like FSR 2), which would make it worth having on phones
+  or take fewer fog steps; for upscaling, more jitter phases at lower render scales (8 cover a
+  half-size picture's 4 window pixels twice each, but not all of a third-size one's 9), a reactive mask
+  for particles and transparency (which have no motion vectors), and a preset using it on
+  phones once tried there
 - Lens effects on top of bloom: lens dirt, flares
 - Hot reload of what's computed once from a shader: the environment's maps and the BRDF
   table (their pipelines live only while they're baked); and of descriptor layouts and vertex

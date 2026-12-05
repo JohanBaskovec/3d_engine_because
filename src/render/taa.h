@@ -46,6 +46,16 @@
  * the other frame in flight's buffer. Both positions are projected with
  * this frame's jitter, which cancels out of the difference.
  *
+ * Upscaling: the history can be bigger than the picture rendered (with a
+ * render scale below 1, it's the screen's size). Each output pixel then
+ * works out this frame's colour from the samples around it, knowing where
+ * the jitter put each one, weighted by how close it landed, and takes in
+ * more of it where one landed close. Over the eight jitter phases, the
+ * samples fill in the output's pixels between them: a picture rendered at
+ * half the size gets most of the detail of a full one, where a plain
+ * upscale only blurs. Everything after (auto exposure, bloom, tone mapping)
+ * then runs at the output's size.
+ *
  * The history is read with a Catmull-Rom filter: bilinear filtering would
  * blur it a little more every frame. It runs on the HDR picture, before
  * auto exposure, bloom and tone mapping, which then read `resolved`; FXAA
@@ -58,8 +68,8 @@ typedef struct Taa {
     VkDescriptorPool pool;
     VkDescriptorSet sets[2]; /* sets[i] writes history[i], reads the other */
     Pipeline pipeline;
-    GpuImage history[2];     /* RGBA16F: last frame's result, and this frame's (GENERAL) */
-    GpuImage resolved;       /* RGBA16F: what post-processing reads */
+    GpuImage history[2];     /* RGBA16F: last frame's result, and this frame's (GENERAL), at the output size */
+    GpuImage resolved;       /* RGBA16F: what post-processing reads, at the output size */
     uint32_t parity;         /* which history this frame writes */
     bool history_valid;      /* false until a frame has been resolved since the images were made */
     bool has_previous;
@@ -70,11 +80,12 @@ typedef struct Taa {
 
 void taa_create(GpuContext* ctx, Taa* out);
 void taa_destroy(GpuContext* ctx, Taa* taa);
-/* (Re)creates the images at the render resolution and points the
- * descriptors at them, at the HDR target, at depth and at the motion
- * vectors. `nearest` and `linear` are clamp-to-edge samplers. */
-void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkImageView hdr_view, VkImageView depth_view,
-                VkImageView velocity_view, VkSampler nearest, VkSampler linear);
+/* (Re)creates the images at `output_extent` (the picture's, `extent`, or
+ * bigger: then it upscales) and points the descriptors at them, at the HDR
+ * target, at depth and at the motion vectors (all three of `extent`).
+ * `nearest` and `linear` are clamp-to-edge samplers. */
+void taa_resize(GpuContext* ctx, Taa* taa, VkExtent2D extent, VkExtent2D output_extent, VkImageView hdr_view,
+                VkImageView depth_view, VkImageView velocity_view, VkSampler nearest, VkSampler linear);
 void taa_destroy_targets(GpuContext* ctx, Taa* taa);
 
 /* This frame's projection: `view_proj` shifted by a fraction of a pixel of

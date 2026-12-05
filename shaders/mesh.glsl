@@ -309,7 +309,7 @@ vec3 transmitted_light(vec3 n, vec3 v, float roughness, float thickness) {
 #endif
 
 void main() {
-    vec4 base = texture(base_color_texture, material_uv(SLOT_BASE_COLOR, v_uv)) * material.base_color_factor * v_color;
+    vec4 base = material_texture(base_color_texture, SLOT_BASE_COLOR) * material.base_color_factor * v_color;
     if (base.a < material.alpha_cutoff) discard;
 #ifdef PROBE
     // The back of a one-sided surface: the probe is inside something. Alpha 0
@@ -325,7 +325,7 @@ void main() {
     if (!gl_FrontFacing) n = -n;
     vec3 ng = normalize(v_normal) * (gl_FrontFacing ? 1.0 : -1.0);
 
-    vec4 mr = texture(metallic_roughness_texture, material_uv(SLOT_METALLIC_ROUGHNESS, v_uv));
+    vec4 mr = material_texture(metallic_roughness_texture, SLOT_METALLIC_ROUGHNESS);
     float metallic = clamp(material.pbr.x * mr.b, 0.0, 1.0);
     // Very low roughness makes the sun's highlight a sub-pixel point; clamp a little.
     float roughness = clamp(material.pbr.y * mr.g, 0.04, 1.0);
@@ -346,7 +346,7 @@ void main() {
                       vec3(0.0), 1.0);
     float transmission = 0.0, thickness = 0.0, clearcoat_roughness = 0.0, sheen_roughness = 0.0;
     if (MATERIAL_EXTENSIONS && (material.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_TRANSMISSION)) != 0u) {
-        vec4 layers = texture(layers_texture, material_uv(SLOT_LAYERS, v_uv));
+        vec4 layers = material_texture(layers_texture, SLOT_LAYERS);
         m.clearcoat = material.clearcoat.x * layers.r;
         clearcoat_roughness = clamp(material.clearcoat.y * layers.g, 0.04, 1.0);
         transmission = material.transmission.x * layers.b;
@@ -360,7 +360,7 @@ void main() {
         m.clearcoat_fresnel = 0.04 + 0.96 * pow(1.0 - m.clearcoat_n_dot_v, 5.0);
     }
     if (m.sheen_on) {
-        vec4 sheen = texture(sheen_texture, material_uv(SLOT_SHEEN, v_uv));
+        vec4 sheen = material_texture(sheen_texture, SLOT_SHEEN);
         m.sheen_color = material.sheen.rgb * sheen.rgb;
         sheen_roughness = clamp(material.sheen.a * sheen.a, 0.07, 1.0);
         m.sheen_alpha = sheen_roughness * sheen_roughness;
@@ -406,7 +406,7 @@ void main() {
     }
 #endif
 
-    float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, material_uv(SLOT_OCCLUSION, v_uv)).r - 1.0);
+    float occlusion = 1.0 + material.pbr.w * (material_texture(occlusion_texture, SLOT_OCCLUSION).r - 1.0);
 #ifdef PROBE
     // --- Light from the previous round of probes (none in the first) -------
     // Only diffuse: reflections hardly change what reaches a probe.
@@ -476,7 +476,7 @@ void main() {
 
     // --- Emission ----------------------------------------------------------
     // (Seen through the coat, which reflects part of it back in.)
-    vec3 emission = texture(emissive_texture, material_uv(SLOT_EMISSIVE, v_uv)).rgb * material.emissive_factor.rgb;
+    vec3 emission = material_texture(emissive_texture, SLOT_EMISSIVE).rgb * material.emissive_factor.rgb;
     if (m.clearcoat_on) emission *= 1.0 - m.clearcoat * m.clearcoat_fresnel;
     color += emission;
 

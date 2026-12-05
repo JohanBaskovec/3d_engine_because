@@ -36,17 +36,17 @@ void main() {
 
     // The same material inputs as mesh.glsl's main (the base layer only:
     // clearcoat and sheen are left out).
-    vec4 base = texture(base_color_texture, material_uv(SLOT_BASE_COLOR, v_uv)) * material.base_color_factor * v_color;
+    vec4 base = material_texture(base_color_texture, SLOT_BASE_COLOR) * material.base_color_factor * v_color;
     vec3 n = shading_normal();
     if (!gl_FrontFacing) n = -n;
-    vec4 mr = texture(metallic_roughness_texture, material_uv(SLOT_METALLIC_ROUGHNESS, v_uv));
+    vec4 mr = material_texture(metallic_roughness_texture, SLOT_METALLIC_ROUGHNESS);
     float metallic = clamp(material.pbr.x * mr.b, 0.0, 1.0);
     float roughness = clamp(material.pbr.y * mr.g, 0.04, 1.0);
     vec3 v = normalize(scene.camera_position.xyz - v_world_position);
     float n_dot_v = clamp(abs(dot(n, v)), 1e-4, 1.0);
     vec3 f0 = mix(vec3(material.f0), base.rgb, metallic);
     vec2 brdf = texture(brdf_lut, vec2(n_dot_v, roughness)).rg;
-    float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, material_uv(SLOT_OCCLUSION, v_uv)).r - 1.0);
+    float occlusion = 1.0 + material.pbr.w * (material_texture(occlusion_texture, SLOT_OCCLUSION).r - 1.0);
     out_surface = vec4((f0 * brdf.x + brdf.y) * occlusion, roughness);
 
     // The environment map in the reflected direction, with the normal map's

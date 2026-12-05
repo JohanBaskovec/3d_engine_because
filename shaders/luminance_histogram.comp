@@ -40,7 +40,8 @@ void main() {
         // 0 at the centre, 1 in the corners.
         float r = length((vec2(p) + 0.5) / vec2(size) * 2.0 - 1.0) * 0.70710678;
         float falloff = 1.0 - r;
-        bool sky = texelFetch(depth_buffer, p, 0).r >= 1.0;
+        // (Depth is at the render resolution, the picture maybe bigger: TAA upscales.)
+        bool sky = texelFetch(depth_buffer, p * textureSize(depth_buffer, 0) / size, 0).r >= 1.0;
         atomicAdd(local_bins[bin + (sky ? 256u : 0u)], 1u + uint(7.0 * falloff * falloff + 0.5));
     }
     memoryBarrierShared();

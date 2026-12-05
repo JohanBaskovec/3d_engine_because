@@ -11,7 +11,7 @@ layout(location = 0) out vec4 out_normal; // view space, packed into 0..1
 
 void write_prepass() {
     // Same alpha test as mesh.frag, so both passes agree on what's there.
-    float alpha = texture(base_color_texture, material_uv(SLOT_BASE_COLOR, v_uv)).a * material.base_color_factor.a * v_color.a;
+    float alpha = material_texture(base_color_texture, SLOT_BASE_COLOR).a * material.base_color_factor.a * v_color.a;
     if (alpha < material.alpha_cutoff) discard;
 
     // The geometric normal: ambient occlusion comes from the shape of the

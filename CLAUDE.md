@@ -181,6 +181,12 @@ works, slowly: the demo runs at about 8 fps.
   the other frame in flight's buffer (guarded in `record_skinning` and `skinning_begin`). Check
   changes on the demo (moving cubes) and an animated model as well as a still Sponza; to see the
   vectors, write `abs(motion) * 200` as the colour in `taa.comp` (static things must be black).
+  With a render scale below 1 it upscales: its images and everything after it (postfx) are at
+  `r->post_extent`, the window's size, not `render_extent`, so a postfx shader that reads a
+  render-sized target (depth, SSAO) must scale its coordinates. Material textures are read
+  through `material_texture` (`surface.glsl`), which adds the upscaling's mip bias
+  (`scene.ao.w`, 0 otherwise). Check upscaling on Sponza with `--render-scale 0.5 --taa`
+  against a full-size render (RMSE and crops).
 - **SSR** (`ssr.c`, `ssr.comp`): off unless `--ssr` or R, and no preset turns it on, so pixel
   checks run without it. It runs after the lighting pass (and transmission) and before TAA;
   the steps after it read `ssr.result` instead of the HDR target. It replaces the environment

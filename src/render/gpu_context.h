@@ -39,6 +39,14 @@ typedef struct GpuContext {
     uint32_t pipelines_built;
     double pipeline_seconds;
     struct PipelineWorker* pipeline_worker; /* the thread making pipelines in the background (NULL until needed) */
+
+    /* Material textures (see texture_compress.h): the compressed format family
+     * in use (a TextureCompression; NONE keeps them RGBA8), the encoder
+     * (NULL until needed), and what the textures made so far take, against
+     * what they would as RGBA8. */
+    uint32_t texture_compression;
+    struct TextureEncoder* texture_encoder;
+    uint64_t texture_bytes, texture_bytes_rgba8;
 } GpuContext;
 
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);

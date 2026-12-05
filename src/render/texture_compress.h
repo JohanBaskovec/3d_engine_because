@@ -1,0 +1,71 @@
+#ifndef ENGINE_TEXTURE_COMPRESS_H
+#define ENGINE_TEXTURE_COMPRESS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "render/gpu_context.h"
+#include "render/texture.h"
+
+/*
+ * Block-compressed material textures, encoded on the GPU as they load.
+ *
+ * A model's textures are most of its memory, and reading them is much of
+ * what drawing it costs on a phone, whose GPU shares slow memory with the
+ * CPU. Block-compressed formats keep each 4x4 block of texels in 8 or 16
+ * bytes (RGBA8 takes 64) and are decoded by the texture units as they
+ * sample, for free: a quarter to an eighth of the memory, and of the reads.
+ *
+ * glTF files carry PNG and JPEG images, which the GPU can't sample, so the
+ * engine compresses them itself: each image is decoded, uploaded as RGBA8
+ * with its mip chain, and a compute shader (texture_encode.comp) encodes
+ * every block of every mip into a buffer, which is then copied into the
+ * compressed image. The RGBA8 copy goes away.
+ *
+ * Which formats depends on the GPU, as neither family is required by
+ * Vulkan: desktop GPUs decode BC ("S3TC"/"DXT"), phones ETC2 (and ASTC,
+ * which isn't used here). The device's features say which.
+ *
+ *   texture use               BC          ETC2
+ *   colour or data, opaque    BC1         ETC2 RGB8
+ *   colour or data, alpha     BC3         ETC2 RGBA8 (EAC alpha)
+ *   normal map                BC5         EAC RG11
+ *
+ * Normal maps keep only x and y: the third channel reads 0, and the shader
+ * rebuilds z = sqrt(1 - x^2 - y^2) (see surface.glsl). Two channels with
+ * their own endpoints keep much more of a normal map's detail than BC1 or
+ * ETC2, which share one line or one offset between the three channels.
+ */
+
+typedef enum TextureCompression {
+    TEXTURE_COMPRESSION_NONE,
+    TEXTURE_COMPRESSION_BC,
+    TEXTURE_COMPRESSION_ETC2,
+} TextureCompression;
+
+/* Matches the FORMAT_* constants of texture_encode.comp. */
+typedef enum TextureBlockFormat {
+    TEXTURE_BLOCK_BC1,
+    TEXTURE_BLOCK_BC3,
+    TEXTURE_BLOCK_BC5,
+    TEXTURE_BLOCK_ETC2_RGB,
+    TEXTURE_BLOCK_ETC2_RGBA,
+    TEXTURE_BLOCK_EAC_RG,
+    TEXTURE_BLOCK_FORMAT_COUNT,
+} TextureBlockFormat;
+
+/* The best family the device supports (and whose features are enabled). */
+TextureCompression texture_compression_supported(const VkPhysicalDeviceFeatures* features);
+const char* texture_compression_name(TextureCompression c);
+
+/* A material texture from RGBA8 pixels: compressed with ctx->texture_compression
+ * when the device takes the format, else RGBA8. Either way with a full mip
+ * chain, in SHADER_READ_ONLY_OPTIMAL. Returns whether it was compressed. */
+bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
+                            Texture* out);
+
+/* Frees the encoder's pipelines (made the first time a texture is
+ * compressed). Call before the pipeline cache closes. */
+void texture_encoder_destroy(GpuContext* ctx);
+
+#endif

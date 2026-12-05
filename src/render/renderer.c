@@ -8,6 +8,7 @@
 #include "core/array.h"
 #include "core/log.h"
 #include "render/render_pass.h"
+#include "render/texture_compress.h"
 
 _Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
 _Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
@@ -976,6 +977,7 @@ void renderer_shutdown(Renderer* r) {
         vkDestroyCommandPool(ctx->device, f->command_pool, NULL);
     }
     swapchain_destroy(&r->swapchain, ctx);
+    texture_encoder_destroy(ctx);
     pipeline_cache_close(ctx);
     gpu_context_shutdown(ctx);
 }

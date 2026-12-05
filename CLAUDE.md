@@ -151,6 +151,13 @@ works, slowly: the demo runs at about 8 fps.
   the point and spot lights' shadows) and composites at the end of the
   lighting pass, so anything that changes the depth buffer or the lighting pass's last draws
   should also be checked with `--fog 1.5` on Sponza (shafts with `--sun 1,0.7,0.1`).
+- **Texture compression** (`texture_compress.c`, `texture_encode.comp`): a loaded model's
+  textures are block-compressed by default (BC on desktop and lavapipe, ETC2 on phones), so
+  its pixels depend on the encoder. It is deterministic, so pixel checks still work; a change to
+  texture loading or the encoder should also be compared with `--no-texture-compression`,
+  which must match the old RGBA8 path exactly. lavapipe can't sample ETC2: to test that
+  encoder, dump its blocks and decode them on the CPU. Compressed normal maps read blue as 0 and
+  `surface.glsl` rebuilds z from x and y. The demo's procedural textures stay RGBA8.
 - **Light probes** (`probes.c`): on for loaded models on medium and high. They bake over a
   few dozen frames after a model loads, and the shading only switches to them once the bake
   is complete, so a screenshot taken before the log says "Light probes: N baked" shows the

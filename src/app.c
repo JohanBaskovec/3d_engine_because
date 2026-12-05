@@ -10,6 +10,7 @@
 #include "core/array.h"
 #include "core/log.h"
 #include "render/gltf_loader.h"
+#include "render/texture_compress.h"
 
 AppOptions app_default_options(void) {
     return (AppOptions){
@@ -606,6 +607,9 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     const AppOptions* opts = &app->opts;
     Renderer* renderer = &app->renderer;
     renderer_init(renderer, window, opts->validation);
+    if (opts->no_texture_compression) renderer->ctx.texture_compression = TEXTURE_COMPRESSION_NONE;
+    LOG_INFO("Texture compression: %s",
+             texture_compression_name((TextureCompression)renderer->ctx.texture_compression));
     /* renderer_init's procedural sky has its sun there (see scene_load). */
     app->sky_sun = vec3(0.4f, 1.0f, 0.6f);
 

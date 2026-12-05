@@ -6,6 +6,7 @@
 #include "core/file.h"
 #include "core/log.h"
 #include "math/vmath.h"
+#include "render/texture_compress.h"
 #include "stb/stb_image.h"
 
 static uint32_t full_mip_count(uint32_t width, uint32_t height) {
@@ -106,7 +107,7 @@ void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, u
                    out);
 }
 
-bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, bool srgb, Texture* out) {
+bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, TextureUse use, Texture* out) {
     int w = 0, h = 0, channels = 0;
     stbi_uc* pixels = stbi_load_from_memory(data, (int)size, &w, &h, &channels, STBI_rgb_alpha);
     if (!pixels) {
@@ -119,19 +120,19 @@ bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, bo
         stbi_image_free(pixels);
         return false;
     }
-    texture_create_rgba8(ctx, pixels, (uint32_t)w, (uint32_t)h, srgb, out);
+    texture_create_for_use(ctx, pixels, (uint32_t)w, (uint32_t)h, use, out);
     stbi_image_free(pixels);
     return true;
 }
 
-bool texture_load_from_file(GpuContext* ctx, const char* path, bool srgb, Texture* out) {
+bool texture_load_from_file(GpuContext* ctx, const char* path, TextureUse use, Texture* out) {
     size_t size = 0;
     void* data = file_read_all(path, &size);
     if (!data) {
         LOG_WARN("Could not read image '%s'", path);
         return false;
     }
-    bool ok = texture_load_from_memory(ctx, data, size, srgb, out);
+    bool ok = texture_load_from_memory(ctx, data, size, use, out);
     if (!ok) LOG_WARN("  (while loading '%s')", path);
     free(data);
     return ok;

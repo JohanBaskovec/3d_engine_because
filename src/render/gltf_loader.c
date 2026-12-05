@@ -12,13 +12,14 @@
 #include "core/log.h"
 #include "render/geometry.h"
 #include "render/renderer.h"
+#include "render/texture_compress.h"
 #include "stb/stb_image.h"
 
 /* A texture packed from channels of others (see pack_textures). */
 typedef struct PackKey {
     int32_t image[4];   /* per channel: the cgltf image it comes from, or -1 */
     int32_t channel[4]; /* and which of its channels */
-    bool srgb;
+    TextureUse use;
 } PackKey;
 
 typedef struct PackedTexture {
@@ -32,9 +33,11 @@ typedef struct LoadContext {
     cgltf_data* data;
     ModelBuilder builder;
     /* cgltf image index -> builder texture index (-1 = not loaded / failed),
-     * separately for sRGB [1] and linear [0] use of the same image. */
-    int32_t* image_textures[2];
-    bool* image_attempted[2];
+     * separately per TextureUse: the same image used as colour (sRGB) and as
+     * data (linear), or as data and as a normal map (compressed
+     * differently), is loaded once for each. */
+    int32_t* image_textures[TEXTURE_USE_COUNT];
+    bool* image_attempted[TEXTURE_USE_COUNT];
     uint32_t* mesh_first_prim;  /* cgltf mesh index -> first builder primitive */
     uint32_t* mesh_prim_count;
 
@@ -111,11 +114,11 @@ static const void* image_bytes(LoadContext* lc, const cgltf_image* image, size_t
     return *owned;
 }
 
-static bool load_image(LoadContext* lc, const cgltf_image* image, bool srgb, Texture* out) {
+static bool load_image(LoadContext* lc, const cgltf_image* image, TextureUse use, Texture* out) {
     size_t size = 0;
     void* owned = NULL;
     const void* bytes = image_bytes(lc, image, &size, &owned);
-    bool ok = bytes && texture_load_from_memory(&lc->r->ctx, bytes, size, srgb, out);
+    bool ok = bytes && texture_load_from_memory(&lc->r->ctx, bytes, size, use, out);
     free(owned);
     return ok;
 }
@@ -128,9 +131,6 @@ static VkSamplerAddressMode to_vk_wrap(cgltf_wrap_mode mode) {
     }
 }
 
-/* Resolves a glTF texture reference into a MaterialTexture, loading the image
- * on first use. Colour textures must be sRGB, data textures linear; the same
- * image used both ways is loaded twice. */
 /* KHR_texture_transform: texture coordinates are scaled, then rotated, then
  * moved, uv' = T * R * S * (u, v, 1), as one 2x3 matrix. (The rotation is
  * clockwise in the image, which has v pointing down.) */
@@ -175,17 +175,21 @@ static MaterialTexture view_sampling(const cgltf_texture_view* view) {
     return mt;
 }
 
-static MaterialTexture texture_for_view(LoadContext* lc, const cgltf_texture_view* view, bool srgb) {
+/* Resolves a glTF texture reference into a MaterialTexture, loading the image
+ * on first use. Colour textures must be sRGB, data textures linear, and
+ * normal maps are compressed their own way; an image used two ways is
+ * loaded twice. */
+static MaterialTexture texture_for_view(LoadContext* lc, const cgltf_texture_view* view, TextureUse use) {
     if (!view_image(view)) return material_texture_none();
     const cgltf_texture* tex = view->texture;
     MaterialTexture mt = view_sampling(view);
 
     cgltf_size image_index = cgltf_image_index(lc->data, tex->image);
-    int space = srgb ? 1 : 0;
+    int space = (int)use;
     if (!lc->image_attempted[space][image_index]) {
         lc->image_attempted[space][image_index] = true;
         Texture texture;
-        if (load_image(lc, tex->image, srgb, &texture)) {
+        if (load_image(lc, tex->image, use, &texture)) {
             lc->image_textures[space][image_index] = (int32_t)model_builder_add_texture(&lc->builder, texture);
         } else {
             LOG_WARN("Could not load image %zu ('%s')", (size_t)image_index,
@@ -223,7 +227,7 @@ static float sample_channel(const stbi_uc* pixels, int w, int h, float u, float 
  * to the largest one's size, and their channels copied across. The result
  * is sampled like the first source (wrap modes, texture transform): sources
  * sampled differently can't share a texture, and lose their own sampling. */
-static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4], bool srgb) {
+static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4], TextureUse use) {
     const cgltf_image* images[4];
     const cgltf_texture_view* first = NULL;
     for (int c = 0; c < 4; ++c) {
@@ -242,7 +246,7 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
     }
 
     /* Materials often share these: pack each combination once. */
-    PackKey key = {.srgb = srgb};
+    PackKey key = {.use = use};
     for (int c = 0; c < 4; ++c) {
         key.image[c] = images[c] ? (int32_t)cgltf_image_index(lc->data, images[c]) : -1;
         key.channel[c] = images[c] ? sources[c].channel : 0;
@@ -303,7 +307,7 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
             }
         }
         Texture texture;
-        texture_create_rgba8(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, srgb, &texture);
+        texture_create_for_use(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, use, &texture);
         index = (int32_t)model_builder_add_texture(&lc->builder, texture);
         free(out);
     }
@@ -340,8 +344,8 @@ static void load_materials(LoadContext* lc) {
             desc.base_color_factor = vec4(f[0], f[1], f[2], f[3]);
             desc.metallic_factor = pbr->metallic_factor;
             desc.roughness_factor = pbr->roughness_factor;
-            tex[MATERIAL_TEXTURE_BASE_COLOR] = texture_for_view(lc, &pbr->base_color_texture, true);
-            tex[MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = texture_for_view(lc, &pbr->metallic_roughness_texture, false);
+            tex[MATERIAL_TEXTURE_BASE_COLOR] = texture_for_view(lc, &pbr->base_color_texture, TEXTURE_USE_COLOR);
+            tex[MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = texture_for_view(lc, &pbr->metallic_roughness_texture, TEXTURE_USE_DATA);
         } else if (m->has_pbr_specular_glossiness) {
             /* Older workflow: approximate it as a non-metal whose roughness
              * comes from glossiness. (The specular-glossiness texture is ignored.) */
@@ -350,14 +354,14 @@ static void load_materials(LoadContext* lc) {
             desc.base_color_factor = vec4(f[0], f[1], f[2], f[3]);
             desc.metallic_factor = 0.0f;
             desc.roughness_factor = 1.0f - sg->glossiness_factor;
-            tex[MATERIAL_TEXTURE_BASE_COLOR] = texture_for_view(lc, &sg->diffuse_texture, true);
+            tex[MATERIAL_TEXTURE_BASE_COLOR] = texture_for_view(lc, &sg->diffuse_texture, TEXTURE_USE_COLOR);
         }
 
-        tex[MATERIAL_TEXTURE_NORMAL] = texture_for_view(lc, &m->normal_texture, false);
+        tex[MATERIAL_TEXTURE_NORMAL] = texture_for_view(lc, &m->normal_texture, TEXTURE_USE_NORMAL);
         desc.normal_scale = m->normal_texture.scale;
-        tex[MATERIAL_TEXTURE_OCCLUSION] = texture_for_view(lc, &m->occlusion_texture, false);
+        tex[MATERIAL_TEXTURE_OCCLUSION] = texture_for_view(lc, &m->occlusion_texture, TEXTURE_USE_DATA);
         desc.occlusion_strength = m->occlusion_texture.scale; /* cgltf stores strength in `scale` */
-        tex[MATERIAL_TEXTURE_EMISSIVE] = texture_for_view(lc, &m->emissive_texture, true);
+        tex[MATERIAL_TEXTURE_EMISSIVE] = texture_for_view(lc, &m->emissive_texture, TEXTURE_USE_COLOR);
         float emissive_strength = m->has_emissive_strength ? m->emissive_strength.emissive_strength : 1.0f;
         desc.emissive_factor = vec3_scale(vec3(m->emissive_factor[0], m->emissive_factor[1], m->emissive_factor[2]),
                                           emissive_strength);
@@ -384,7 +388,7 @@ static void load_materials(LoadContext* lc) {
                                          {&m->sheen.sheen_color_texture, 1},
                                          {&m->sheen.sheen_color_texture, 2},
                                          {&m->sheen.sheen_roughness_texture, 3}};
-            tex[MATERIAL_TEXTURE_SHEEN] = pack_textures(lc, sheen, true);
+            tex[MATERIAL_TEXTURE_SHEEN] = pack_textures(lc, sheen, TEXTURE_USE_COLOR);
         }
         if (m->has_transmission) desc.transmission = m->transmission.transmission_factor;
         if (m->has_volume) {
@@ -401,7 +405,7 @@ static void load_materials(LoadContext* lc) {
                 {m->has_transmission ? &m->transmission.transmission_texture : NULL, 0},
                 {m->has_volume && m->has_transmission ? &m->volume.thickness_texture : NULL, 1},
             };
-            tex[MATERIAL_TEXTURE_LAYERS] = pack_textures(lc, layers, false);
+            tex[MATERIAL_TEXTURE_LAYERS] = pack_textures(lc, layers, TEXTURE_USE_DATA);
         }
 
         switch (m->alpha_mode) {
@@ -936,9 +940,10 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
     }
 
     LoadContext lc = {.r = r, .path = path, .data = data};
+    uint64_t texture_bytes = r->ctx.texture_bytes, texture_bytes_rgba8 = r->ctx.texture_bytes_rgba8;
     model_builder_init(&lc.builder);
     lc.builder.keep_geometry = keep_geometry;
-    for (int space = 0; space < 2; ++space) {
+    for (int space = 0; space < TEXTURE_USE_COUNT; ++space) {
         lc.image_textures[space] = malloc(sizeof(int32_t) * (data->images_count + 1));
         lc.image_attempted[space] = calloc(data->images_count + 1, sizeof(bool));
         if (!lc.image_textures[space] || !lc.image_attempted[space]) FATAL("Out of memory");
@@ -975,6 +980,13 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
                  "(%.2f s)",
                  path, out->draw_count, out->primitive_count, out->material_count, out->texture_count, vertices,
                  triangles, window_time() - start);
+        if (out->texture_count) {
+            const double mib = 1.0 / (1024.0 * 1024.0);
+            LOG_INFO("  Textures: %.1f MiB, compression %s (%.1f MiB as RGBA8)",
+                     (double)(r->ctx.texture_bytes - texture_bytes) * mib,
+                     texture_compression_name((TextureCompression)r->ctx.texture_compression),
+                     (double)(r->ctx.texture_bytes_rgba8 - texture_bytes_rgba8) * mib);
+        }
         if (out->light_count) {
             uint32_t counts[3] = {0};
             for (uint32_t i = 0; i < out->light_count; ++i) ++counts[out->lights[i].light.type];
@@ -993,7 +1005,7 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
     }
 
     model_builder_free(&lc.builder, &r->ctx);
-    for (int space = 0; space < 2; ++space) {
+    for (int space = 0; space < TEXTURE_USE_COUNT; ++space) {
         free(lc.image_textures[space]);
         free(lc.image_attempted[space]);
     }

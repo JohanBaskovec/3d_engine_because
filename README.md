@@ -66,6 +66,8 @@ Current state:
   run (on a phone, most of the start-up time) is reused by the next
 - Shader variants compiled on a worker thread: a variant's first use doesn't stall a frame,
   its draws use the full shader (the same picture) until it's ready
+- Block-compressed textures, encoded on the GPU as a model loads: BC1/BC3/BC5 on desktop GPUs,
+  ETC2/EAC on phones, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363)
 - Shader variants: the mesh shader is specialized per draw (Vulkan specialization constants),
   so surfaces that don't use the material extensions, light probes or light shadows run a
   smaller shader, which phone GPUs shade faster
@@ -195,6 +197,7 @@ ctest --test-dir build
 | `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
 | `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
+| `--no-texture-compression` | Keep a model's textures RGBA8 instead of block-compressing them as they load |
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
@@ -411,6 +414,7 @@ src/render/
   pipeline          Pipeline builder (cull mode / front face variants), hot reload, the pipeline cache
   render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
+  texture_compress  Block compression of material textures as they load (BC or ETC2, in compute)
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
@@ -458,7 +462,8 @@ Everything the renderer draws is a `Model`:
   pipeline is built four times (single- or double-sided, normal or mirrored winding) and every
   draw picks its variant: double-sided materials turn culling off, and transforms with a negative
   scale, which mirror the geometry and so reverse its winding on screen, swap the front face.
-- **Textures** owned by the model.
+- **Textures** owned by the model, block-compressed as they load (see "How compressed textures
+  work").
 
 Models are put together on the CPU with a `ModelBuilder` (`add_texture`, `add_material`,
 `add_primitive`, `add_draw`), then uploaded in one go with `model_builder_finish`. The glTF
@@ -474,6 +479,63 @@ it has the classic limit: it sorts whole primitives, so two that cross each othe
 concave transparent mesh seen through itself) can't be put in the right order. So by default
 blended primitives go through weighted blended order-independent transparency instead (see
 "How transparency works"); `--no-oit` and the low preset go back to sorting.
+
+## How compressed textures work
+
+A model's textures are most of its memory: Sponza's take 363 MiB as RGBA8 with their mips.
+Reading them is also much of what drawing costs on a phone, whose GPU shares slow memory with
+the CPU. *Block-compressed* formats store each 4×4 block of texels in 8 or 16 bytes instead of
+64, and the texture units decode them as they sample, at no cost: a quarter to an eighth of the
+memory, and of the memory traffic.
+
+They are lossy, and all work alike: a block keeps a few colours, and each texel a small index
+that picks one of them or a mix. Vulkan doesn't require any of them; desktop GPUs decode BC
+("S3TC", "DXT"), phones ETC2 (and ASTC, not used here). The device's features say which, and
+`texture_compress.c` picks per texture:
+
+| Texture                          | BC (desktop) | ETC2 (phones)      |
+|----------------------------------|--------------|--------------------|
+| colour or data, opaque           | BC1, 8 bytes | ETC2 RGB8, 8 bytes |
+| colour or data, with alpha       | BC3, 16      | ETC2 RGBA8, 16     |
+| normal map                       | BC5, 16      | EAC RG11, 16       |
+
+- **BC1** keeps two 5:6:5 colours and gives each texel one of four points on the line between
+  them. The encoder (`texture_encode.comp`) takes the line along the colours' main axis (the
+  covariance matrix's largest eigenvector, by power iteration), between the extremes pulled in
+  a little, then refits the two ends once by least squares, given which point each texel took.
+- **BC4** does the same for one channel with eight steps; BC3 adds it for alpha, and BC5 is
+  two of them, red and green.
+- **ETC2** (in the modes it shares with ETC1) cuts the block in two halves, 2×4 or 4×2, each
+  with a base colour; every texel adds one of four brightness offsets from one of eight
+  tables, the same to red, green and blue. The encoder tries both cuts, both ways of storing the
+  bases (4 bits each, or 5 bits and a 3-bit difference) and every table, and keeps the best.
+  ETC2 adds three more modes for blocks this fits badly (two colours of very different hue),
+  which the encoder doesn't use: on such blocks, such as the alpha test's yellow and blue
+  stripes, it loses more.
+- **EAC** stores one channel as an 8-bit base, a multiplier and one of sixteen tables of eight
+  offsets; every combination near the block's range is tried. ETC2 RGBA8 uses it for alpha,
+  and EAC RG11 twice, for a normal map's x and y, at 11 bits.
+
+**Normal maps** keep x and y only: two channels with their own endpoints keep much more of the
+fine detail than three sharing one line or one offset. Blue then reads 0, and `surface.glsl`
+rebuilds z = √(1 − x² − y²), as the normal has unit length; a stored blue is never 0 (z ≥ 0
+stores 0.5 or more), so RGBA8 normal maps keep their own z.
+
+**Encoding on the GPU, at load**: glTF files carry PNG and JPEG, which a GPU can't sample, so
+the engine compresses them itself. Each image is decoded by stb_image, uploaded as RGBA8 with
+its mip chain (blits, as before), and a compute dispatch per mip encodes one block per
+invocation into a buffer, which is copied into the compressed image; then the RGBA8 copy goes.
+A source in sRGB is read back linear, so the shader encodes it to sRGB again: compressed sRGB
+formats hold sRGB values, decoded after filtering. Edge blocks of a mip that isn't a multiple of
+4 repeat its last texels. The demo's procedural textures stay RGBA8.
+
+The encoder's quality, measured by decoding its blocks (with an independent BC decoder; for
+ETC2 with one written from the format's specification), against the source: BC1 37–49 dB on
+DamagedHelmet's maps, BC5 normals 51–53 dB, ETC2 colour 35–39 dB, EAC normals 47 dB. In the
+rendered pictures the difference is hard to see (RMSE under 0.6% on the test scenes). The log
+says what a model's textures take, and what they would as RGBA8. On lavapipe the encoding runs
+on the CPU and Sponza takes 5 s to load instead of 2.5; a GPU encodes it in a fraction of a
+second. `--no-texture-compression` keeps RGBA8, for comparison.
 
 ## Conventions
 
@@ -1933,6 +1995,10 @@ Not supported yet: texture coordinate and colour morph targets, and more than fo
 vertex.
 
 ## Ideas for next steps
+
+- Compressed textures: ETC2's T, H and planar modes, ASTC (better than both at the same size,
+  on most phones), BC7 on desktop; and keeping the encoded textures on disk next to the
+  pipeline cache, so a model loads them as they are the next time
 
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed

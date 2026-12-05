@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "core/log.h"
+#include "render/texture_compress.h"
 
 #define VALIDATION_LAYER "VK_LAYER_KHRONOS_validation"
 #define MAX_INSTANCE_EXTENSIONS 16
@@ -260,9 +261,19 @@ static void create_device(GpuContext* ctx, const DeviceCandidate* candidate) {
     for (size_t i = 0; i < DEVICE_EXTENSION_COUNT; ++i) extensions[extension_count++] = k_device_extensions[i];
     if (candidate->has_portability_subset) extensions[extension_count++] = "VK_KHR_portability_subset";
 
-    /* Everything else we use is core Vulkan 1.1 with no optional features. */
-    VkPhysicalDeviceFeatures features = {.samplerAnisotropy = supported.samplerAnisotropy};
+    /* Everything else we use is core Vulkan 1.1 with no optional features,
+     * except one family of compressed texture formats if there is one (see
+     * texture_compress.h): BC on desktop GPUs, else ETC2 (phones). Neither
+     * is required: textures stay RGBA8 without. */
+    VkPhysicalDeviceFeatures compression = {0};
+    TextureCompression compression_kind = texture_compression_supported(&supported);
+    if (compression_kind == TEXTURE_COMPRESSION_BC) compression.textureCompressionBC = VK_TRUE;
+    if (compression_kind == TEXTURE_COMPRESSION_ETC2) compression.textureCompressionETC2 = VK_TRUE;
+    VkPhysicalDeviceFeatures features = {.samplerAnisotropy = supported.samplerAnisotropy,
+                                         .textureCompressionBC = compression.textureCompressionBC,
+                                         .textureCompressionETC2 = compression.textureCompressionETC2};
     ctx->max_anisotropy = supported.samplerAnisotropy ? ctx->properties.limits.maxSamplerAnisotropy : 0.0f;
+    ctx->texture_compression = (uint32_t)compression_kind;
 
     VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

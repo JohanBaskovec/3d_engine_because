@@ -87,6 +87,7 @@ set(ENGINE_SOURCES
     src/render/pipeline.c
     src/render/render_pass.c
     src/render/texture.c
+    src/render/texture_compress.c
     src/render/model.c
     src/render/geometry.c
     src/render/gltf_loader.c

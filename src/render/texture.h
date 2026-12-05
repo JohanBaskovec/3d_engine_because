@@ -5,6 +5,15 @@
 
 #include "render/gpu_resources.h"
 
+/* What a material texture is for: picks sRGB or not, and the compressed
+ * format (see texture_compress.h). */
+typedef enum TextureUse {
+    TEXTURE_USE_COLOR,  /* sRGB: base colour, emissive, sheen colour */
+    TEXTURE_USE_DATA,   /* linear: metallic-roughness, occlusion, the packed layers */
+    TEXTURE_USE_NORMAL, /* linear, two channels are enough */
+    TEXTURE_USE_COUNT,
+} TextureUse;
+
 typedef struct Texture {
     GpuImage image; /* in SHADER_READ_ONLY_OPTIMAL layout, with a full mip chain */
 } Texture;
@@ -25,9 +34,10 @@ bool texture_format_can_mipmap(GpuContext* ctx, VkFormat format);
  * (normal maps, roughness, ...) must not be, or the GPU will "decode" them. */
 void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, bool srgb,
                           Texture* out);
-/* Decodes PNG / JPEG / TGA / BMP data. Returns false (and logs) on failure. */
-bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, bool srgb, Texture* out);
-bool texture_load_from_file(GpuContext* ctx, const char* path, bool srgb, Texture* out);
+/* Decodes PNG / JPEG / TGA / BMP data into a material texture, compressed
+ * if it's on (texture_create_for_use). Returns false (and logs) on failure. */
+bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, TextureUse use, Texture* out);
+bool texture_load_from_file(GpuContext* ctx, const char* path, TextureUse use, Texture* out);
 void texture_destroy(GpuContext* ctx, Texture* tex);
 
 /* Procedural textures. Colours are 0xAABBGGRR (little-endian RGBA8). */

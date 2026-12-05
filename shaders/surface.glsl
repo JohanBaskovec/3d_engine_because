@@ -29,7 +29,12 @@ vec3 shading_normal() {
     t = normalize(t);
     vec3 b = cross(ng, t) * (v_tangent.w < 0.0 ? -1.0 : 1.0);
 
-    vec3 tn = material_texture(normal_texture, SLOT_NORMAL).xyz * 2.0 - 1.0;
+    vec3 stored = material_texture(normal_texture, SLOT_NORMAL).xyz;
+    vec3 tn = stored * 2.0 - 1.0;
+    // A compressed normal map keeps only x and y, and its blue reads 0 (see
+    // texture_compress.h): the normal has unit length, so z follows. An RGBA8
+    // one has blue at 0.5 or more (z >= 0), so it keeps its own z.
+    if (stored.z == 0.0) tn.z = sqrt(max(1.0 - dot(tn.xy, tn.xy), 0.0));
     tn.xy *= material.pbr.z;
     return normalize(mat3(t, b, ng) * tn);
 }

@@ -81,10 +81,21 @@ void fog_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Fog* ou
     out->set = sets[0];
     out->composite_set = sets[1];
 
-    /* Set 0 is the per-frame scene data: camera, sun, shadow maps, lights. */
+    /* Set 0 is the per-frame scene data: camera, sun, shadow maps, lights.
+     * Both shaders get the march's scale as a push constant. */
     VkDescriptorSetLayout layouts[2] = {scene_set_layout, out->set_layout};
-    pipeline_create_compute(ctx, SHADER_DIR "/fog.comp.spv", layouts, 2, 0, &out->march_pipeline);
-    pipeline_create_compute(ctx, SHADER_DIR "/fog_upsample.comp.spv", layouts, 2, 0, &out->upsample_pipeline);
+    for (uint32_t shadows = 0; shadows < 2; ++shadows) {
+        /* Specialization constant 0 of volume_light.glsl: whether to look up
+         * the lights' shadow maps. Off, their code is compiled out. */
+        VkBool32 value = shadows ? VK_TRUE : VK_FALSE;
+        VkSpecializationMapEntry entry = {.constantID = 0, .offset = 0, .size = sizeof(VkBool32)};
+        VkSpecializationInfo specialization = {
+            .mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(value), .pData = &value};
+        pipeline_create_compute_specialized(ctx, SHADER_DIR "/fog.comp.spv", layouts, 2, sizeof(int32_t),
+                                            &specialization, &out->march_pipeline[shadows]);
+    }
+    pipeline_create_compute(ctx, SHADER_DIR "/fog_upsample.comp.spv", layouts, 2, sizeof(int32_t),
+                            &out->upsample_pipeline);
 }
 
 static void destroy_images(GpuContext* ctx, Fog* fog) {
@@ -95,7 +106,8 @@ static void destroy_images(GpuContext* ctx, Fog* fog) {
 
 void fog_destroy(GpuContext* ctx, Fog* fog) {
     destroy_images(ctx, fog);
-    pipeline_destroy(ctx, &fog->march_pipeline);
+    pipeline_destroy(ctx, &fog->march_pipeline[0]);
+    pipeline_destroy(ctx, &fog->march_pipeline[1]);
     pipeline_destroy(ctx, &fog->upsample_pipeline);
     vkDestroyDescriptorPool(ctx->device, fog->pool, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, fog->composite_set_layout, NULL);
@@ -120,12 +132,14 @@ void fog_create_pipelines(GpuContext* ctx, Fog* fog, VkRenderPass lighting_pass)
 
 void fog_destroy_pipelines(GpuContext* ctx, Fog* fog) { pipeline_destroy(ctx, &fog->composite_pipeline); }
 
-void fog_resize(GpuContext* ctx, Fog* fog, VkExtent2D extent, VkImageView depth_view, VkSampler sampler) {
+void fog_resize(GpuContext* ctx, Fog* fog, VkExtent2D extent, uint32_t scale, VkImageView depth_view,
+                VkSampler sampler) {
     destroy_images(ctx, fog);
-    VkExtent2D half = {(extent.width + 1) / 2, (extent.height + 1) / 2};
+    fog->scale = scale;
+    VkExtent2D small = {(extent.width + scale - 1) / scale, (extent.height + scale - 1) / scale};
     VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    gpu_image_create(ctx, half, 1, RAW_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &fog->raw);
-    gpu_image_create(ctx, half, 1, DISTANCE_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &fog->distance);
+    gpu_image_create(ctx, small, 1, RAW_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &fog->raw);
+    gpu_image_create(ctx, small, 1, DISTANCE_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &fog->distance);
     gpu_image_create(ctx, extent, 1, RESULT_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &fog->result);
 
     VkDescriptorImageInfo infos[FOG_BINDING_COUNT] = {
@@ -164,33 +178,35 @@ void fog_resize(GpuContext* ctx, Fog* fog, VkExtent2D extent, VkImageView depth_
 }
 
 static void dispatch(VkCommandBuffer cmd, const Pipeline* pipeline, VkDescriptorSet scene_set, VkDescriptorSet set,
-                     VkExtent2D extent) {
+                     VkExtent2D extent, int32_t scale) {
     VkDescriptorSet sets[2] = {scene_set, set};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->handle);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 2, sets, 0, NULL);
+    vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scale), &scale);
     vkCmdDispatch(cmd, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
 }
 
-void fog_record(Fog* fog, VkCommandBuffer cmd, VkDescriptorSet scene_set) {
+void fog_record(Fog* fog, VkCommandBuffer cmd, VkDescriptorSet scene_set, bool light_shadows) {
     /* The images are shared by the frames in flight: wait for the previous
      * frame's reads (the upsample's, the composite's) before overwriting. */
-    const GpuImage* half[2] = {&fog->raw, &fog->distance};
+    const GpuImage* small[2] = {&fog->raw, &fog->distance};
     for (uint32_t i = 0; i < 2; ++i) {
-        gpu_image_barrier(cmd, half[i], 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+        gpu_image_barrier(cmd, small[i], 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                           VK_IMAGE_LAYOUT_GENERAL);
     }
-    dispatch(cmd, &fog->march_pipeline, scene_set, fog->set, fog->raw.extent);
+    dispatch(cmd, &fog->march_pipeline[light_shadows ? 1 : 0], scene_set, fog->set, fog->raw.extent,
+             (int32_t)fog->scale);
 
     for (uint32_t i = 0; i < 2; ++i) {
-        gpu_image_barrier(cmd, half[i], 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+        gpu_image_barrier(cmd, small[i], 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_GENERAL);
     }
     gpu_image_barrier(cmd, &fog->result, 0, 1, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_GENERAL);
-    dispatch(cmd, &fog->upsample_pipeline, scene_set, fog->set, fog->result.extent);
+    dispatch(cmd, &fog->upsample_pipeline, scene_set, fog->set, fog->result.extent, (int32_t)fog->scale);
 
     gpu_image_barrier(cmd, &fog->result, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,

@@ -37,11 +37,14 @@ AppOptions app_default_options(void) {
  * none of the screen-space extras, light shadows or OIT's extra targets.
  * High is everything at full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0, 0, 0.5f},
-    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2,
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0, FOG_DEFAULT_SCALE, false, 0, 0.5f},
+    /* Medium's fog marches one texel per 4x4 pixels (high: per 2x2), with
+     * half the steps, and lets point and spot lights through everywhere: at
+     * each step only the sun's shadow map is read, not one map per light. */
+    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2, 4, false,
                         PROBE_DEFAULT_BATCH / 4, 1.0f},
     [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true,
-                      FOG_DEFAULT_STEPS, PROBE_DEFAULT_BATCH, 1.0f},
+                      FOG_DEFAULT_STEPS, FOG_DEFAULT_SCALE, true, PROBE_DEFAULT_BATCH, 1.0f},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -67,6 +70,8 @@ static void apply_quality(App* app, Quality quality) {
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
     renderer->use_oit = preset->oit && !app->opts.no_oit;
     renderer->fog_steps = preset->fog_steps;
+    renderer_set_fog_scale(renderer, preset->fog_scale);
+    renderer->fog_light_shadows = preset->fog_light_shadows;
     renderer->probes.batch = app->probes ? preset->probe_batch : 0;
     renderer->particle_density = preset->particles;
 }

@@ -145,9 +145,10 @@ typedef enum GpuTimer {
     GPU_TIMER_PROBES,   /* baking light probes (only while they bake) */
     GPU_TIMER_PREPASS,  /* depth and normals */
     GPU_TIMER_SSAO,     /* ambient occlusion */
-    GPU_TIMER_PARTICLES, /* moving and lighting the particles (drawing them is part of lighting) */
+    GPU_TIMER_PARTICLES, /* moving and lighting the particles (drawing them is in oit, or lighting without OIT) */
     GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
-    GPU_TIMER_LIGHTING, /* the lit scene and the sky */
+    GPU_TIMER_OIT,      /* transparency's accumulation: blended primitives and particles (only with OIT) */
+    GPU_TIMER_LIGHTING, /* the lit scene and the sky, and transparency's composite (or, without OIT, all of it) */
     GPU_TIMER_TAA,      /* temporal anti-aliasing's resolve */
     GPU_TIMER_EXPOSURE, /* auto exposure: luminance histogram and adaptation */
     GPU_TIMER_BLOOM,
@@ -176,6 +177,17 @@ typedef struct FrameData {
     bool timestamps_written; /* its last submission wrote them */
 } FrameData;
 
+/* Variants of the mesh shader (its specialization constants: see
+ * material.glsl and mesh.glsl). Each bit keeps a feature's code in the
+ * shader; a draw uses the variant with only what it needs, so plain
+ * materials in a frame without probes or light shadows run a much smaller
+ * shader. */
+#define MESH_VARIANT_EXTENSIONS 1u    /* the material extensions (Material.extensions) */
+#define MESH_VARIANT_PROBES 2u        /* light probes are in use this frame */
+#define MESH_VARIANT_LIGHT_SHADOWS 4u /* a point or spot light has a shadow this frame */
+#define MESH_VARIANTS 8
+#define MESH_VARIANT_ALL (MESH_VARIANTS - 1)
+
 /* Samplers are cached per (wrap_u, wrap_v) pair. The first three
  * VkSamplerAddressMode values (repeat, mirrored repeat, clamp to edge) are 0..2. */
 #define SAMPLER_WRAP_MODES 3
@@ -194,9 +206,12 @@ typedef struct Renderer {
     VkDescriptorSetLayout scene_set_layout;    /* set 0: per frame */
     VkDescriptorSetLayout material_set_layout; /* set 1: per material */
     VkDescriptorPool descriptor_pool;
-    Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
-    Pipeline blend_pipeline;  /* alpha-blended materials, sorted and blended in the lighting pass */
-    Pipeline oit_pipeline;    /* alpha-blended materials, into the OIT targets instead */
+    /* The mesh shader's variants, indexed by MESH_VARIANT_* bits: each is
+     * made the first time a draw needs it (mesh_pipeline). */
+    Pipeline opaque_pipeline[MESH_VARIANTS]; /* opaque and alpha-masked materials */
+    Pipeline blend_pipeline[MESH_VARIANTS];  /* alpha-blended materials, sorted and blended in the lighting pass */
+    Pipeline oit_pipeline[MESH_VARIANTS];    /* alpha-blended materials, into the OIT targets instead */
+    uint32_t frame_mesh_variant;             /* this frame's MESH_VARIANT_PROBES and _LIGHT_SHADOWS */
     Pipeline transmission_pipeline; /* transmissive materials, over a copy of the picture (transmission.h) */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
@@ -243,6 +258,8 @@ typedef struct Renderer {
     bool fxaa;               /* smooth jagged edges (on by default) */
     bool use_oit;            /* blended materials by weighted blended OIT, else sorted (on by default) */
     uint32_t fog_steps;      /* steps of the fog's march (0 = no fog, whatever the lighting says) */
+    uint32_t fog_scale;      /* the march's resolution divisor, 2 or 4 (see renderer_set_fog_scale) */
+    bool fog_light_shadows;  /* the march looks up point and spot lights' shadows (on by default) */
     double last_frame_time;  /* window_time() at the last end_frame, 0 = none */
 
     /* Primitives drawn in the lighting pass last frame, and how many were
@@ -301,6 +318,9 @@ void renderer_set_light_shadow_size(Renderer* r, uint32_t size);
 /* Temporal anti-aliasing (see taa.h), instead of FXAA. Waits for the GPU
  * when it changes (its images are only made while it's on). */
 void renderer_set_taa(Renderer* r, bool on);
+/* The fog's march at 1/`scale` of the render resolution (2, the default, or
+ * 4). Waits for the GPU when it changes. */
+void renderer_set_fog_scale(Renderer* r, uint32_t scale);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
 
 /* Replace the environment (skybox + image-based lighting). The renderer

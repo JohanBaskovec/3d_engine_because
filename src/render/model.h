@@ -116,6 +116,10 @@ typedef struct Material {
     /* Drawn in the transmission pass, after everything else, over a copy of
      * the picture behind it (see transmission.h). */
     bool transmissive;
+    /* Uses a material extension (a clear coat, a sheen, transmission or a
+     * texture transform): drawn with the mesh shader variant that has their
+     * code (MATERIAL_EXTENSIONS in material.glsl). */
+    bool extensions;
 } Material;
 
 /* Whether a material hides what's behind it: it is in the depth prepass,

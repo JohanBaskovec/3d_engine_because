@@ -50,6 +50,7 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
             .module = frag,
             .pName = "main",
+            .pSpecializationInfo = desc->fragment_specialization,
         },
     };
 
@@ -172,6 +173,14 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
 
 void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkDescriptorSetLayout* set_layouts,
                              uint32_t set_layout_count, uint32_t push_constant_size, Pipeline* out) {
+    pipeline_create_compute_specialized(ctx, shader_path, set_layouts, set_layout_count, push_constant_size, NULL,
+                                        out);
+}
+
+void pipeline_create_compute_specialized(GpuContext* ctx, const char* shader_path,
+                                         const VkDescriptorSetLayout* set_layouts, uint32_t set_layout_count,
+                                         uint32_t push_constant_size, const VkSpecializationInfo* specialization,
+                                         Pipeline* out) {
     memset(out, 0, sizeof(*out));
     VkPushConstantRange push = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -195,6 +204,7 @@ void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkD
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = module,
             .pName = "main",
+            .pSpecializationInfo = specialization,
         },
         .layout = out->layout,
     };

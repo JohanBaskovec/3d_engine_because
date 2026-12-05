@@ -103,9 +103,9 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 }
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
-    static const char* const names[GPU_TIMER_COUNT] = {"shadows",  "probes",   "prepass", "ssao",
-                                                       "particles", "fog",     "lighting", "taa",
-                                                       "exposure", "bloom",   "tonemap", "fxaa"};
+    static const char* const names[GPU_TIMER_COUNT] = {
+        "shadows", "probes", "prepass", "ssao",    "particles", "fog",  "oit",
+        "lighting", "taa",   "exposure", "bloom",  "tonemap",   "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
 
@@ -416,7 +416,7 @@ static void create_targets(Renderer* r) {
     r->lighting_framebuffer = framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->depth.view, extent);
     ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
     oit_resize(ctx, &r->oit, extent, r->depth.view, r->nearest_sampler);
-    fog_resize(ctx, &r->fog, extent, r->depth.view, r->nearest_sampler);
+    fog_resize(ctx, &r->fog, extent, r->fog_scale, r->depth.view, r->nearest_sampler);
     particles_resize(ctx, &r->particles, r->depth.view, r->normal_target.view, r->nearest_sampler);
     transmission_resize(ctx, &r->transmission, extent, r->hdr_target.view, r->depth.view);
     /* With TAA, post-processing reads its result instead of the HDR target. */
@@ -461,6 +461,16 @@ void renderer_set_render_scale(Renderer* r, float scale) {
     LOG_INFO("Rendering at %ux%u (%.0f%%)", r->render_extent.width, r->render_extent.height, scale * 100.0f);
 }
 
+void renderer_set_fog_scale(Renderer* r, uint32_t scale) {
+    scale = scale >= 4 ? 4 : 2;
+    if (scale == r->fog_scale) return;
+    r->fog_scale = scale;
+    if (!r->hdr_target.handle || !r->swapchain.handle) return;
+    vkDeviceWaitIdle(r->ctx.device);
+    destroy_targets(r);
+    create_targets(r);
+}
+
 void renderer_set_taa(Renderer* r, bool on) {
     if (on == r->use_taa) return;
     r->use_taa = on;
@@ -468,6 +478,75 @@ void renderer_set_taa(Renderer* r, bool on) {
     vkDeviceWaitIdle(r->ctx.device);
     destroy_targets(r);
     create_targets(r);
+}
+
+/* The passes that draw the queued primitives. */
+typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED, DRAW_OIT, DRAW_TRANSMISSION } DrawPass;
+
+/* The lighting pass's pipeline for `pass` (opaque, blended or OIT) with the
+ * mesh shader variant `variant` (MESH_VARIANT_* bits), made the first time
+ * it's asked for. Making a pipeline compiles its shaders, which takes a
+ * moment on a phone: a frame that first needs a variant hitches once, but
+ * only the variants a scene uses are ever made (usually one or two of the
+ * eight), and starting up stays quick. */
+static const Pipeline* mesh_pipeline(Renderer* r, DrawPass pass, uint32_t variant) {
+    Pipeline* pipeline = pass == DRAW_OPAQUE    ? &r->opaque_pipeline[variant]
+                         : pass == DRAW_BLENDED ? &r->blend_pipeline[variant]
+                                                : &r->oit_pipeline[variant];
+    if (pipeline->layout) return pipeline;
+
+    /* Specialization constants 0, 1 and 2 (material.glsl, mesh.glsl): booleans,
+     * which Vulkan passes as VkBool32. */
+    VkBool32 values[3] = {
+        (variant & MESH_VARIANT_EXTENSIONS) ? VK_TRUE : VK_FALSE,
+        (variant & MESH_VARIANT_PROBES) ? VK_TRUE : VK_FALSE,
+        (variant & MESH_VARIANT_LIGHT_SHADOWS) ? VK_TRUE : VK_FALSE,
+    };
+    VkSpecializationMapEntry entries[3];
+    for (uint32_t i = 0; i < ARRAY_COUNT(entries); ++i) {
+        entries[i] = (VkSpecializationMapEntry){
+            .constantID = i, .offset = i * (uint32_t)sizeof(VkBool32), .size = sizeof(VkBool32)};
+    }
+    VkSpecializationInfo specialization = {
+        .mapEntryCount = (uint32_t)ARRAY_COUNT(entries),
+        .pMapEntries = entries,
+        .dataSize = sizeof(values),
+        .pData = values,
+    };
+    VkPushConstantRange push_range = {
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        .offset = 0,
+        .size = sizeof(MeshPushConstants),
+    };
+    VkDescriptorSetLayout set_layouts[2] = {r->scene_set_layout, r->material_set_layout};
+    PipelineDesc desc = {
+        .vertex_shader_path = SHADER_DIR "/mesh.vert.spv",
+        .fragment_shader_path = pass == DRAW_OIT ? SHADER_DIR "/mesh_oit.frag.spv" : SHADER_DIR "/mesh.frag.spv",
+        .fragment_specialization = &specialization,
+        .vertex_bindings = &k_vertex_binding,
+        .vertex_binding_count = 1,
+        .vertex_attributes = k_vertex_attributes,
+        .vertex_attribute_count = VERTEX_ATTRIBUTE_COUNT,
+        .set_layouts = set_layouts,
+        .set_layout_count = (uint32_t)ARRAY_COUNT(set_layouts),
+        .push_constant_ranges = &push_range,
+        .push_constant_range_count = 1,
+        /* With OIT, blended surfaces go into the accumulation targets (see
+         * oit.h), after the prepass and before lighting. */
+        .render_pass = pass == DRAW_OIT ? r->oit.pass : r->lighting_pass,
+        .has_color = true,
+        .face_variants = true,
+        .depth_test = true,
+        /* Re-use the prepass's depth: only what ended up in front is shaded.
+         * Nothing here writes depth, so what's behind a transparent surface
+         * still gets drawn. */
+        .depth_equal_ok = true,
+        .depth_write = false,
+        .alpha_blend = pass == DRAW_BLENDED,
+        .oit_accumulate = pass == DRAW_OIT,
+    };
+    pipeline_create(&r->ctx, &desc, pipeline);
+    return pipeline;
 }
 
 /* Render passes and the pipelines built against them. They depend on the
@@ -522,33 +601,21 @@ static void create_pipelines(Renderer* r) {
     desc.fragment_shader_path = SHADER_DIR "/prepass.frag.spv";
     pipeline_create(&r->ctx, &desc, &r->prepass_pipeline);
 
-    desc.fragment_shader_path = SHADER_DIR "/mesh.frag.spv";
-    desc.render_pass = r->lighting_pass;
-    desc.depth_equal_ok = true;
-    desc.depth_write = false;
-    pipeline_create(&r->ctx, &desc, &r->opaque_pipeline);
-
-    /* Transparent surfaces test against depth but don't write it, so things
-     * behind them still get drawn. */
-    desc.alpha_blend = true;
-    pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
+    /* The lighting pass's pipelines (opaque, blended, OIT), with every
+     * feature in; the leaner variants are made when first needed. */
+    mesh_pipeline(r, DRAW_OPAQUE, MESH_VARIANT_ALL);
+    mesh_pipeline(r, DRAW_BLENDED, MESH_VARIANT_ALL);
+    mesh_pipeline(r, DRAW_OIT, MESH_VARIANT_ALL);
 
     /* Transmissive surfaces after the lighting pass, over a copy of its
      * picture, writing depth so the nearest wins (see transmission.h).
-     * Blending only matters for those that are also alpha-blended. */
+     * Blending only matters for those that are also alpha-blended. They
+     * always need the material extensions, and are few: one variant. */
     desc.fragment_shader_path = SHADER_DIR "/mesh_transmission.frag.spv";
     desc.render_pass = r->transmission.pass;
-    desc.depth_write = true;
+    desc.depth_equal_ok = true;
+    desc.alpha_blend = true;
     pipeline_create(&r->ctx, &desc, &r->transmission_pipeline);
-    desc.depth_write = false;
-
-    /* Or, with OIT, into the accumulation targets (see oit.h), after the
-     * prepass and before lighting. */
-    desc.fragment_shader_path = SHADER_DIR "/mesh_oit.frag.spv";
-    desc.render_pass = r->oit.pass;
-    desc.alpha_blend = false;
-    desc.oit_accumulate = true;
-    pipeline_create(&r->ctx, &desc, &r->oit_pipeline);
     oit_create_pipelines(&r->ctx, &r->oit, r->lighting_pass);
     fog_create_pipelines(&r->ctx, &r->fog, r->lighting_pass);
     particles_create_pipelines(&r->ctx, &r->particles, r->scene_set_layout, r->oit.pass, r->lighting_pass);
@@ -575,9 +642,11 @@ static void create_pipelines(Renderer* r) {
 }
 
 static void destroy_pipelines(Renderer* r) {
-    pipeline_destroy(&r->ctx, &r->opaque_pipeline);
-    pipeline_destroy(&r->ctx, &r->blend_pipeline);
-    pipeline_destroy(&r->ctx, &r->oit_pipeline);
+    for (uint32_t v = 0; v < MESH_VARIANTS; ++v) {
+        if (r->opaque_pipeline[v].layout) pipeline_destroy(&r->ctx, &r->opaque_pipeline[v]);
+        if (r->blend_pipeline[v].layout) pipeline_destroy(&r->ctx, &r->blend_pipeline[v]);
+        if (r->oit_pipeline[v].layout) pipeline_destroy(&r->ctx, &r->oit_pipeline[v]);
+    }
     pipeline_destroy(&r->ctx, &r->transmission_pipeline);
     oit_destroy_pipelines(&r->ctx, &r->oit);
     fog_destroy_pipelines(&r->ctx, &r->fog);
@@ -671,6 +740,8 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     oit_create(&r->ctx, r->depth_format, &r->oit);
     transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
+    r->fog_scale = FOG_DEFAULT_SCALE;
+    r->fog_light_shadows = true;
     taa_create(&r->ctx, &r->taa);
     particles_create(&r->ctx, r->scene_set_layout, &r->particles);
     postfx_create(&r->ctx, &r->postfx);
@@ -1021,8 +1092,6 @@ static float mat4_determinant3(Mat4 m) {
     return vec3_dot(r0, vec3_cross(r1, r2));
 }
 
-typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED, DRAW_OIT, DRAW_TRANSMISSION } DrawPass;
-
 /* Whether a material is drawn in a pass. */
 static bool draws_in(const Material* m, DrawPass pass) {
     switch (pass) {
@@ -1286,11 +1355,11 @@ static int compare_back_to_front(const void* a, const void* b) {
  * the same primitives into its targets, where order doesn't matter).
  * Transmissive primitives are sorted the same way. */
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
-    const Pipeline* pipeline = pass == DRAW_PREPASS   ? &r->prepass_pipeline
-                               : pass == DRAW_OPAQUE  ? &r->opaque_pipeline
-                               : pass == DRAW_BLENDED ? &r->blend_pipeline
-                               : pass == DRAW_OIT     ? &r->oit_pipeline
-                                                      : &r->transmission_pipeline;
+    /* The prepass and transmission have one pipeline; the others pick the
+     * mesh shader variant per draw (below). */
+    const Pipeline* fixed = pass == DRAW_PREPASS        ? &r->prepass_pipeline
+                            : pass == DRAW_TRANSMISSION ? &r->transmission_pipeline
+                                                        : NULL;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
     const Material* bound_material = NULL;
@@ -1317,7 +1386,11 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
         const FrameDraw* fd = &r->draws[sorted[n].index];
         const Material* mat = fd->material;
 
-        /* The variants share a layout, so bound descriptor sets survive a switch. */
+        /* The variants' layouts are all alike (compatible, in Vulkan's
+         * words), so bound descriptor sets survive a switch. */
+        const Pipeline* pipeline =
+            fixed ? fixed
+                  : mesh_pipeline(r, pass, (mat->extensions ? MESH_VARIANT_EXTENSIONS : 0u) | r->frame_mesh_variant);
         VkPipeline variant = pipeline_face_variant(pipeline, mat->double_sided, fd->mirrored);
         if (variant != bound_pipeline) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
@@ -1413,7 +1486,7 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
     GpuImage* depth = &r->depth;
     oit_begin(&r->oit, cmd, r->render_extent);
     set_viewport(cmd, r->render_extent);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->oit_pipeline.layout, 0, 1, &f->scene_set, 0,
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->oit_pipeline[MESH_VARIANT_ALL].layout, 0, 1, &f->scene_set, 0,
                             NULL);
     draw_queue_pass(r, cmd, DRAW_OIT);
     particles_draw(&r->particles, cmd, f->scene_set, r->particle_queue, r->particle_queue_count, true,
@@ -1556,6 +1629,9 @@ void renderer_end_frame(Renderer* r) {
     LocalShadows local;
     assign_local_shadows(r, &local);
     for (uint32_t i = 0; i < local.layer_count; ++i) scene.local_shadow_view_proj[i] = local.view_proj[i];
+    /* The mesh shader variant leaves out what this frame doesn't use. */
+    r->frame_mesh_variant = (probes_in_use(&r->probes) ? MESH_VARIANT_PROBES : 0u) |
+                            (local.layer_count > 0 ? MESH_VARIANT_LIGHT_SHADOWS : 0u);
     scene.local_shadow = vec4(1.0f / (float)(r->shadows.local_size ? r->shadows.local_size : 1), 0.0f, 0.0f, 0.0f);
     /* OIT weights measure depth in units of how far the scene reaches: from
      * the camera to the far side of everything drawn. */
@@ -1613,12 +1689,13 @@ void renderer_end_frame(Renderer* r) {
     }
     write_timestamp(r, f, GPU_TIMER_PARTICLES);
     bool fog = lighting->fog_density > 0.0f && r->fog_steps > 0;
-    if (fog) fog_record(&r->fog, f->cmd, f->scene_set);
+    if (fog) fog_record(&r->fog, f->cmd, f->scene_set, r->fog_light_shadows);
     write_timestamp(r, f, GPU_TIMER_FOG);
     /* With nothing transparent in view, OIT would only cost a clear and a
      * full-screen pass: skip it. */
     bool oit = r->use_oit && (pass_in_view(r, DRAW_OIT) || r->particle_queue_count > 0);
     if (oit) record_oit_pass(r, f->cmd);
+    write_timestamp(r, f, GPU_TIMER_OIT);
     record_lighting_pass(r, f->cmd, oit, fog);
     if (pass_in_view(r, DRAW_TRANSMISSION)) record_transmission_pass(r, f->cmd);
     finish_lighting(r, f->cmd);

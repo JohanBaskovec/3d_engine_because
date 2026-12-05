@@ -31,6 +31,8 @@ typedef struct QualityPreset {
     bool fxaa;
     bool oit;   /* order-independent transparency, else blended surfaces are sorted */
     uint32_t fog_steps; /* volumetric fog's steps per ray (see renderer.fog_steps); 0 = no fog */
+    uint32_t fog_scale; /* the fog's march at 1/fog_scale of the render resolution (2 or 4) */
+    bool fog_light_shadows; /* the fog sees point and spot lights' shadows (shafts from them) */
     uint32_t probe_batch; /* light probes baked per frame (see probes.h); 0 = no probes */
     float particles;      /* fraction of each particle system drawn (see renderer.particle_density) */
 } QualityPreset;

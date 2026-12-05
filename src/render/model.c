@@ -325,10 +325,14 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
                              desc->attenuation_distance > 0.0f ? 1.0f / desc->attenuation_distance : 0.0f, 0.0f},
             .attenuation = vec4_from_vec3(desc->attenuation_color, 0.0f),
         };
+        mat->extensions = (data.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_SHEEN | MATERIAL_FLAG_TRANSMISSION)) != 0u;
         for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) {
             const float(*t)[3] = desc->textures[slot].uv_transform;
             data.uv_transform[slot * 2] = vec4(t[0][0], t[0][1], t[0][2], 0.0f);
             data.uv_transform[slot * 2 + 1] = vec4(t[1][0], t[1][1], t[1][2], 0.0f);
+            bool identity = t[0][0] == 1.0f && t[0][1] == 0.0f && t[0][2] == 0.0f && t[1][0] == 0.0f &&
+                            t[1][1] == 1.0f && t[1][2] == 0.0f;
+            if (!identity) mat->extensions = true;
         }
         memcpy((char*)m->material_buffer.mapped + stride * i, &data, sizeof(data));
 

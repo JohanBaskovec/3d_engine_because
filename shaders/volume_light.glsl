@@ -9,6 +9,12 @@
 // the haze glows; 0 scatters evenly every way).
 
 const float PI = 3.14159265359;
+
+// Whether the point and spot lights' shadow maps are looked up (a
+// specialization constant, so off compiles that code out): the fog's march
+// leaves them out on the medium preset, where one lookup per light per step
+// costs too much.
+layout(constant_id = 0) const bool VOLUME_LIGHT_SHADOWS = true;
 // Air the sun can't reach is often under something (a roof, an arcade) that
 // hides most of the sky too; we can't tell how much, so in the sun's shadow the
 // sky's share drops to a third.
@@ -37,7 +43,7 @@ float sun_visibility(vec3 p, float view_depth) {
 // The same for a spot or point light (see local_shadow in mesh.glsl).
 float light_visibility(Light light, vec3 p) {
     int layer = int(light.shadow.x);
-    if (layer < 0) return 1.0;
+    if (!VOLUME_LIGHT_SHADOWS || layer < 0) return 1.0;
     if (light.shadow.z != 0.0) {
         vec3 d = p - light.position_range.xyz;
         vec3 a = abs(d);

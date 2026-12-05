@@ -1,8 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-// Volumetric fog, step 1 (see fog.h): at half resolution, march each pixel's
-// ray through the air in front of its surface.
+// Volumetric fog, step 1 (see fog.h): at half or quarter resolution, march
+// each pixel's ray through the air in front of its surface.
 //
 // The air is a uniform medium: per unit of distance, a fraction
 // sigma = scene.fog.x of the light passing through it is taken out of the
@@ -26,6 +26,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D fog_out;      // rgb: scattered light; a: transmittance
 layout(set = 1, binding = 2, r32f) uniform writeonly image2D distance_out;   // view distance (-z) of the texel's surface
+layout(push_constant) uniform Fog {
+    int scale; // a texel covers scale x scale pixels of the render resolution (2 or 4)
+} pc;
 
 // A 4x4 ordered-dither pattern (Bayer matrix): 0..15, each once per tile,
 // neighbours far apart. Worked out bit by bit rather than looked up (see
@@ -42,10 +45,10 @@ void main() {
     ivec2 size = imageSize(fog_out);
     if (any(greaterThanEqual(q, size))) return;
 
-    // This texel's ray: through the top-left of the four full-resolution
-    // pixels it covers (the upsample compares depths at the same pixels).
+    // This texel's ray: through the top-left of the full-resolution pixels
+    // it covers (the upsample compares depths at the same pixels).
     ivec2 full = textureSize(depth_buffer, 0);
-    ivec2 pixel = min(2 * q, full - 1);
+    ivec2 pixel = min(pc.scale * q, full - 1);
     float depth = texelFetch(depth_buffer, pixel, 0).r;
     vec2 uv = (vec2(pixel) + 0.5) / vec2(full);
     vec3 view_pos = view_position_from_depth(uv, depth);

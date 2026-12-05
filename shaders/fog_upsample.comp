@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 // Volumetric fog, step 2 (see fog.h): each full-resolution pixel averages
-// the 4x4 half-resolution texels around it, one tile of fog.comp's step
+// the 4x4 half- (or quarter-) resolution texels around it, one tile of fog.comp's step
 // offsets, so the pattern averages out. Texels whose surface is much nearer
 // or farther than this pixel's (across an object's edge) are left out, so
 // fog in front of a near object doesn't bleed into the far one beside it.
@@ -12,9 +12,12 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
-layout(set = 1, binding = 3) uniform sampler2D fog_raw;      // half resolution
-layout(set = 1, binding = 4) uniform sampler2D fog_distance; // half resolution
+layout(set = 1, binding = 3) uniform sampler2D fog_raw;      // 1 / scale resolution
+layout(set = 1, binding = 4) uniform sampler2D fog_distance; // 1 / scale resolution
 layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D fog_out; // full resolution
+layout(push_constant) uniform Fog {
+    int scale; // a texel of fog_raw covers scale x scale pixels (2 or 4)
+} pc;
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -24,7 +27,9 @@ void main() {
 
     float depth = texelFetch(depth_buffer, p, 0).r;
     float center = scene.proj[3][2] / (depth + scene.proj[2][2]); // -z, see view_position_from_depth
-    ivec2 base = (p - 1) / 2 - 1;
+    // The 4x4 texels around the pixel: the one whose centre comes just before
+    // the pixel's, (p - scale/2) / scale, one before it and two after.
+    ivec2 base = (p - pc.scale / 2) / pc.scale - 1;
     vec4 sum = vec4(0.0);
     float weight_sum = 0.0;
     float closest = 1e30;

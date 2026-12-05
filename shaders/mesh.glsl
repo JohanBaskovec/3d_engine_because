@@ -31,6 +31,14 @@ layout(location = 5) flat in uint v_probe_face; // see probe.vert
 
 const float PI = 3.14159265359;
 
+// What this pipeline variant can do, besides MATERIAL_EXTENSIONS (see
+// material.glsl): read light probes, and look up point and spot lights'
+// shadows. The renderer picks the variant each frame (mesh_pipeline in
+// renderer.c), with these off when the frame has no probes or no light
+// shadows, so their code isn't compiled into the shader that runs.
+layout(constant_id = 1) const bool LIGHT_PROBES = true;
+layout(constant_id = 2) const bool LIGHT_SHADOWS = true;
+
 #ifdef OIT
 #include "oit.glsl"
 #else
@@ -93,7 +101,7 @@ float sun_shadow(vec3 world_pos, vec3 ng, out int cascade) {
 // direction from the light leans along most.
 float local_shadow(Light light, vec3 world_pos, vec3 ng) {
     int layer = int(light.shadow.x);
-    if (layer < 0) return 1.0;
+    if (!LIGHT_SHADOWS || layer < 0) return 1.0;
     vec3 from_light = world_pos - light.position_range.xyz;
     // Off the surface by about a texel, against shadow acne. Texels grow
     // with distance from the light.
@@ -195,6 +203,7 @@ float sheen_specular(float n_dot_l, float n_dot_v, float n_dot_h, float alpha) {
 //   base * (1 - sheen albedo) + sheen, all * (1 - coat fresnel) + coat.
 vec3 layered_light(SurfacePoint s, Layers m, vec3 l) {
     vec3 lit = direct_light(s, l);
+    if (!MATERIAL_EXTENSIONS) return lit;
     if (m.sheen_on) {
         float n_dot_l = clamp(dot(s.n, l), 0.0, 1.0);
         float n_dot_h = clamp(dot(s.n, normalize(l + s.v)), 0.0, 1.0);
@@ -332,10 +341,11 @@ void main() {
     float n_dot_v = clamp(abs(dot(n, v)), 1e-4, 1.0);
 
     // --- Material extensions ------------------------------------------------
-    Layers m = Layers((material.flags & MATERIAL_FLAG_CLEARCOAT) != 0u, 0.0, ng, 1.0, 1.0, 0.0,
-                      (material.flags & MATERIAL_FLAG_SHEEN) != 0u, vec3(0.0), 1.0, 1.0, vec3(0.0), 1.0);
+    Layers m = Layers(MATERIAL_EXTENSIONS && (material.flags & MATERIAL_FLAG_CLEARCOAT) != 0u, 0.0, ng, 1.0, 1.0, 0.0,
+                      MATERIAL_EXTENSIONS && (material.flags & MATERIAL_FLAG_SHEEN) != 0u, vec3(0.0), 1.0, 1.0,
+                      vec3(0.0), 1.0);
     float transmission = 0.0, thickness = 0.0, clearcoat_roughness = 0.0, sheen_roughness = 0.0;
-    if ((material.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_TRANSMISSION)) != 0u) {
+    if (MATERIAL_EXTENSIONS && (material.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_TRANSMISSION)) != 0u) {
         vec4 layers = texture(layers_texture, material_uv(SLOT_LAYERS, v_uv));
         m.clearcoat = material.clearcoat.x * layers.r;
         clearcoat_roughness = clamp(material.clearcoat.y * layers.g, 0.04, 1.0);
@@ -418,7 +428,7 @@ void main() {
     // them where the sky is hidden; see below), times its intensity.
     float reflections = scene.environment.x;
     vec3 base_ambient;
-    if (scene.probe_origin.w != 0.0) {
+    if (LIGHT_PROBES && scene.probe_origin.w != 0.0) {
         // With light probes, they give the diffuse light instead: the sky they
         // could see, and light bounced off the scene. Their light already
         // includes the environment's intensity.

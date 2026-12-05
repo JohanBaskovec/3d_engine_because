@@ -41,10 +41,13 @@ Current state:
   averaged with the previous ones, which also calms shimmering highlights and thin lines
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
-  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps, the
+  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and resolution, the
   light probes' baking speed and how many particles are drawn. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
+- Shader variants: the mesh shader is specialized per draw (Vulkan specialization constants),
+  so surfaces that don't use the material extensions, light probes or light shadows run a
+  smaller shader, which phone GPUs shade faster
 - Order-independent transparency (weighted blended OIT): transparent surfaces that cross or
   interleave blend without being sorted (or, with `--no-oit` and on the low preset, sorted
   back to front)
@@ -478,7 +481,8 @@ blended primitives go through weighted blended order-independent transparency in
    3a. **Particles** (when a system is queued): a compute dispatch per system moves, bounces
       and lights its particles (`particles.comp`, `particles.c`).
    3b. **Fog** (with `--fog` or F, not on low): two compute dispatches march the air in front of
-      every surface at half resolution, then average it back up to full (`fog.c`).
+      every surface at half resolution (a quarter on medium), then average it back up to full
+      (`fog.c`).
    4. **Transparency** (OIT, only when a blended primitive is in view or particles are
       queued): every blended primitive, in any order, then every particle, add to two
       accumulation targets, tested against the prepass depth (`mesh_oit.frag`,
@@ -507,8 +511,8 @@ blended primitives go through weighted blended order-independent transparency in
    10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
    A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
-   SSAO, the particles' simulation, fog, lighting (with transparency, the particles' drawing and transmission),
-   TAA, auto exposure, bloom, tone mapping and FXAA (with the overlay).
+   SSAO, the particles' simulation, fog, OIT's accumulation (blended primitives and particles), lighting
+   (with transparency's composite, or without OIT all of transparency, and transmission), TAA, auto exposure, bloom, tone mapping and FXAA (with the overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -1042,14 +1046,22 @@ A step that lands right next to a light would count it at 1/d² of that point fo
 length: a bright speck that the upsample smears into a blob. A step can't resolve distances
 shorter than about half its length, so no light counts as closer than that.
 
-**Cheaper than it looks**: the march runs at half resolution, with 32 steps on high and 16 on
-medium (low has no fog). Steps a fixed distance apart leave bands at each step; instead each
+**Cheaper than it looks**: the march runs at half resolution, with 32 steps on high, and at a
+quarter with 16 steps on medium (low has no fog). Steps a fixed distance apart leave bands at each step; instead each
 texel of a 4×4 tile starts its steps at a different fraction of a step (a Bayer dither pattern).
 `fog_upsample.comp` averages each pixel's 4×4 neighbourhood of half-resolution texels, which is
 exactly one tile: every pixel then has the samples of 16 different offsets, as if it had taken
 16 times the steps, and the pattern is gone. As in the SSAO blur, texels whose depth is far
 from the pixel's are left out, so the fog in front of a near object doesn't spill onto the
 background beside it, and the reads are `textureGather`s of 2×2 blocks.
+
+On a phone the march was still the frame's most expensive part (75 ms on medium, against 56
+for all the lighting), so medium does less of it: one texel per 4×4 pixels instead of 2×2
+(fog changes slowly across the picture; the 4×4 average then spans 16×16 pixels, which softens
+the shafts' edges), and only the sun's shadow map at each step. Point and spot lights still
+light the fog, but as if nothing stood in their way: with five lights, that was five of every
+six shadow lookups. The shadow lookups are switched off with a specialization constant (see
+"How shader variants work"), so their code isn't even in the shader that runs.
 
 **Compositing** (`fog_composite.frag`): at the end of the lighting pass a full-screen triangle
 blends the result over everything: `colour · T + scattered light`, with premultiplied blending
@@ -1304,6 +1316,40 @@ and a compute pass over the picture with about fifteen reads per pixel. It's off
 so pixel checks run without it, and no preset turns it on: phones would want it with
 upscaling, where it pays for itself.
 
+## How shader variants work
+
+The mesh shader (`mesh.glsl`) handles everything a surface can need: the material extensions'
+layers and texture transforms, light probes, and the point and spot lights' shadow maps. Most
+surfaces need little of it, and each feature skips its code behind a branch, so it may seem
+free. On a phone GPU it isn't: a shader's registers are reserved for its heaviest path, for
+every pixel it shades, whichever branches that pixel takes. A GPU core holds a fixed number of
+registers, so a shader that needs more of them has fewer pixels in flight at once, and fewer
+to switch to while some wait for a texture: every pixel gets slower, even plain ones. On a
+phone, the demo's lighting pass on the low preset took about twice as long after the probes and
+the material extensions were added (low uses neither; the demo's new smoke is the only other
+change there).
+
+So the features are specialization constants (`layout(constant_id = N) const bool`), constants
+whose values are given when a pipeline is made rather than when the shader is compiled to
+SPIR-V. The driver then compiles each variant with the values known, removing the code they
+turn off as if it had never been written:
+
+| Constant | Where | Off when |
+|----------|-------|----------|
+| `MATERIAL_EXTENSIONS` | `material.glsl` | the material uses no extension (`Material.extensions`) |
+| `LIGHT_PROBES` | `mesh.glsl` | the frame has no light probes in use |
+| `LIGHT_SHADOWS` | `mesh.glsl` | no point or spot light has a shadow map this frame |
+| `VOLUME_LIGHT_SHADOWS` | `volume_light.glsl` | the fog's march on medium (see "How volumetric fog works") |
+
+That makes eight variants of each of the lighting pass's three mesh pipelines (opaque,
+blended, OIT), each with its four face variants. Making a pipeline compiles its shaders, which
+takes a moment on a phone, so `mesh_pipeline` (`renderer.c`) makes a variant the first time a
+draw needs it: a frame hitches once, but only the one or two variants a scene uses are ever
+made. Each draw picks its variant from its material and the frame (`frame_mesh_variant`); the
+variants' layouts are identical, so switching keeps the bound descriptor sets. With a feature's
+constant off, the shader computes exactly what it did with the feature unused, so the picture
+doesn't change.
+
 ## How quality presets and GPU timing work
 
 A phone's GPU has a small fraction of a desktop's power, but its screen has as many pixels
@@ -1319,11 +1365,11 @@ stay in LDR texels, so it still finds the edges of the small image.
 
 **Presets** (`app.c`) trade other costs too:
 
-| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog steps | Probes baked per frame | Particles |
-|--------|--------------|-----------------|---------------|------|-------|------|-----|-----------|------------------------|-----------|
+| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog | Probes baked per frame | Particles |
+|--------|--------------|-----------------|---------------|------|-------|------|-----|-----|------------------------|-----------|
 | low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog | no probes | half |
-| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 | 4 | all |
-| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 | 16 | all |
+| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 steps, ¼ res, sun shadows only | 4 | all |
+| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 steps, ½ res | 16 | all |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
@@ -1515,6 +1561,8 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
   screen's size, like FSR 2), which would make it worth having on phones
 - Lens effects on top of bloom: lens dirt, flares
 - Hot-reloading of shaders
+- A pipeline cache saved to disk (`VkPipelineCache`), so a phone compiles each shader variant
+  once per install rather than on each run's first use
 - Adaptive resolution: lower the render scale when frames take too long, raise it when there's
   headroom
 - Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1):

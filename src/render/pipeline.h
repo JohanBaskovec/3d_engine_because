@@ -26,6 +26,10 @@ typedef struct Pipeline {
 typedef struct PipelineDesc {
     const char* vertex_shader_path;   /* SPIR-V */
     const char* fragment_shader_path; /* SPIR-V; NULL for depth-only pipelines */
+    /* Values for the fragment shader's specialization constants (NULL: their
+     * defaults). They are fixed when the pipeline is made, so the driver
+     * compiles away the code they switch off. */
+    const VkSpecializationInfo* fragment_specialization;
 
     const VkVertexInputBindingDescription* vertex_bindings;
     uint32_t vertex_binding_count;
@@ -66,6 +70,11 @@ static inline VkPipeline pipeline_face_variant(const Pipeline* pipeline, bool do
 /* Compute pipeline with the given descriptor sets and optional push constants. */
 void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkDescriptorSetLayout* set_layouts,
                              uint32_t set_layout_count, uint32_t push_constant_size, Pipeline* out);
+/* The same with values for the shader's specialization constants. */
+void pipeline_create_compute_specialized(GpuContext* ctx, const char* shader_path,
+                                         const VkDescriptorSetLayout* set_layouts, uint32_t set_layout_count,
+                                         uint32_t push_constant_size, const VkSpecializationInfo* specialization,
+                                         Pipeline* out);
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline);
 
 #endif

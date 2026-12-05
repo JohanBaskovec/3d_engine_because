@@ -81,6 +81,13 @@ works, slowly: the demo runs at about 8 fps.
   stop at. A `_Static_assert` in `renderer.c` checks it, but lavapipe and the validation layers
   won't: a new texture in either set means packing or removing another (the loader packs the
   material extensions' maps, `pack_textures`).
+- **Shader variants**: the lighting pass's mesh pipelines are specialized per draw
+  (`mesh_pipeline`, `MESH_VARIANT_*`): `MATERIAL_EXTENSIONS`, `LIGHT_PROBES` and
+  `LIGHT_SHADOWS` compile features out of `mesh.glsl` where a draw or frame doesn't use them,
+  because a phone reserves registers for a shader's heaviest path. New feature code that most
+  surfaces skip goes behind one of these (or a new one), and with it off the shader must give
+  exactly what it gives with the feature unused: test a change on a plain model and on an
+  extensions model (ClearCoatTest, SheenChair, TextureTransformMultiTest).
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`
   in `renderer.c`, `postfx_create`, the model's material pool). Desktop drivers and the
   validation layers don't enforce pool sizes, but phone drivers do
@@ -115,7 +122,8 @@ works, slowly: the demo runs at about 8 fps.
   pixel-identical; a test with one needs a scene where something stands between it and a
   surface (the Lamp's stand, or a few boxes around a light in a hand-written glTF).
 - **Fog** (`fog.c`): off unless `--fog` or F, so pixel checks run without it and stay
-  comparable. It marches the depth buffer at half resolution and composites at the end of the
+  comparable. It marches the depth buffer at half resolution (medium: a quarter, and without
+  the point and spot lights' shadows) and composites at the end of the
   lighting pass, so anything that changes the depth buffer or the lighting pass's last draws
   should also be checked with `--fog 1.5` on Sponza (shafts with `--sun 1,0.7,0.1`).
 - **Light probes** (`probes.c`): on for loaded models on medium and high. They bake over a

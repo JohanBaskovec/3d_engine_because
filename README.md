@@ -8,6 +8,10 @@ Current state:
 
 - Physically based shading (PBR) with the glTF metallic-roughness model: base color,
   metallic-roughness, normal, occlusion and emissive maps
+- glTF material extensions: a clear coat (car paint, varnish), sheen (velvet and other cloth),
+  transmission (glass, liquids: the scene behind seen through, bent and tinted, blurred when
+  frosted, with lights shining through), absorption inside a volume, the index of refraction,
+  emissive strength and texture transforms
 - Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
   factors, alpha masking and blending, and double-sided materials
 - glTF animation: keyframed node transforms (step, linear and cubic spline), skinned
@@ -368,6 +372,7 @@ src/render/
   fog               Volumetric fog: the march, its upsample and its composite
   probes            Light probes: the grid, the bake (cube faces, then sums) and its shadow map
   oit               Weighted blended order-independent transparency: targets, composite
+  transmission      The transmission pass: a copy of the picture with mips, and its render pass
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
@@ -394,9 +399,11 @@ Everything the renderer draws is a `Model`:
 - **Draws**: a primitive plus a transform. A glTF node that uses a mesh becomes one draw per
   primitive of that mesh, with the node's world transform baked in (and, in animated models,
   the node it follows, or the skin that deforms it).
-- **Materials**: a descriptor set (set 1) holding five textures (base color,
-  metallic-roughness, normal, occlusion, emissive) and a small uniform buffer with the matching
-  factors and the alpha cutoff, plus the alpha mode and double-sidedness. A missing texture is
+- **Materials**: a descriptor set (set 1) holding seven textures (base color,
+  metallic-roughness, normal, occlusion, emissive, and two that pack the material extensions'
+  maps; see "How material extensions work") and a small uniform buffer with the matching
+  factors, each texture's transform and the alpha cutoff, plus the alpha mode and
+  double-sidedness. A missing texture is
   replaced by a neutral default (white, or a flat normal map), so the shader never needs
   special cases. Vulkan 1.1 bakes the cull mode and front face into the pipeline, so each mesh
   pipeline is built four times (single- or double-sided, normal or mirrored winding) and every
@@ -467,6 +474,10 @@ blended primitives go through weighted blended order-independent transparency in
       pixel is shaded once), and finally the transparent layers: a full-screen triangle that
       blends the OIT result over the picture, or without OIT every blended primitive, farthest
       first. Last, with fog, a full-screen triangle blends it over everything.
+   5b. **Transmission** (only when a transmissive primitive is in view): the HDR target is
+      copied into an image whose mips are made by halving it with blits, then the transmissive
+      primitives are drawn over the picture, farthest first, reading that copy for what shows
+      through them (`mesh_transmission.frag`, `transmission.c`).
    6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
    7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
@@ -478,7 +489,7 @@ blended primitives go through weighted blended order-independent transparency in
    10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
    A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
-   SSAO, fog, lighting (with transparency), auto exposure, bloom, tone mapping and FXAA (with the
+   SSAO, fog, lighting (with transparency and transmission), auto exposure, bloom, tone mapping and FXAA (with the
    overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
@@ -490,7 +501,8 @@ Primitives are frustum-culled in the prepass and the lighting pass: the six plan
 camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
 its world-space bounding box is entirely behind one of them. Whole models are tested first.
 
-The screen-sized targets (depth, normals, OIT accumulation, HDR colour, AO, fog, bloom, LDR colour)
+The screen-sized targets (depth, normals, OIT accumulation, HDR colour, the transmission copy,
+AO, fog, bloom, LDR colour)
 and the auto
 exposure buffers are shared by the frames in flight;
 each pass's barrier also waits for the previous frame to finish reading them. They are
@@ -613,11 +625,13 @@ the finger lands, and the right half turns the camera by the distance dragged
 ## How shading works
 
 `shaders/mesh.glsl` implements the glTF 2.0 metallic-roughness BRDF (glTF spec, Appendix B).
-`mesh.frag` includes it to write the HDR target, and `mesh_oit.frag` to write the OIT targets:
+`mesh.frag` includes it to write the HDR target, `mesh_oit.frag` to write the OIT targets, and
+`mesh_transmission.frag` for transmissive surfaces. The material extensions' layers go on top
+(see "How material extensions work"):
 
 - **Inputs**: base color, metallic and roughness come from textures times factors. Metals
   have no diffuse color; their base color tints the reflection instead. Non-metals reflect
-  about 4% of light head-on, more at grazing angles.
+  about 4% of light head-on (with the usual index of refraction, 1.5), more at grazing angles.
 - **Normal mapping**: a tangent frame is built from the vertex normal and tangent. Tangents
   come from the glTF file, or `geometry_compute_tangents` generates them. The normal map then
   tilts the normal within that frame.
@@ -644,7 +658,7 @@ intensity; exposure and auto exposure; shadow distance; AO radius and power; blo
 `renderer_begin_frame`.
 
 Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
-used. Only the sun and the few lights that get shadow maps are blocked, and screen-space AO only sees what's on screen within its
+used: textures laid out on another set are left out. Only the sun and the few lights that get shadow maps are blocked, and screen-space AO only sees what's on screen within its
 radius. Without light probes, Sponza's colonnades get as much skylight as the open courtyard:
 the light that really reaches them comes through openings several metres away, which only the
 probes see. They see it a cell at a time, though, so small or thin things still leak.
@@ -699,6 +713,75 @@ Details that matter:
 
 Compare the two on the demo scene's glass, or any model with crossing transparent surfaces:
 `./build/engine --no-oit` sorts.
+
+## How material extensions work
+
+glTF's core material is one layer: a base colour that is either metal or not, with a roughness.
+Extensions add what that can't describe. Each is off unless a material uses it, and a material
+that uses none shades exactly as before (`mesh.glsl`, `Layers`).
+
+- **Index of refraction** (`KHR_materials_ior`): how strongly a material bends light. It also
+  sets how much a non-metal reflects head-on: `((n − 1) / (n + 1))²`, 4% for the usual 1.5,
+  more for gems, less for water.
+- **Clear coat** (`KHR_materials_clearcoat`): a thin clear varnish over the surface, like car
+  paint or lacquered wood, with its own roughness. It's a second, colourless GGX reflection
+  on top. What it reflects (Fresnel: little head-on, most at grazing angles) never reaches the
+  layers below, which are dimmed by as much. It follows the geometry, or the base's normal
+  map when the file says the coat shares it: a normal map of its own would take one more
+  sampler (see below).
+- **Sheen** (`KHR_materials_sheen`): the soft rim of light on velvet and other cloth, from
+  fibres standing up from the surface. They catch light at grazing angles, so the sheen's
+  microfacet distribution ("Charlie", Estevez and Kulla) favours facets seen edge-on, the
+  opposite of GGX. How much light the sheen reflects over all directions depends only on the
+  view angle and its roughness, so it's computed once, with the split-sum BRDF table, into that
+  table's spare blue channel (`brdf_lut.comp`); it takes the layers below their share. Its
+  environment light comes from the prefiltered map at the sheen's roughness.
+- **Transmission** (`KHR_materials_transmission`): light that goes through a non-metal instead
+  of being scattered back out, like glass. Alpha blending can only fade a surface out evenly.
+  Glass instead tints what's behind it by its colour, blurs it when frosted, and bends it. So
+  transmissive surfaces are drawn last, over a copy of the finished picture (`transmission.h`).
+  - The copy has mips, each half the size of the one before. A rough surface reads a blurrier
+    mip, more so the more its index of refraction bends light.
+  - What it lets through is scaled by `1 −` what it reflects, and tinted by the base colour.
+  - Lights behind the surface shine through it towards the eye. The surface's own
+    microfacets refract them, which mirroring the light through the surface turns into the
+    reflection case. Through smooth glass, a light is a small sharp spot; through frosted glass
+    it spreads into a glow, which is what lights the Lamp's shade from inside.
+  - Transmissive surfaces stay out of the depth prepass, the shadows and the light probes,
+    like blended ones.
+- **Volume** (`KHR_materials_volume`): a transmissive surface can be the skin of a solid
+  object, `thickness` deep. Rays bend entering it (`refract`, by the index of refraction) and
+  come out further along, so the copy is read where that exit point lands on screen, which
+  shifts and magnifies what's behind. Inside, light is absorbed exponentially with distance
+  (Beer and Lambert's law): after `attenuationDistance` it has become `attenuationColor`, so
+  thick parts look deeper in colour.
+- **Texture transforms** (`KHR_texture_transform`): a texture can be moved, turned and scaled
+  on the surface, to tile it or to use part of an atlas. Each slot carries the 2×3 matrix in
+  the material's uniform buffer, and the shader applies it to the coordinates
+  (`material_uv`). It is the identity, exactly, for textures without one.
+- **Emissive strength** (`KHR_materials_emissive_strength`): emission brighter than the
+  emissive factor's 0..1 allows, for HDR glow.
+
+**Sixteen samplers.** Every texture a fragment shader can see counts against
+`maxPerStageDescriptorSamplers`, and Vulkan only promises 16: some phones have no more. The
+scene's set 0 uses 9 (the environment maps, the shadow maps, AO, the probe grid and the
+transmission copy), the five core material textures 5, so the extensions get two between
+them. glTF already plans for this: the clearcoat texture's red channel and the clearcoat
+roughness texture's green, or the transmission texture's red and the thickness texture's
+green, can be one image, and often are. The loader packs those four channels into one texture
+(`MATERIAL_TEXTURE_LAYERS`: clear coat, its roughness, transmission, thickness), and the sheen's
+colour and roughness into another. When they come from different images, it decodes them,
+scales them to the largest one's size and copies the channels across (`pack_textures`). A
+`_Static_assert` in `renderer.c` keeps the count honest.
+
+**Limits.** A transmissive surface seen through another one isn't there: the copy was made
+before either was drawn. Thickness is in the model's units, without its nodes' scale. Lights
+shining through a thick volume aren't bent by it. Not yet: `KHR_materials_specular`,
+iridescence, anisotropy and dispersion.
+
+The Khronos sample models show each one: `ClearCoatTest`, `SheenChair`, `TransmissionTest`,
+`TransmissionRoughnessTest`, `IORTestGrid`, `AttenuationTest`, `DragonAttenuation` and
+`TextureTransformMultiTest` (`tools/fetch_sample_models.sh NAME`).
 
 ## How lights work
 
@@ -1255,7 +1338,13 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
 - Reusing last frame's fog (temporal reprojection) to take fewer steps
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
-- Transparent surfaces that cast tinted shadows
+- Transparent and transmissive surfaces that cast tinted shadows
+- More material extensions: `KHR_materials_specular`, iridescence (soap bubbles, oil films),
+  anisotropy (brushed metal), and normal maps for the clear coat, which need a way past the
+  16-sampler limit (texture arrays, or packing normal maps two channels each)
+- Transmissive surfaces seen through each other: a second copy after the nearest ones, or
+  drawing the farthest into the copy first
+- A second set of texture coordinates (`TEXCOORD_1`), which baked occlusion maps often use
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - Foot IK for play mode: plant the feet on slopes and steps, and lock them while they're down
 - Turning on the spot and starting/stopping animations, picked by the character's state

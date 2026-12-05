@@ -23,18 +23,29 @@ const VkVertexInputAttributeDescription k_vertex_attributes[VERTEX_ATTRIBUTE_COU
     {.location = 4, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = offsetof(Vertex, tangent)},
 };
 
-/* Matches `MaterialData` in mesh.frag (std140). */
+/* Matches `MaterialData` in material.glsl (std140). */
 typedef struct MaterialData {
     Vec4 base_color_factor;
     Vec4 emissive_factor; /* rgb */
     Vec4 pbr;             /* x: metallic, y: roughness, z: normal scale, w: occlusion strength */
     float alpha_cutoff;   /* 0 disables alpha testing */
     uint32_t flags;       /* MATERIAL_FLAG_* */
-    float pad[2];
+    float f0;             /* a dielectric's reflectance at normal incidence, from the IOR */
+    float ior;
+    Vec4 clearcoat;       /* x: factor, y: roughness */
+    Vec4 sheen;           /* rgb: colour, a: roughness */
+    Vec4 transmission;    /* x: factor, y: thickness, z: 1 / attenuation distance (0: none) */
+    Vec4 attenuation;     /* rgb: attenuation colour */
+    /* Per texture slot, the two rows of its KHR_texture_transform. */
+    Vec4 uv_transform[MATERIAL_TEXTURE_COUNT * 2];
 } MaterialData;
 
 #define MATERIAL_FLAG_NORMAL_MAP 1u
 #define MATERIAL_FLAG_BLEND 2u /* alpha-blended: not in the depth prepass, so no ambient occlusion */
+#define MATERIAL_FLAG_CLEARCOAT 4u
+#define MATERIAL_FLAG_SHEEN 8u
+#define MATERIAL_FLAG_TRANSMISSION 16u
+#define MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP 32u
 
 MaterialDesc material_desc_default(void) {
     MaterialDesc desc = {
@@ -47,15 +58,20 @@ MaterialDesc material_desc_default(void) {
         .alpha_mode = ALPHA_MODE_OPAQUE,
         .alpha_cutoff = 0.5f,
         .double_sided = false,
+        .ior = 1.5f,
+        .attenuation_color = {1.0f, 1.0f, 1.0f},
     };
-    for (int i = 0; i < MATERIAL_TEXTURE_COUNT; ++i) {
-        desc.textures[i] = (MaterialTexture){
-            .index = -1,
-            .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-        };
-    }
+    for (int i = 0; i < MATERIAL_TEXTURE_COUNT; ++i) desc.textures[i] = material_texture_none();
     return desc;
+}
+
+MaterialTexture material_texture_none(void) {
+    return (MaterialTexture){
+        .index = -1,
+        .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .uv_transform = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}},
+    };
 }
 
 /* ---------------------------------------------------------------------------
@@ -281,17 +297,39 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
         Material* mat = &m->materials[i];
         mat->alpha_mode = desc->alpha_mode;
         mat->double_sided = desc->double_sided;
+        mat->transmissive = desc->transmission > 0.0f;
 
         bool has_normal_map = desc->textures[MATERIAL_TEXTURE_NORMAL].index >= 0 &&
                               (uint32_t)desc->textures[MATERIAL_TEXTURE_NORMAL].index < m->texture_count;
+        bool sheen = desc->sheen_color.x > 0.0f || desc->sheen_color.y > 0.0f || desc->sheen_color.z > 0.0f;
+        /* Reflectance at normal incidence for an interface between air and
+         * a material with this index of refraction (Fresnel's equations):
+         * ((n - 1) / (n + 1))^2, 0.04 for n = 1.5. Worked out in double so
+         * the default lands exactly on 0.04f. */
+        double ratio = ((double)desc->ior - 1.0) / ((double)desc->ior + 1.0);
         MaterialData data = {
             .base_color_factor = desc->base_color_factor,
             .emissive_factor = vec4_from_vec3(desc->emissive_factor, 0.0f),
             .pbr = {desc->metallic_factor, desc->roughness_factor, desc->normal_scale, desc->occlusion_strength},
             .alpha_cutoff = desc->alpha_mode == ALPHA_MODE_MASK ? desc->alpha_cutoff : 0.0f,
             .flags = (has_normal_map ? MATERIAL_FLAG_NORMAL_MAP : 0u) |
-                     (desc->alpha_mode == ALPHA_MODE_BLEND ? MATERIAL_FLAG_BLEND : 0u),
+                     (desc->alpha_mode == ALPHA_MODE_BLEND ? MATERIAL_FLAG_BLEND : 0u) |
+                     (desc->clearcoat > 0.0f ? MATERIAL_FLAG_CLEARCOAT : 0u) | (sheen ? MATERIAL_FLAG_SHEEN : 0u) |
+                     (mat->transmissive ? MATERIAL_FLAG_TRANSMISSION : 0u) |
+                     (desc->clearcoat_normal_map && has_normal_map ? MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP : 0u),
+            .f0 = (float)(ratio * ratio),
+            .ior = desc->ior,
+            .clearcoat = {desc->clearcoat, desc->clearcoat_roughness, 0.0f, 0.0f},
+            .sheen = vec4_from_vec3(desc->sheen_color, desc->sheen_roughness),
+            .transmission = {desc->transmission, desc->thickness,
+                             desc->attenuation_distance > 0.0f ? 1.0f / desc->attenuation_distance : 0.0f, 0.0f},
+            .attenuation = vec4_from_vec3(desc->attenuation_color, 0.0f),
         };
+        for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) {
+            const float(*t)[3] = desc->textures[slot].uv_transform;
+            data.uv_transform[slot * 2] = vec4(t[0][0], t[0][1], t[0][2], 0.0f);
+            data.uv_transform[slot * 2 + 1] = vec4(t[1][0], t[1][1], t[1][2], 0.0f);
+        }
         memcpy((char*)m->material_buffer.mapped + stride * i, &data, sizeof(data));
 
         VkDescriptorSetAllocateInfo alloc = {

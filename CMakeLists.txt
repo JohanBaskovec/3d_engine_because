@@ -93,6 +93,7 @@ set(ENGINE_SOURCES
     src/render/oit.c
     src/render/fog.c
     src/render/probes.c
+    src/render/transmission.c
     src/render/postfx.c
     src/render/overlay.c
     src/render/skinning.c

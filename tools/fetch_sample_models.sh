@@ -43,7 +43,9 @@ if [ ${#NAMES[@]} -eq 0 ]; then
            MetalRoughSpheres NormalTangentTest NormalTangentMirrorTest EmissiveStrengthTest
            CesiumMan Fox BrainStem BoxAnimated RiggedSimple InterpolationTest
            AnimatedMorphCube MorphPrimitivesTest MorphStressTest
-           LightsPunctualLamp DirectionalLight PlaysetLightTest)
+           LightsPunctualLamp DirectionalLight PlaysetLightTest
+           ClearCoatTest SheenChair TransmissionTest TransmissionRoughnessTest IORTestGrid
+           AttenuationTest DragonAttenuation TextureTransformMultiTest)
 fi
 echo "Single-file models (.glb):"
 for m in "${NAMES[@]}"; do

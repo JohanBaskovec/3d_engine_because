@@ -44,20 +44,35 @@ typedef enum AlphaMode {
     ALPHA_MODE_BLEND,  /* alpha blended, drawn after opaque geometry */
 } AlphaMode;
 
-/* The textures of a glTF-style metallic-roughness material, in descriptor binding order. */
+/* The textures of a glTF-style metallic-roughness material, in descriptor
+ * binding order. The last two hold the material extensions' maps, packed
+ * together by the loader: every texture a shader can see counts against a
+ * limit of 16 per shader stage on some phones (maxPerStageDescriptorSamplers),
+ * and the scene's set 0 already has 9 (see MATERIAL_SAMPLER_BUDGET). */
 typedef enum MaterialTextureSlot {
     MATERIAL_TEXTURE_BASE_COLOR,         /* sRGB: rgb colour, a = alpha */
     MATERIAL_TEXTURE_METALLIC_ROUGHNESS, /* linear: g = roughness, b = metallic */
     MATERIAL_TEXTURE_NORMAL,             /* linear: tangent-space normal */
     MATERIAL_TEXTURE_OCCLUSION,          /* linear: r = ambient occlusion */
     MATERIAL_TEXTURE_EMISSIVE,           /* sRGB: emitted colour */
+    /* linear: r = clearcoat, g = clearcoat roughness, b = transmission, a = thickness */
+    MATERIAL_TEXTURE_LAYERS,
+    MATERIAL_TEXTURE_SHEEN,              /* sRGB: rgb = sheen colour; a (linear) = sheen roughness */
     MATERIAL_TEXTURE_COUNT
 } MaterialTextureSlot;
+
+/* Samplers a mesh shader sees, at most: 16 is the smallest
+ * maxPerStageDescriptorSamplers Vulkan allows, and some phones have no more.
+ * The scene's set 0 has 9 (renderer.c checks the sum). */
+#define MATERIAL_SAMPLER_BUDGET 16
 
 typedef struct MaterialTexture {
     int32_t index; /* into the builder's textures, or -1 for none */
     VkSamplerAddressMode wrap_u;
     VkSamplerAddressMode wrap_v;
+    /* KHR_texture_transform: uv' = (row 0 . (u, v, 1), row 1 . (u, v, 1)).
+     * The identity by default. */
+    float uv_transform[2][3];
 } MaterialTexture;
 
 /* CPU-side material description, used while building a model. Follows the
@@ -73,17 +88,42 @@ typedef struct MaterialDesc {
     AlphaMode alpha_mode;
     float alpha_cutoff;
     bool double_sided;       /* disables back-face culling */
+
+    /* Material extensions (glTF KHR_materials_*), off by default. Each
+     * factor multiplies its channel of MATERIAL_TEXTURE_LAYERS or _SHEEN. */
+    float ior;                  /* index of refraction: 1.5 gives dielectrics their 4% reflection */
+    float clearcoat;            /* a clear varnish layer over the surface, 0..1 */
+    float clearcoat_roughness;
+    bool clearcoat_normal_map;  /* the coat follows the base's normal map, else the geometry */
+    Vec3 sheen_color;           /* a velvet-like sheen at grazing angles (cloth); black = none */
+    float sheen_roughness;
+    float transmission;         /* light let through (glass, water), 0..1 */
+    float thickness;            /* of the volume behind the surface; 0 = thin-walled */
+    Vec3 attenuation_color;     /* colour light turns after attenuation_distance inside */
+    float attenuation_distance; /* 0 = no absorption */
 } MaterialDesc;
 
-/* glTF defaults: white, fully metallic and fully rough, no textures. */
+/* glTF defaults: white, fully metallic and fully rough, no textures, no extensions. */
 MaterialDesc material_desc_default(void);
+/* No texture, repeating, untransformed. */
+MaterialTexture material_texture_none(void);
 
 /* GPU-side material, ready to bind. */
 typedef struct Material {
     VkDescriptorSet set;
     AlphaMode alpha_mode;
     bool double_sided;
+    /* Drawn in the transmission pass, after everything else, over a copy of
+     * the picture behind it (see transmission.h). */
+    bool transmissive;
 } Material;
+
+/* Whether a material hides what's behind it: it is in the depth prepass,
+ * casts shadows and is seen by the light probes. Blended and transmissive
+ * materials let the things behind them show. */
+static inline bool material_is_solid(const Material* m) {
+    return m->alpha_mode != ALPHA_MODE_BLEND && !m->transmissive;
+}
 
 /* A range of the model's index buffer drawn with one material. */
 typedef struct Primitive {

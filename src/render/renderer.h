@@ -17,6 +17,7 @@
 #include "render/probes.h"
 #include "render/ssao.h"
 #include "render/swapchain.h"
+#include "render/transmission.h"
 #include "render/texture.h"
 
 /* How many frames the CPU may record ahead of the GPU. */
@@ -192,6 +193,7 @@ typedef struct Renderer {
     Pipeline opaque_pipeline; /* opaque and alpha-masked materials */
     Pipeline blend_pipeline;  /* alpha-blended materials, sorted and blended in the lighting pass */
     Pipeline oit_pipeline;    /* alpha-blended materials, into the OIT targets instead */
+    Pipeline transmission_pipeline; /* transmissive materials, over a copy of the picture (transmission.h) */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
     /* What those draw into (see render_pass.h). The passes are made with the
@@ -215,6 +217,7 @@ typedef struct Renderer {
     VkSampler environment_sampler; /* trilinear, clamped, no anisotropy (see create_nearest_sampler) */
     Ssao ssao;
     Oit oit;       /* weighted blended order-independent transparency */
+    Transmission transmission;
     Fog fog;       /* volumetric fog */
     LightProbes probes; /* indirect light (set probes.batch to 0 to turn off) */
     uint32_t environment_version; /* counts environment changes: the probes bake again */

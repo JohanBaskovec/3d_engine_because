@@ -12,6 +12,13 @@
 //
 // probe.frag defines PROBE: it draws what a light probe sees while baking
 // (see probes.h), lit by the sun and the previous round of probes only.
+// mesh_transmission.frag defines TRANSMISSION: it draws surfaces that let
+// light through, over a copy of what's behind them (see transmission.h).
+//
+// The glTF material extensions add layers: a clear coat (KHR_materials_
+// clearcoat), a sheen (KHR_materials_sheen), transmission and a volume
+// (KHR_materials_transmission, _volume) and the index of refraction
+// (KHR_materials_ior). See Layers below.
 
 #include "scene.glsl"
 
@@ -126,6 +133,38 @@ struct SurfacePoint {
     float alpha2;       // (roughness^2)^2
 };
 
+// The material extensions' layers over the base surface (each off unless its
+// flag is set): a clear coat on top, and a sheen between it and the base.
+struct Layers {
+    bool clearcoat_on;
+    float clearcoat;          // how much of the coat there is, 0..1
+    vec3 clearcoat_n;         // the coat's normal: the geometry's, or the base's normal-mapped one
+    float clearcoat_n_dot_v;
+    float clearcoat_alpha2;
+    float clearcoat_fresnel;  // the share of light the coat reflects towards the eye
+    bool sheen_on;
+    vec3 sheen_color;
+    float sheen_alpha;        // sheen roughness^2
+    float sheen_albedo;       // the share of light the sheen takes from the layers below
+    // Transmission (only used by mesh_transmission.frag):
+    vec3 transmission_color;  // base colour * how much gets through
+    float transmission_alpha2; // the roughness light passing through sees
+};
+
+// Microfacet specular, the two parts besides Fresnel. Normal distribution
+// (GGX / Trowbridge-Reitz): how many microfacets face h.
+float ggx_distribution(float n_dot_h, float a2) {
+    float dd = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * dd * dd);
+}
+
+// Visibility (height-correlated Smith-GGX, with the 1 / (4 NdotL NdotV) folded in).
+float ggx_visibility(float n_dot_l, float n_dot_v, float a2) {
+    float vis_denom = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) +
+                      n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return vis_denom > 0.0 ? 0.5 / vis_denom : 0.0;
+}
+
 // Light reflected towards the eye from light arriving along `l` (towards the
 // light) with unit irradiance at normal incidence: BRDF * cos(theta).
 vec3 direct_light(SurfacePoint s, vec3 l) {
@@ -136,26 +175,79 @@ vec3 direct_light(SurfacePoint s, vec3 l) {
     float v_dot_h = clamp(dot(s.v, h), 0.0, 1.0);
     // Fresnel (Schlick): reflection gets stronger at grazing angles.
     vec3 F = s.f0 + (1.0 - s.f0) * pow(1.0 - v_dot_h, 5.0);
-    // Normal distribution (GGX / Trowbridge-Reitz): how many microfacets face h.
-    float a2 = s.alpha2;
-    float dd = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    float D = a2 / (PI * dd * dd);
-    // Visibility (height-correlated Smith-GGX, with the 1 / (4 NdotL NdotV) folded in).
-    float vis_denom = n_dot_l * sqrt(s.n_dot_v * s.n_dot_v * (1.0 - a2) + a2) +
-                      s.n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    float Vis = vis_denom > 0.0 ? 0.5 / vis_denom : 0.0;
     vec3 diffuse = (1.0 - F) * s.diffuse_color / PI;
-    vec3 specular = F * D * Vis;
+    vec3 specular = F * ggx_distribution(n_dot_h, s.alpha2) * ggx_visibility(n_dot_l, s.n_dot_v, s.alpha2);
     return (diffuse + specular) * n_dot_l;
+}
+
+// Sheen (KHR_materials_sheen): the soft glow of velvet and other cloth at
+// grazing angles, where fibres standing up from the surface catch the light.
+// Its microfacets are those fibres, whose distribution (Estevez and Kulla's
+// "Charlie") favours facets seen edge-on, unlike GGX; the visibility term is
+// Neubelt and Pettineo's, cheap and close enough.
+float sheen_specular(float n_dot_l, float n_dot_v, float n_dot_h, float alpha) {
+    float inv = 1.0 / alpha;
+    float sin2 = max(1.0 - n_dot_h * n_dot_h, 0.0078125); // keeps pow away from 0^big
+    float D = (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * PI);
+    float V = clamp(1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v)), 0.0, 1.0);
+    return D * V;
+}
+
+// direct_light with the material's layers on top. Each layer takes its share
+// of the light first (what it reflects never reaches the ones below):
+//   base * (1 - sheen albedo) + sheen, all * (1 - coat fresnel) + coat.
+vec3 layered_light(SurfacePoint s, Layers m, vec3 l) {
+    vec3 lit = direct_light(s, l);
+    if (m.sheen_on) {
+        float n_dot_l = clamp(dot(s.n, l), 0.0, 1.0);
+        float n_dot_h = clamp(dot(s.n, normalize(l + s.v)), 0.0, 1.0);
+        lit = lit * m.sheen_albedo + m.sheen_color * (sheen_specular(n_dot_l, s.n_dot_v, n_dot_h, m.sheen_alpha) * n_dot_l);
+    }
+    if (m.clearcoat_on) {
+        // A clear dielectric (IOR 1.5, so F0 = 0.04) with its own roughness.
+        float n_dot_l = clamp(dot(m.clearcoat_n, l), 0.0, 1.0);
+        vec3 h = normalize(l + s.v);
+        float n_dot_h = clamp(dot(m.clearcoat_n, h), 0.0, 1.0);
+        float F = 0.04 + 0.96 * pow(1.0 - clamp(dot(s.v, h), 0.0, 1.0), 5.0);
+        float a2 = m.clearcoat_alpha2;
+        float coat = F * ggx_distribution(n_dot_h, a2) * ggx_visibility(n_dot_l, m.clearcoat_n_dot_v, a2) * n_dot_l;
+        lit = lit * (1.0 - m.clearcoat * m.clearcoat_fresnel) + vec3(m.clearcoat * coat);
+    }
+    return lit;
+}
+
+// Light from behind a transmissive surface, coming through it towards the
+// eye (KHR_materials_transmission's BTDF), with unit irradiance. The same
+// microfacets that reflect light refract it: mirroring `l` through the
+// surface turns this into the reflection case, with what Fresnel doesn't
+// reflect getting through. For smooth glass this is a small sharp image of
+// the light; frosted glass spreads it into a glow.
+vec3 transmitted_direct_light(SurfacePoint s, Layers m, vec3 l) {
+    float n_dot_l = dot(s.n, l);
+    if (n_dot_l >= 0.0 || m.transmission_color == vec3(0.0)) return vec3(0.0); // the light is in front
+    vec3 l_mirror = l - 2.0 * n_dot_l * s.n;
+    vec3 h = normalize(l_mirror + s.v);
+    float n_dot_h = clamp(dot(s.n, h), 0.0, 1.0);
+    float v_dot_h = clamp(dot(s.v, h), 0.0, 1.0);
+    vec3 F = s.f0 + (1.0 - s.f0) * pow(1.0 - v_dot_h, 5.0);
+    float a2 = m.transmission_alpha2;
+    float through = ggx_distribution(n_dot_h, a2) * ggx_visibility(-n_dot_l, s.n_dot_v, a2) * -n_dot_l;
+    return (1.0 - F) * m.transmission_color * through;
 }
 
 // Light from light_buffer.lights[i] (glTF KHR_lights_punctual falloff).
 // `ng` is the geometric normal, for the shadow lookup.
-vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos, vec3 ng) {
+vec3 punctual_light(SurfacePoint s, Layers m, uint i, vec3 world_pos, vec3 ng) {
     Light light = light_buffer.lights[i];
     uint type = uint(light.direction_type.w);
     vec3 dir = light.direction_type.xyz; // the way the light travels
-    if (type == LIGHT_DIRECTIONAL) return direct_light(s, -dir) * light.color.rgb;
+#ifdef TRANSMISSION
+    if (type == LIGHT_DIRECTIONAL) {
+        return (layered_light(s, m, -dir) + transmitted_direct_light(s, m, -dir)) * light.color.rgb;
+    }
+#else
+    if (type == LIGHT_DIRECTIONAL) return layered_light(s, m, -dir) * light.color.rgb;
+#endif
 
     vec3 to_light = light.position_range.xyz - world_pos;
     float d2 = max(dot(to_light, to_light), 1e-4);
@@ -167,9 +259,18 @@ vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos, vec3 ng) {
     // Spot cone (for point lights the scale is 0 and the offset 1: no cone).
     float cone = clamp(dot(dir, -l) * light.spot.x + light.spot.y, 0.0, 1.0);
     if (cone <= 0.0) return vec3(0.0);
-    vec3 lit = direct_light(s, l);
+    vec3 lit = layered_light(s, m, l);
+#ifdef TRANSMISSION
+    // Light coming through from behind, its shadow looked up on that side.
+    vec3 through = transmitted_direct_light(s, m, l);
+    vec3 radiance = light.color.rgb * (window / d2 * cone * cone);
+    if (lit != vec3(0.0)) lit *= local_shadow(light, world_pos, ng);
+    if (through != vec3(0.0)) lit += through * local_shadow(light, world_pos, -ng);
+    return lit * radiance;
+#else
     if (lit == vec3(0.0)) return lit; // facing away: no need for the shadow
     return lit * light.color.rgb * (window / d2 * cone * cone) * local_shadow(light, world_pos, ng);
+#endif
 }
 
 // --- Light probes --------------------------------------------------------------
@@ -247,8 +348,33 @@ void write_oit(vec3 color, float alpha) {
 }
 #endif
 
+#ifdef TRANSMISSION
+// --- Transmission ---------------------------------------------------------------
+
+// The light that comes through a transmissive surface (KHR_materials_
+// transmission) from behind it: read from transmission_map, a copy of the
+// picture drawn so far (see transmission.h). Rays bend as they enter
+// (refraction, by the index of refraction) and, through a volume of
+// `thickness` (KHR_materials_volume), come out a little further along: the
+// copy is read where that exit point lands on screen. A rough surface
+// scatters them, so it reads a blurrier mip, more so the more it bends light.
+// Inside the volume, light is absorbed exponentially with distance (Beer and
+// Lambert's law): after `attenuation distance` it has become the attenuation
+// colour.
+vec3 transmitted_light(vec3 n, vec3 v, float roughness, float thickness) {
+    vec3 dir = refract(-v, n, 1.0 / material.ior);
+    vec3 exit = v_world_position + dir * thickness; // thin-walled (0): straight behind
+    vec4 clip = scene.view_proj * vec4(exit, 1.0);
+    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    float lod = float(textureQueryLevels(transmission_map) - 1) * roughness * clamp(material.ior * 2.0 - 2.0, 0.0, 1.0);
+    vec3 behind = textureLod(transmission_map, uv, lod).rgb;
+    if (material.transmission.z > 0.0) behind *= pow(material.attenuation.rgb, vec3(thickness * material.transmission.z));
+    return behind;
+}
+#endif
+
 void main() {
-    vec4 base = texture(base_color_texture, v_uv) * material.base_color_factor * v_color;
+    vec4 base = texture(base_color_texture, material_uv(SLOT_BASE_COLOR, v_uv)) * material.base_color_factor * v_color;
     if (base.a < material.alpha_cutoff) discard;
 #ifdef PROBE
     // The back of a one-sided surface: the probe is inside something. Alpha 0
@@ -262,18 +388,14 @@ void main() {
     vec3 n = shading_normal();
     // Light the back of double-sided surfaces as if it were the front.
     if (!gl_FrontFacing) n = -n;
+    vec3 ng = normalize(v_normal) * (gl_FrontFacing ? 1.0 : -1.0);
 
-    vec4 mr = texture(metallic_roughness_texture, v_uv);
+    vec4 mr = texture(metallic_roughness_texture, material_uv(SLOT_METALLIC_ROUGHNESS, v_uv));
     float metallic = clamp(material.pbr.x * mr.b, 0.0, 1.0);
     // Very low roughness makes the sun's highlight a sub-pixel point; clamp a little.
     float roughness = clamp(material.pbr.y * mr.g, 0.04, 1.0);
     float alpha = roughness * roughness;
     float alpha2 = alpha * alpha;
-
-    // Metals have no diffuse colour; their base colour tints the reflection
-    // instead. Dielectrics reflect ~4% of light at normal incidence.
-    vec3 diffuse_color = base.rgb * (1.0 - metallic);
-    vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
 
 #ifdef PROBE
     vec3 eye = faces.eye[(v_probe_face >> 1) / 6u].xyz;
@@ -282,23 +404,69 @@ void main() {
 #endif
     vec3 v = normalize(eye - v_world_position);
     float n_dot_v = clamp(abs(dot(n, v)), 1e-4, 1.0);
+
+    // --- Material extensions ------------------------------------------------
+    Layers m = Layers((material.flags & MATERIAL_FLAG_CLEARCOAT) != 0u, 0.0, ng, 1.0, 1.0, 0.0,
+                      (material.flags & MATERIAL_FLAG_SHEEN) != 0u, vec3(0.0), 1.0, 1.0, vec3(0.0), 1.0);
+    float transmission = 0.0, thickness = 0.0, clearcoat_roughness = 0.0, sheen_roughness = 0.0;
+    if ((material.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_TRANSMISSION)) != 0u) {
+        vec4 layers = texture(layers_texture, material_uv(SLOT_LAYERS, v_uv));
+        m.clearcoat = material.clearcoat.x * layers.r;
+        clearcoat_roughness = clamp(material.clearcoat.y * layers.g, 0.04, 1.0);
+        transmission = material.transmission.x * layers.b;
+        thickness = material.transmission.y * layers.a;
+    }
+    if (m.clearcoat_on) {
+        if ((material.flags & MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP) != 0u) m.clearcoat_n = n;
+        m.clearcoat_n_dot_v = clamp(abs(dot(m.clearcoat_n, v)), 1e-4, 1.0);
+        float a = clearcoat_roughness * clearcoat_roughness;
+        m.clearcoat_alpha2 = a * a;
+        m.clearcoat_fresnel = 0.04 + 0.96 * pow(1.0 - m.clearcoat_n_dot_v, 5.0);
+    }
+    if (m.sheen_on) {
+        vec4 sheen = texture(sheen_texture, material_uv(SLOT_SHEEN, v_uv));
+        m.sheen_color = material.sheen.rgb * sheen.rgb;
+        sheen_roughness = clamp(material.sheen.a * sheen.a, 0.07, 1.0);
+        m.sheen_alpha = sheen_roughness * sheen_roughness;
+        // What the sheen reflects, over every direction (brdf_lut's blue
+        // channel), is light the layers below don't get.
+        float e = texture(brdf_lut, vec2(n_dot_v, sheen_roughness)).b;
+        m.sheen_albedo = 1.0 - max(m.sheen_color.r, max(m.sheen_color.g, m.sheen_color.b)) * e;
+    }
+
+    // Metals have no diffuse colour; their base colour tints the reflection
+    // instead. Dielectrics reflect a few percent of light at normal incidence
+    // (4% for the usual IOR of 1.5). Light a dielectric lets through
+    // (transmission) isn't scattered back out as diffuse light.
+    vec3 diffuse_color = base.rgb * (1.0 - metallic) * (1.0 - transmission);
+    vec3 f0 = mix(vec3(material.f0), base.rgb, metallic);
     SurfacePoint s = SurfacePoint(n, v, n_dot_v, diffuse_color, f0, alpha2);
 
     // --- Direct light from the sun, with shadows ---------------------------
     vec3 l = normalize(scene.sun_direction.xyz);
     float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
-    vec3 ng = normalize(v_normal) * (gl_FrontFacing ? 1.0 : -1.0);
     int cascade = -1;
     float shadow = n_dot_l > 0.0 ? sun_shadow(v_world_position, ng, cascade) : 1.0;
-    vec3 color = direct_light(s, l) * scene.sun_color.rgb * shadow;
+    vec3 color = layered_light(s, m, l) * scene.sun_color.rgb * shadow;
+#ifdef TRANSMISSION
+    // Light passing through bends like the reflection of a rougher surface,
+    // the more so the more it is refracted (as the glTF sample viewer does).
+    float alpha_through = alpha * clamp(material.ior * 2.0 - 2.0, 0.0, 1.0);
+    m.transmission_color = base.rgb * ((1.0 - metallic) * transmission);
+    m.transmission_alpha2 = max(alpha_through * alpha_through, 1e-7);
+    if (n_dot_l <= 0.0) {
+        int unused;
+        color += transmitted_direct_light(s, m, l) * scene.sun_color.rgb * sun_shadow(v_world_position, -ng, unused);
+    }
+#endif
 
 #ifndef PROBE
     // --- Other lights ------------------------------------------------------
     uint light_count = uint(scene.light_info.x);
-    for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, i, v_world_position, ng);
+    for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, m, i, v_world_position, ng);
 #endif
 
-    float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, v_uv).r - 1.0);
+    float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, material_uv(SLOT_OCCLUSION, v_uv)).r - 1.0);
 #ifdef PROBE
     // --- Light from the previous round of probes (none in the first) -------
     // Only diffuse: reflections hardly change what reaches a probe.
@@ -320,6 +488,10 @@ void main() {
     if (scene.ao.z != 0.0 && (material.flags & MATERIAL_FLAG_BLEND) == 0u) {
         occlusion *= pow(texelFetch(ao_map, ivec2(gl_FragCoord.xy), 0).r, scene.ao.y);
     }
+    // How much of the environment's reflections get through (light probes dim
+    // them where the sky is hidden; see below), times its intensity.
+    float reflections = scene.environment.x;
+    vec3 base_ambient;
     if (scene.probe_origin.w != 0.0) {
         // With light probes, they give the diffuse light instead: the sky they
         // could see, and light bounced off the scene. Their light already
@@ -333,14 +505,40 @@ void main() {
         float open = dot(irradiance, luma) * scene.environment.x;
         float specular_occlusion = clamp(dot(probe, luma) / max(open, 1e-6), 0.0, 1.0);
         vec3 specular = prefiltered * (f0 * brdf.x + brdf.y) * scene.environment.x * specular_occlusion;
-        color += (diffuse_color * probe + specular) * occlusion;
+        base_ambient = (diffuse_color * probe + specular) * occlusion;
+        reflections *= specular_occlusion;
     } else {
-        color += ambient * occlusion * scene.environment.x;
+        base_ambient = ambient * occlusion * scene.environment.x;
     }
+#ifdef TRANSMISSION
+    // What a dielectric doesn't reflect it lets through, tinted by its colour.
+    vec3 reflectance = f0 * brdf.x + brdf.y;
+    base_ambient += (1.0 - reflectance) * base.rgb * ((1.0 - metallic) * transmission) *
+                    transmitted_light(n, v, roughness, thickness);
+#endif
+    // The layers take their share of the environment's light too: the sheen
+    // reflects the environment blurred by its roughness, scaled by its
+    // albedo; the coat reflects it like any smooth dielectric.
+    if (m.sheen_on) {
+        vec3 sheen_env = textureLod(prefiltered_map, reflected, sheen_roughness * scene.environment.y).rgb;
+        float e = texture(brdf_lut, vec2(n_dot_v, sheen_roughness)).b;
+        base_ambient = base_ambient * m.sheen_albedo + m.sheen_color * sheen_env * (e * reflections * occlusion);
+    }
+    if (m.clearcoat_on) {
+        vec3 coat_dir = reflect(-v, m.clearcoat_n);
+        vec3 coat_env = textureLod(prefiltered_map, coat_dir, clearcoat_roughness * scene.environment.y).rgb;
+        vec2 coat_brdf = texture(brdf_lut, vec2(m.clearcoat_n_dot_v, clearcoat_roughness)).rg;
+        base_ambient = base_ambient * (1.0 - m.clearcoat * m.clearcoat_fresnel) +
+                       coat_env * ((0.04 * coat_brdf.x + coat_brdf.y) * m.clearcoat * reflections * occlusion);
+    }
+    color += base_ambient;
 #endif
 
     // --- Emission ----------------------------------------------------------
-    color += texture(emissive_texture, v_uv).rgb * material.emissive_factor.rgb;
+    // (Seen through the coat, which reflects part of it back in.)
+    vec3 emission = texture(emissive_texture, material_uv(SLOT_EMISSIVE, v_uv)).rgb * material.emissive_factor.rgb;
+    if (m.clearcoat_on) emission *= 1.0 - m.clearcoat * m.clearcoat_fresnel;
+    color += emission;
 
     // Debug view: tint each cascade (red, green, blue, yellow).
     if (scene.shadow.w != 0.0 && n_dot_l > 0.0 && cascade >= 0) {
@@ -354,6 +552,10 @@ void main() {
     out_color = vec4(color, 1.0); // alpha 1: a surface's front (probe_sh.comp)
 #elif defined(OIT)
     write_oit(color, base.a);
+#elif defined(TRANSMISSION)
+    // The picture behind is already in the colour: blend only what alpha
+    // (blend mode) asks for.
+    out_color = vec4(color, (material.flags & MATERIAL_FLAG_BLEND) != 0u ? base.a : 1.0);
 #else
     out_color = vec4(color, base.a);
 #endif

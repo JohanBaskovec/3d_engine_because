@@ -74,7 +74,13 @@ works, slowly: the demo runs at about 8 fps.
   `--no-oit`. Both fragment shaders include `mesh.glsl`, where shading changes go. Pixel checks
   of scenes with transparency (the demo, AlphaBlendModeTest) should look at both modes.
 - **Shared GPU structs**: `SceneData` (std140, vec4 and mat4 members only) and `GpuLight`
-  (std430) exist in both C (`renderer.h`) and GLSL (`scene.glsl`). Change both together.
+  (std430) exist in both C (`renderer.h`) and GLSL (`scene.glsl`), `MaterialData` in
+  `model.c` and `material.glsl`. Change both together.
+- **Sixteen samplers**: a mesh's fragment shader sees set 0's images (9) and the material's
+  textures (7): exactly the 16 that `maxPerStageDescriptorSamplers` guarantees and some phones
+  stop at. A `_Static_assert` in `renderer.c` checks it, but lavapipe and the validation layers
+  won't: a new texture in either set means packing or removing another (the loader packs the
+  material extensions' maps, `pack_textures`).
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`
   in `renderer.c`, `postfx_create`, the model's material pool). Desktop drivers and the
   validation layers don't enforce pool sizes, but phone drivers do
@@ -121,6 +127,12 @@ works, slowly: the demo runs at about 8 fps.
   shadow map): a new set 0 binding goes in both (`write_scene_image`), and the pool counts
   both. The bake draws with `probe.frag` = `mesh.glsl` with `PROBE` defined: shading changes
   that read screen-space or per-frame data (SSAO, the lights) must stay out of that path.
+- **Transmission** (`transmission.c`): transmissive materials (`Material.transmissive`) stay
+  out of the prepass, shadows, probes and OIT (`material_is_solid`), and are drawn after the
+  lighting pass over a copy of its picture, only when one is in view. Pixel checks of scenes
+  with transmission (the Lamp's shade) change with the lighting pass's last draws too.
+  Khronos test models for the material extensions are in `fetch_sample_models.sh`'s default
+  list.
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

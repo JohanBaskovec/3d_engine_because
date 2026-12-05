@@ -370,8 +370,8 @@ static void record_casters(Renderer* r, VkCommandBuffer cmd, Mat4 view_proj, Cas
     for (uint32_t i = 0; i < r->draw_count; ++i) {
         const FrameDraw* fd = &r->draws[i];
         const Material* mat = fd->material;
-        /* Transparent surfaces don't cast shadows (yet). */
-        if (mat->alpha_mode == ALPHA_MODE_BLEND) continue;
+        /* Transparent and transmissive surfaces don't cast shadows (yet). */
+        if (!material_is_solid(mat)) continue;
         if (!test(fd, user, layer)) continue;
 
         if (fd->vertex_buffer != bound_vertices) {

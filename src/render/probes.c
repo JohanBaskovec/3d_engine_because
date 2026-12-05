@@ -362,9 +362,9 @@ static void draw_faces(Renderer* r, LightProbes* p, VkCommandBuffer cmd, const P
         for (uint32_t i = 0; i < r->draw_count; ++i) {
             const FrameDraw* fd = &r->draws[i];
             const Material* mat = fd->material;
-            /* Transparent surfaces would need sorting, and mostly let light
-             * through: they're left out. */
-            if (mat->alpha_mode == ALPHA_MODE_BLEND) continue;
+            /* Transparent and transmissive surfaces would need sorting, and
+             * mostly let light through: they're left out. */
+            if (!material_is_solid(mat)) continue;
             if (!box_visible(planes, fd->world_min, fd->world_max)) continue;
             /* Nothing is culled: the back of a one-sided surface means the
              * probe is inside something (see probe_sh.comp), and the shader

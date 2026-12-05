@@ -164,7 +164,14 @@ static void create_frames(Renderer* r) {
 #define SCENE_LIGHT_BINDING 7
 #define SCENE_LOCAL_SHADOW_BINDING 8
 #define SCENE_PROBE_BINDING 9
-#define SCENE_BINDING_COUNT 10
+#define SCENE_TRANSMISSION_BINDING 10
+#define SCENE_BINDING_COUNT 11
+/* Every binding but the scene data and the lights is an image. With the
+ * material's, that's what a mesh's fragment shader sees: no more than some
+ * phones allow (see MATERIAL_SAMPLER_BUDGET in model.h). */
+#define SCENE_SAMPLER_COUNT (SCENE_BINDING_COUNT - 2)
+_Static_assert(SCENE_SAMPLER_COUNT + MATERIAL_TEXTURE_COUNT <= MATERIAL_SAMPLER_BUDGET,
+               "too many samplers for some phones' fragment shaders");
 #define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 #define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
 
@@ -263,7 +270,7 @@ static void create_descriptors(Renderer* r) {
     const uint32_t sets = 2 * FRAMES_IN_FLIGHT;
     VkDescriptorPoolSize pool_sizes[3] = {
         {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = sets},
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sets * (SCENE_BINDING_COUNT - 2)},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sets * SCENE_SAMPLER_COUNT},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = sets},
     };
     VkDescriptorPoolCreateInfo pool_info = {
@@ -397,7 +404,9 @@ static void create_targets(Renderer* r) {
     gpu_image_create(ctx, extent, 1, r->depth_format,
                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_DEPTH_BIT, &r->depth);
-    gpu_image_create(ctx, extent, 1, HDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    /* Copied from by the transmission pass. */
+    gpu_image_create(ctx, extent, 1, HDR_FORMAT,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr_target);
     gpu_image_create(ctx, extent, 1, NORMAL_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &r->normal_target);
@@ -407,18 +416,23 @@ static void create_targets(Renderer* r) {
     ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
     oit_resize(ctx, &r->oit, extent, r->depth.view, r->nearest_sampler);
     fog_resize(ctx, &r->fog, extent, r->depth.view, r->nearest_sampler);
+    transmission_resize(ctx, &r->transmission, extent, r->hdr_target.view, r->depth.view);
 
     postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
     write_scene_image(r, SCENE_AO_BINDING, r->nearest_sampler, r->ssao.result.view,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+    /* Trilinear and clamped, like the environment maps. */
+    write_scene_image(r, SCENE_TRANSMISSION_BINDING, r->environment_sampler, r->transmission.background.view,
+                      VK_IMAGE_LAYOUT_GENERAL, true);
 }
 
 static void destroy_targets(Renderer* r) {
     vkDestroyFramebuffer(r->ctx.device, r->prepass_framebuffer, NULL);
     vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
     oit_destroy_targets(&r->ctx, &r->oit);
+    transmission_destroy_targets(&r->ctx, &r->transmission);
     gpu_image_destroy(&r->ctx, &r->hdr_target);
     gpu_image_destroy(&r->ctx, &r->normal_target);
     gpu_image_destroy(&r->ctx, &r->depth);
@@ -500,6 +514,15 @@ static void create_pipelines(Renderer* r) {
     desc.alpha_blend = true;
     pipeline_create(&r->ctx, &desc, &r->blend_pipeline);
 
+    /* Transmissive surfaces after the lighting pass, over a copy of its
+     * picture, writing depth so the nearest wins (see transmission.h).
+     * Blending only matters for those that are also alpha-blended. */
+    desc.fragment_shader_path = SHADER_DIR "/mesh_transmission.frag.spv";
+    desc.render_pass = r->transmission.pass;
+    desc.depth_write = true;
+    pipeline_create(&r->ctx, &desc, &r->transmission_pipeline);
+    desc.depth_write = false;
+
     /* Or, with OIT, into the accumulation targets (see oit.h), after the
      * prepass and before lighting. */
     desc.fragment_shader_path = SHADER_DIR "/mesh_oit.frag.spv";
@@ -535,6 +558,7 @@ static void destroy_pipelines(Renderer* r) {
     pipeline_destroy(&r->ctx, &r->opaque_pipeline);
     pipeline_destroy(&r->ctx, &r->blend_pipeline);
     pipeline_destroy(&r->ctx, &r->oit_pipeline);
+    pipeline_destroy(&r->ctx, &r->transmission_pipeline);
     oit_destroy_pipelines(&r->ctx, &r->oit);
     fog_destroy_pipelines(&r->ctx, &r->fog);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
@@ -624,6 +648,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     write_probe_descriptors(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     oit_create(&r->ctx, r->depth_format, &r->oit);
+    transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
@@ -665,6 +690,7 @@ void renderer_shutdown(Renderer* r) {
     destroy_pipelines(r);
     ssao_destroy(ctx, &r->ssao);
     oit_destroy(ctx, &r->oit);
+    transmission_destroy(ctx, &r->transmission);
     fog_destroy(ctx, &r->fog);
     probes_destroy(ctx, &r->probes);
     postfx_destroy(ctx, &r->postfx);
@@ -951,7 +977,19 @@ static float mat4_determinant3(Mat4 m) {
     return vec3_dot(r0, vec3_cross(r1, r2));
 }
 
-typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED, DRAW_OIT } DrawPass;
+typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED, DRAW_OIT, DRAW_TRANSMISSION } DrawPass;
+
+/* Whether a material is drawn in a pass. */
+static bool draws_in(const Material* m, DrawPass pass) {
+    switch (pass) {
+        case DRAW_PREPASS:
+        case DRAW_OPAQUE: return material_is_solid(m);
+        case DRAW_BLENDED:
+        case DRAW_OIT: return m->alpha_mode == ALPHA_MODE_BLEND && !m->transmissive;
+        case DRAW_TRANSMISSION: return m->transmissive;
+    }
+    return false;
+}
 
 /* How a draw is deformed by the compute pass, if at all. */
 typedef struct Deform {
@@ -1196,18 +1234,19 @@ static int compare_back_to_front(const void* a, const void* b) {
 }
 
 /* Draws this frame's opaque (and alpha-masked) primitives, for the prepass
- * or the lighting pass, or its blended primitives. Blended primitives don't
- * write depth, so each must be blended over everything behind it: they are
- * drawn farthest first, by the distance from the camera to their bounds'
- * centre. Sorting whole primitives can't untangle ones that overlap each
- * other in depth; that is what OIT is for (DRAW_OIT, the same primitives
- * into its targets, where order doesn't matter). */
+ * or the lighting pass, or its blended primitives, or its transmissive ones.
+ * Blended primitives don't write depth, so each must be blended over
+ * everything behind it: they are drawn farthest first, by the distance from
+ * the camera to their bounds' centre. Sorting whole primitives can't untangle
+ * ones that overlap each other in depth; that is what OIT is for (DRAW_OIT,
+ * the same primitives into its targets, where order doesn't matter).
+ * Transmissive primitives are sorted the same way. */
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     const Pipeline* pipeline = pass == DRAW_PREPASS   ? &r->prepass_pipeline
                                : pass == DRAW_OPAQUE  ? &r->opaque_pipeline
                                : pass == DRAW_BLENDED ? &r->blend_pipeline
-                                                      : &r->oit_pipeline;
-    bool blended = pass == DRAW_BLENDED || pass == DRAW_OIT;
+                               : pass == DRAW_OIT     ? &r->oit_pipeline
+                                                      : &r->transmission_pipeline;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     VkBuffer bound_vertices = VK_NULL_HANDLE, bound_indices = VK_NULL_HANDLE;
     const Material* bound_material = NULL;
@@ -1219,14 +1258,16 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     Vec3 eye = r->frame_camera.position;
     for (uint32_t i = 0; i < r->draw_count; ++i) {
         const FrameDraw* fd = &r->draws[i];
-        if ((fd->material->alpha_mode == ALPHA_MODE_BLEND) != blended) continue;
+        if (!draws_in(fd->material, pass)) continue;
         if (pass != DRAW_PREPASS) ++r->stats_total;
         if (!box_visible(r->frustum, fd->world_min, fd->world_max)) continue;
         if (pass != DRAW_PREPASS) ++r->stats_drawn;
         Vec3 to_center = vec3_sub(vec3_scale(vec3_add(fd->world_min, fd->world_max), 0.5f), eye);
         sorted[count++] = (SortedDraw){.key = vec3_dot(to_center, to_center), .index = i};
     }
-    if (pass == DRAW_BLENDED) qsort(sorted, count, sizeof(SortedDraw), compare_back_to_front);
+    if (pass == DRAW_BLENDED || pass == DRAW_TRANSMISSION) {
+        qsort(sorted, count, sizeof(SortedDraw), compare_back_to_front);
+    }
 
     for (uint32_t n = 0; n < count; ++n) {
         const FrameDraw* fd = &r->draws[sorted[n].index];
@@ -1309,13 +1350,11 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
-/* Whether any blended primitive is in view. */
-static bool blended_in_view(const Renderer* r) {
+/* Whether any primitive of a pass is in view. */
+static bool pass_in_view(const Renderer* r, DrawPass pass) {
     for (uint32_t i = 0; i < r->draw_count; ++i) {
         const FrameDraw* fd = &r->draws[i];
-        if (fd->material->alpha_mode == ALPHA_MODE_BLEND && box_visible(r->frustum, fd->world_min, fd->world_max)) {
-            return true;
-        }
+        if (draws_in(fd->material, pass) && box_visible(r->frustum, fd->world_min, fd->world_max)) return true;
     }
     return false;
 }
@@ -1344,7 +1383,6 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
  * With `fog`, the fog goes over everything. */
 static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit, bool fog) {
     FrameData* f = &r->frames[r->frame_index];
-    GpuImage* depth = &r->depth;
 
     /* The previous frame's bloom and tone mapping may still be reading it. */
     image_barrier(cmd, r->hdr_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1372,8 +1410,38 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit, boo
      * opaque surface behind them: close enough, as fog changes slowly. */
     if (fog) fog_composite(&r->fog, cmd);
     vkCmdEndRenderPass(cmd);
+}
 
-    /* The pass stores depth (see create_pipelines), which counts as a write:
+/* Transmission pass: the transmissive surfaces in view, over a copy of the
+ * lighting pass's picture (see transmission.h). */
+static void record_transmission_pass(Renderer* r, VkCommandBuffer cmd) {
+    FrameData* f = &r->frames[r->frame_index];
+    GpuImage* depth = &r->depth;
+    /* This pass writes depth (see transmission.c), after the lighting pass's
+     * store, which counts as a write too. */
+    const VkAccessFlags depth_access =
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, k_depth_stages, depth_access,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    transmission_begin(&r->transmission, cmd, r->hdr_target.handle, r->render_extent);
+    set_viewport(cmd, r->render_extent);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->transmission_pipeline.layout, 0, 1,
+                            &f->scene_set, 0, NULL);
+    draw_queue_pass(r, cmd, DRAW_TRANSMISSION);
+    transmission_end(&r->transmission, cmd);
+    /* Back to the layout everything after reads it in (finish_lighting
+     * makes the writes visible). */
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), k_depth_stages, depth_access,
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, depth_access,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+}
+
+/* After the lighting pass (and the transmission pass, if any): the picture
+ * and depth go to the compute and fragment shaders that read them. */
+static void finish_lighting(Renderer* r, VkCommandBuffer cmd) {
+    GpuImage* depth = &r->depth;
+    /* The passes store depth (see create_pipelines), which counts as a write:
      * finish it before auto exposure's compute shader reads depth. */
     image_barrier(cmd, depth->handle, depth_aspect(depth->format), VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1477,9 +1545,11 @@ void renderer_end_frame(Renderer* r) {
     write_timestamp(r, f, GPU_TIMER_FOG);
     /* With nothing transparent in view, OIT would only cost a clear and a
      * full-screen pass: skip it. */
-    bool oit = r->use_oit && blended_in_view(r);
+    bool oit = r->use_oit && pass_in_view(r, DRAW_OIT);
     if (oit) record_oit_pass(r, f->cmd);
     record_lighting_pass(r, f->cmd, oit, fog);
+    if (pass_in_view(r, DRAW_TRANSMISSION)) record_transmission_pass(r, f->cmd);
+    finish_lighting(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_LIGHTING);
     double now = window_time();
     float dt = r->last_frame_time > 0.0 ? (float)(now - r->last_frame_time) : 0.0f;

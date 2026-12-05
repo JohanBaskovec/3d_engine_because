@@ -12,6 +12,19 @@
 #include "core/log.h"
 #include "render/geometry.h"
 #include "render/renderer.h"
+#include "stb/stb_image.h"
+
+/* A texture packed from channels of others (see pack_textures). */
+typedef struct PackKey {
+    int32_t image[4];   /* per channel: the cgltf image it comes from, or -1 */
+    int32_t channel[4]; /* and which of its channels */
+    bool srgb;
+} PackKey;
+
+typedef struct PackedTexture {
+    PackKey key;
+    int32_t texture; /* builder texture index, or -1 if it couldn't be made */
+} PackedTexture;
 
 typedef struct LoadContext {
     Renderer* r;
@@ -39,6 +52,9 @@ typedef struct LoadContext {
     uint32_t animation_count;
     float* rest_weights; /* morph target weights of every node */
     uint32_t weight_count;
+
+    PackedTexture* packed;
+    uint32_t packed_count, packed_capacity;
 } LoadContext;
 
 /* ---------------------------------------------------------------------------
@@ -62,38 +78,45 @@ static char* resolve_relative_path(const char* base_file, const char* uri) {
     return out;
 }
 
-static bool load_image(LoadContext* lc, const cgltf_image* image, bool srgb, Texture* out) {
-    GpuContext* ctx = &lc->r->ctx;
-
-    /* Embedded in a buffer (typical for .glb). */
+/* The encoded bytes (PNG, JPEG) of an image: in one of the file's buffers
+ * (typical for .glb), in a base64 data URI, or in a file next to the .gltf.
+ * Bytes that had to be read or decoded are returned in *owned too, for the
+ * caller to free. */
+static const void* image_bytes(LoadContext* lc, const cgltf_image* image, size_t* size, void** owned) {
+    *owned = NULL;
     if (image->buffer_view) {
         const cgltf_buffer_view* view = image->buffer_view;
-        if (!view->buffer->data) return false;
-        const uint8_t* bytes = (const uint8_t*)view->buffer->data + view->offset;
-        return texture_load_from_memory(ctx, bytes, view->size, srgb, out);
+        if (!view->buffer->data) return NULL;
+        *size = view->size;
+        return (const uint8_t*)view->buffer->data + view->offset;
     }
-    if (!image->uri) return false;
+    if (!image->uri) return NULL;
 
-    /* Embedded as a base64 data URI. */
     if (strncmp(image->uri, "data:", 5) == 0) {
         const char* comma = strstr(image->uri, ";base64,");
-        if (!comma) return false;
+        if (!comma) return NULL;
         const char* b64 = comma + 8;
         size_t b64_len = strlen(b64);
         size_t padding = (b64_len > 0 && b64[b64_len - 1] == '=') + (b64_len > 1 && b64[b64_len - 2] == '=');
-        size_t size = b64_len / 4 * 3 - padding;
-        void* bytes = NULL;
+        *size = b64_len / 4 * 3 - padding;
         cgltf_options options = {0};
-        if (cgltf_load_buffer_base64(&options, size, b64, &bytes) != cgltf_result_success) return false;
-        bool ok = texture_load_from_memory(ctx, bytes, size, srgb, out);
-        free(bytes);
-        return ok;
+        if (cgltf_load_buffer_base64(&options, *size, b64, owned) != cgltf_result_success) return NULL;
+        return *owned;
     }
 
-    /* A file next to the .gltf. */
     char* file_path = resolve_relative_path(lc->path, image->uri);
-    bool ok = texture_load_from_file(ctx, file_path, srgb, out);
+    *owned = file_read_all(file_path, size);
+    if (!*owned) LOG_WARN("Could not read image '%s'", file_path);
     free(file_path);
+    return *owned;
+}
+
+static bool load_image(LoadContext* lc, const cgltf_image* image, bool srgb, Texture* out) {
+    size_t size = 0;
+    void* owned = NULL;
+    const void* bytes = image_bytes(lc, image, &size, &owned);
+    bool ok = bytes && texture_load_from_memory(&lc->r->ctx, bytes, size, srgb, out);
+    free(owned);
     return ok;
 }
 
@@ -108,24 +131,54 @@ static VkSamplerAddressMode to_vk_wrap(cgltf_wrap_mode mode) {
 /* Resolves a glTF texture reference into a MaterialTexture, loading the image
  * on first use. Colour textures must be sRGB, data textures linear; the same
  * image used both ways is loaded twice. */
-static MaterialTexture texture_for_view(LoadContext* lc, const cgltf_texture_view* view, bool srgb) {
-    MaterialTexture mt = {
-        .index = -1,
-        .wrap_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-        .wrap_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-    };
-    if (!view->texture) return mt;
+/* KHR_texture_transform: texture coordinates are scaled, then rotated, then
+ * moved, uv' = T * R * S * (u, v, 1), as one 2x3 matrix. (The rotation is
+ * clockwise in the image, which has v pointing down.) */
+static void set_uv_transform(MaterialTexture* mt, const cgltf_texture_view* view) {
+    if (!view->has_transform) return;
+    const cgltf_texture_transform* t = &view->transform;
+    float c = cosf(t->rotation), s = sinf(t->rotation);
+    float m[2][3] = {{c * t->scale[0], s * t->scale[1], t->offset[0]},
+                     {-s * t->scale[0], c * t->scale[1], t->offset[1]}};
+    memcpy(mt->uv_transform, m, sizeof(m));
+}
+
+/* The texture view's image, or NULL (logged) if it has none we can use. */
+static const cgltf_image* view_image(const cgltf_texture_view* view) {
+    if (!view || !view->texture) return NULL;
     const cgltf_texture* tex = view->texture;
     if (!tex->image) {
         LOG_WARN("Texture '%s' uses an unsupported image format (KTX2/WebP); ignoring it",
                  tex->name ? tex->name : "?");
-        return mt;
+        return NULL;
     }
-    if (view->texcoord != 0) LOG_WARN("Only TEXCOORD_0 is supported; a texture asks for TEXCOORD_%d", view->texcoord);
+    /* Only the first set of texture coordinates is loaded. A texture laid out
+     * on another (often a baked occlusion map) would come out scrambled on
+     * the first: better without it. A texture transform can pick the set. */
+    int texcoord = view->has_transform && view->transform.has_texcoord ? view->transform.texcoord : view->texcoord;
+    if (texcoord != 0) {
+        LOG_WARN("Only TEXCOORD_0 is supported; ignoring a texture on TEXCOORD_%d", texcoord);
+        return NULL;
+    }
+    return tex->image;
+}
+
+/* Wrap modes and texture transform: how a texture view is sampled. */
+static MaterialTexture view_sampling(const cgltf_texture_view* view) {
+    MaterialTexture mt = material_texture_none();
+    const cgltf_texture* tex = view->texture;
     if (tex->sampler) {
         mt.wrap_u = to_vk_wrap(tex->sampler->wrap_s);
         mt.wrap_v = to_vk_wrap(tex->sampler->wrap_t);
     }
+    set_uv_transform(&mt, view);
+    return mt;
+}
+
+static MaterialTexture texture_for_view(LoadContext* lc, const cgltf_texture_view* view, bool srgb) {
+    if (!view_image(view)) return material_texture_none();
+    const cgltf_texture* tex = view->texture;
+    MaterialTexture mt = view_sampling(view);
 
     cgltf_size image_index = cgltf_image_index(lc->data, tex->image);
     int space = srgb ? 1 : 0;
@@ -140,6 +193,133 @@ static MaterialTexture texture_for_view(LoadContext* lc, const cgltf_texture_vie
         }
     }
     mt.index = lc->image_textures[space][image_index];
+    return mt;
+}
+
+/* One channel of a glTF texture, to pack into a channel of another. */
+typedef struct PackSource {
+    const cgltf_texture_view* view; /* none: the channel is 1, which leaves its factor as it is */
+    int channel;                    /* 0..3 = r, g, b, a */
+} PackSource;
+
+/* One channel of an RGBA8 image at (u, v) in 0..1, filtered bilinearly. */
+static float sample_channel(const stbi_uc* pixels, int w, int h, float u, float v, int channel) {
+    float x = u * (float)w - 0.5f, y = v * (float)h - 0.5f;
+    int x0 = (int)floorf(x), y0 = (int)floorf(y);
+    float fx = x - (float)x0, fy = y - (float)y0;
+    int xs[2] = {x0 < 0 ? 0 : x0 >= w ? w - 1 : x0, x0 + 1 < 0 ? 0 : x0 + 1 >= w ? w - 1 : x0 + 1};
+    int ys[2] = {y0 < 0 ? 0 : y0 >= h ? h - 1 : y0, y0 + 1 < 0 ? 0 : y0 + 1 >= h ? h - 1 : y0 + 1};
+    float top = (1.0f - fx) * pixels[(ys[0] * w + xs[0]) * 4 + channel] + fx * pixels[(ys[0] * w + xs[1]) * 4 + channel];
+    float bottom =
+        (1.0f - fx) * pixels[(ys[1] * w + xs[0]) * 4 + channel] + fx * pixels[(ys[1] * w + xs[1]) * 4 + channel];
+    return (1.0f - fy) * top + fy * bottom;
+}
+
+/* Builds one RGBA texture out of channels of others, for the material
+ * extensions' maps (see MaterialTextureSlot in model.h): each of their
+ * textures would otherwise take a sampler of its own, and a mesh's fragment
+ * shader may only have 16 on some phones. Files often pack these maps into
+ * one image already; when they don't, the images are decoded here, scaled
+ * to the largest one's size, and their channels copied across. The result
+ * is sampled like the first source (wrap modes, texture transform): sources
+ * sampled differently can't share a texture, and lose their own sampling. */
+static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4], bool srgb) {
+    const cgltf_image* images[4];
+    const cgltf_texture_view* first = NULL;
+    for (int c = 0; c < 4; ++c) {
+        images[c] = view_image(sources[c].view);
+        if (images[c] && !first) first = sources[c].view;
+    }
+    if (!first) return material_texture_none();
+    MaterialTexture mt = view_sampling(first);
+    for (int c = 0; c < 4; ++c) {
+        if (!images[c] || sources[c].view == first) continue;
+        MaterialTexture other = view_sampling(sources[c].view);
+        if (other.wrap_u != mt.wrap_u || other.wrap_v != mt.wrap_v ||
+            memcmp(other.uv_transform, mt.uv_transform, sizeof(mt.uv_transform)) != 0) {
+            LOG_WARN("Material extension textures packed together are sampled differently; using the first's sampling");
+        }
+    }
+
+    /* Materials often share these: pack each combination once. */
+    PackKey key = {.srgb = srgb};
+    for (int c = 0; c < 4; ++c) {
+        key.image[c] = images[c] ? (int32_t)cgltf_image_index(lc->data, images[c]) : -1;
+        key.channel[c] = images[c] ? sources[c].channel : 0;
+    }
+    for (uint32_t i = 0; i < lc->packed_count; ++i) {
+        if (memcmp(&lc->packed[i].key, &key, sizeof(key)) == 0) {
+            mt.index = lc->packed[i].texture;
+            return mt;
+        }
+    }
+
+    /* Decode each image once, as RGBA. */
+    stbi_uc* pixels[4] = {0};
+    int widths[4] = {0}, heights[4] = {0};
+    int out_w = 0, out_h = 0;
+    for (int c = 0; c < 4; ++c) {
+        if (!images[c]) continue;
+        for (int d = 0; d < c; ++d) {
+            if (images[d] == images[c]) {
+                pixels[c] = pixels[d], widths[c] = widths[d], heights[c] = heights[d];
+                break;
+            }
+        }
+        if (!pixels[c]) {
+            size_t size = 0;
+            void* owned = NULL;
+            const void* bytes = image_bytes(lc, images[c], &size, &owned);
+            int channels = 0;
+            if (bytes) pixels[c] = stbi_load_from_memory(bytes, (int)size, &widths[c], &heights[c], &channels, 4);
+            free(owned);
+            if (!pixels[c]) {
+                LOG_WARN("Could not decode image %d for packing", key.image[c]);
+                continue;
+            }
+        }
+        if (widths[c] > out_w) out_w = widths[c];
+        if (heights[c] > out_h) out_h = heights[c];
+    }
+
+    int32_t index = -1;
+    if (out_w > 0) {
+        stbi_uc* out = malloc((size_t)out_w * (size_t)out_h * 4);
+        if (!out) FATAL("Out of memory");
+        for (int y = 0; y < out_h; ++y) {
+            for (int x = 0; x < out_w; ++x) {
+                for (int c = 0; c < 4; ++c) {
+                    stbi_uc value = 255;
+                    const stbi_uc* src = pixels[c];
+                    int ch = sources[c].channel;
+                    if (src && widths[c] == out_w && heights[c] == out_h) {
+                        value = src[(y * out_w + x) * 4 + ch];
+                    } else if (src) {
+                        float u = ((float)x + 0.5f) / (float)out_w, v = ((float)y + 0.5f) / (float)out_h;
+                        value = (stbi_uc)(sample_channel(src, widths[c], heights[c], u, v, ch) + 0.5f);
+                    }
+                    out[(y * out_w + x) * 4 + c] = value;
+                }
+            }
+        }
+        Texture texture;
+        texture_create_rgba8(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, srgb, &texture);
+        index = (int32_t)model_builder_add_texture(&lc->builder, texture);
+        free(out);
+    }
+    for (int c = 0; c < 4; ++c) {
+        bool shared = false;
+        for (int d = 0; d < c; ++d) shared = shared || pixels[d] == pixels[c];
+        if (pixels[c] && !shared) stbi_image_free(pixels[c]);
+    }
+
+    if (lc->packed_count == lc->packed_capacity) {
+        lc->packed_capacity = lc->packed_capacity ? lc->packed_capacity * 2 : 8;
+        lc->packed = realloc(lc->packed, lc->packed_capacity * sizeof(*lc->packed));
+        if (!lc->packed) FATAL("Out of memory");
+    }
+    lc->packed[lc->packed_count++] = (PackedTexture){.key = key, .texture = index};
+    mt.index = index;
     return mt;
 }
 
@@ -181,6 +361,48 @@ static void load_materials(LoadContext* lc) {
         float emissive_strength = m->has_emissive_strength ? m->emissive_strength.emissive_strength : 1.0f;
         desc.emissive_factor = vec3_scale(vec3(m->emissive_factor[0], m->emissive_factor[1], m->emissive_factor[2]),
                                           emissive_strength);
+
+        /* Material extensions. */
+        if (m->has_ior) desc.ior = m->ior.ior;
+        if (m->has_clearcoat) {
+            desc.clearcoat = m->clearcoat.clearcoat_factor;
+            desc.clearcoat_roughness = m->clearcoat.clearcoat_roughness_factor;
+            /* The coat has no normal map of its own (it would take one more
+             * sampler; see MaterialTextureSlot), but can share the base's. */
+            const cgltf_texture_view* coat_normal = &m->clearcoat.clearcoat_normal_texture;
+            if (coat_normal->texture == m->normal_texture.texture && coat_normal->scale == m->normal_texture.scale) {
+                desc.clearcoat_normal_map = coat_normal->texture != NULL;
+            } else if (coat_normal->texture) {
+                LOG_WARN("Clearcoat normal maps aren't supported: the coat follows the geometry");
+            }
+        }
+        if (m->has_sheen) {
+            const float* c = m->sheen.sheen_color_factor;
+            desc.sheen_color = vec3(c[0], c[1], c[2]);
+            desc.sheen_roughness = m->sheen.sheen_roughness_factor;
+            const PackSource sheen[4] = {{&m->sheen.sheen_color_texture, 0},
+                                         {&m->sheen.sheen_color_texture, 1},
+                                         {&m->sheen.sheen_color_texture, 2},
+                                         {&m->sheen.sheen_roughness_texture, 3}};
+            tex[MATERIAL_TEXTURE_SHEEN] = pack_textures(lc, sheen, true);
+        }
+        if (m->has_transmission) desc.transmission = m->transmission.transmission_factor;
+        if (m->has_volume) {
+            desc.thickness = m->volume.thickness_factor;
+            const float* c = m->volume.attenuation_color;
+            desc.attenuation_color = vec3(c[0], c[1], c[2]);
+            /* cgltf gives FLT_MAX for "never absorbed". */
+            desc.attenuation_distance = m->volume.attenuation_distance < FLT_MAX ? m->volume.attenuation_distance : 0.0f;
+        }
+        if (m->has_clearcoat || m->has_transmission) {
+            const PackSource layers[4] = {
+                {m->has_clearcoat ? &m->clearcoat.clearcoat_texture : NULL, 0},
+                {m->has_clearcoat ? &m->clearcoat.clearcoat_roughness_texture : NULL, 1},
+                {m->has_transmission ? &m->transmission.transmission_texture : NULL, 0},
+                {m->has_volume && m->has_transmission ? &m->volume.thickness_texture : NULL, 1},
+            };
+            tex[MATERIAL_TEXTURE_LAYERS] = pack_textures(lc, layers, false);
+        }
 
         switch (m->alpha_mode) {
             case cgltf_alpha_mode_mask: desc.alpha_mode = ALPHA_MODE_MASK; break;
@@ -650,8 +872,11 @@ static void free_animation(LoadContext* lc) {
  * ------------------------------------------------------------------------- */
 
 static bool check_required_extensions(const cgltf_data* data) {
-    static const char* const supported[] = {"KHR_materials_pbrSpecularGlossiness", "KHR_mesh_quantization",
-                                            "KHR_materials_emissive_strength", "KHR_lights_punctual"};
+    static const char* const supported[] = {
+        "KHR_materials_pbrSpecularGlossiness", "KHR_mesh_quantization",      "KHR_materials_emissive_strength",
+        "KHR_lights_punctual",                 "KHR_texture_transform",      "KHR_materials_ior",
+        "KHR_materials_clearcoat",             "KHR_materials_sheen",        "KHR_materials_transmission",
+        "KHR_materials_volume"};
     bool ok = true;
     for (cgltf_size i = 0; i < data->extensions_required_count; ++i) {
         bool known = false;
@@ -773,6 +998,7 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     }
     free(lc.mesh_first_prim);
     free(lc.mesh_prim_count);
+    free(lc.packed);
     free_animation(&lc);
     cgltf_free(data);
     return ok;

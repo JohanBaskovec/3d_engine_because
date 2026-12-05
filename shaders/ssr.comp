@@ -1,12 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-// Screen-space reflections (see ssr.h): for each pixel of a smooth surface,
-// the reflected ray is followed across the picture until it goes behind
-// what the depth buffer holds; the colour there replaces the environment
-// map's reflection, which the lighting pass put in (and prepass_extra.frag
-// wrote down, to take it off here). Writes the whole picture, reflections
-// or not.
+// Screen-space reflections (see ssr.h): for each pixel of a smooth or
+// glossy surface, the reflected ray is followed across the picture until it
+// goes behind what the depth buffer holds; the colour there (blurred, for a
+// rough surface) replaces the environment map's reflection, which the
+// lighting pass put in (and prepass_extra.frag wrote down, to take it off
+// here). Writes the whole picture, reflections or not.
 
 #include "scene.glsl"
 
@@ -17,22 +17,35 @@ layout(set = 1, binding = 2) uniform sampler2D normal_buffer;  // view-space nor
 layout(set = 1, binding = 3) uniform sampler2D surface_buffer; // rgb: reflectance, a: roughness
 layout(set = 1, binding = 4) uniform sampler2D environment_buffer; // what the lighting pass reflected
 layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D result;
+layout(set = 1, binding = 6) uniform sampler2D hiz;  // mip L: the nearest (x) and farthest (y) depth of each 2^(L+1)-pixel block
+layout(set = 1, binding = 7) uniform sampler2D blur; // the picture at half size and down (trilinear)
 
-const int STEPS = 48;      // along the ray, across the picture
-const int REFINE_STEPS = 5; // halvings of the last step, to find the crossing
-// Rougher than this, a mirror image would be wrong (it should be blurred):
-// the reflections fade out between the two.
-const float ROUGHNESS_FADE_START = 0.2;
-const float ROUGHNESS_FADE_END = 0.45;
+// Steps of the march at most: each crosses a pixel or a block of pixels.
+// A ray that runs out of them has found nothing (the environment map
+// stays).
+const int MAX_STEPS = 64;
+// Rougher than this, one blurred hit along the mirror direction can't stand
+// for the reflection, which gathers light from a wide cone around it: the
+// reflections fade out between the two.
+const float ROUGHNESS_FADE_START = 0.4;
+const float ROUGHNESS_FADE_END = 0.65;
 
-// A 4x4 ordered-dither pattern (see fog.comp), to start each pixel's march
-// at a different fraction of a step: banding becomes fine noise.
-float bayer4(ivec2 q) {
-    int x = q.x & 3, y = q.y & 3;
-    int fine = (((x ^ y) & 1) << 1) | (y & 1);
-    int coarse = ((((x ^ y) >> 1) & 1) << 1) | (y >> 1);
-    return float(fine * 4 + coarse);
+// The nearest and farthest depths over the block of 2^level pixels a side
+// that holds `cell`: the depth buffer itself at level 0, a mip of hiz above.
+vec2 block_depths(ivec2 cell, int level, ivec2 size) {
+    if (level == 0) return texelFetch(depth_buffer, clamp(cell, ivec2(0), size - 1), 0).rr;
+    // (Mip sizes worked out rather than asked for: lavapipe's textureSize
+    // ignores the lod, see CLAUDE.md.)
+    ivec2 mip_size = max(textureSize(hiz, 0) >> (level - 1), ivec2(1));
+    return texelFetch(hiz, clamp(cell, ivec2(0), mip_size - 1), level - 1).xy;
 }
+
+// How far behind a surface the ray may be and still count as hitting it,
+// rather than passing behind it: twice the depth the ray covers over the
+// stretch looked at, and never less than 4% of the distance (what is seen is
+// taken to be about that deep: thinner, a ray that crosses an object's
+// outline would be taken to pass behind it). Camera-space z, both negative.
+float thickness(float ray_z, float z_in, float z_out) { return max(abs(z_out - z_in) * 2.0, 0.04 * -ray_z); }
 
 // View-space depth (negative z) of a depth buffer value (see view_position_from_depth).
 float view_z(float depth) { return -scene.proj[3][2] / (depth + scene.proj[2][2]); }
@@ -41,6 +54,12 @@ float view_z(float depth) { return -scene.proj[3][2] / (depth + scene.proj[2][2]
 vec2 to_image(vec3 p) {
     vec4 clip = scene.proj * vec4(p, 1.0);
     return camera_to_image_ndc(clip.xy / clip.w) * 0.5 + 0.5;
+}
+
+// What the depth buffer would hold for a camera-space point.
+float to_depth(vec3 p) {
+    vec4 clip = scene.proj * vec4(p, 1.0);
+    return clip.z / clip.w;
 }
 
 void main() {
@@ -78,9 +97,13 @@ void main() {
     if (r.z > 0.0) length_ = min(length_, (z_limit - o.z) / r.z);
     vec3 end = o + r * length_;
 
-    // March on the image, interpolating 1 / z (which, unlike z, changes
-    // linearly across the image).
+    // The ray on the image: from uv0 to uv1 as t goes from 0 to 1. Along
+    // it, what the depth buffer would hold changes linearly with t too (it's
+    // a linear function of 1 / z, which perspective interpolates linearly
+    // across the image), so the ray's depth at any t is a mix of its two
+    // ends' depths: no division per step.
     vec2 uv0 = to_image(o), uv1 = to_image(end);
+    float depth0 = to_depth(o), depth1 = to_depth(end);
     // Cut the segment where it leaves the picture.
     vec2 d = uv1 - uv0;
     float t_out = 1.0;
@@ -88,55 +111,80 @@ void main() {
     if (d.x < 0.0) t_out = min(t_out, -uv0.x / d.x);
     if (d.y > 0.0) t_out = min(t_out, (1.0 - uv0.y) / d.y);
     if (d.y < 0.0) t_out = min(t_out, -uv0.y / d.y);
-    float inv_z0 = 1.0 / o.z, inv_z1 = 1.0 / end.z;
     // (Pushed off the surface, the start can land just off the image.)
     if (t_out <= 0.0 || any(lessThan(uv0, vec2(0.0))) || any(greaterThan(uv0, vec2(1.0)))) {
         imageStore(result, q, vec4(color, 1.0));
         return;
     }
 
+    // In pixels from here on.
+    vec2 p0 = uv0 * vec2(size);
+    vec2 dp = d * vec2(size);
+    float pixels = max(abs(dp.x), abs(dp.y)); // how many pixels t = 0..1 crosses, along its longer axis
+    if (pixels < 1e-3) {
+        imageStore(result, q, vec4(color, 1.0));
+        return;
+    }
+    // A step ends a hair past the block's edge, so the next one starts in
+    // the next block.
+    float nudge = 0.01 / pixels;
+    vec2 inv_dp = vec2(abs(dp.x) > 1e-6 ? 1.0 / dp.x : 1e12, abs(dp.y) > 1e-6 ? 1.0 / dp.y : 1e12);
+    vec2 ahead = step(0.0, dp); // which edge of a block the ray leaves through, per axis
+    int top = textureQueryLevels(hiz);
+
     // Start two pixels out: closer, the depth buffer still holds this very
     // surface, and the ray, a hair behind it after rounding, would hit it.
-    float t_start = min(2.0 / max(length(d * vec2(size)), 1e-6), t_out);
-    // Steps grow along the ray (the i-th is at (i / STEPS)^2 of the way):
-    // short near the start, where what's reflected is close and covers many
-    // pixels, and long far away, where a miss matters less.
-    float dither = (bayer4(q) + 0.5) / 16.0;
-    float t_prev = t_start, t_hit = -1.0;
-    for (int i = 0; i < STEPS; ++i) {
-        float f = (float(i) + dither) / float(STEPS);
-        float t = t_start + (t_out - t_start) * f * f;
-        vec2 s = uv0 + d * t;
-        float ray_z = 1.0 / mix(inv_z0, inv_z1, t);
-        float scene_z = view_z(textureLod(depth_buffer, s, 0.0).r);
-        // How far behind a surface the ray may be and still count as hitting
-        // it, rather than passing behind it: twice the depth this step
-        // covered, and never less than 4% of the distance (what is seen is
-        // taken to be about that deep: thinner, a ray that crosses an
-        // object's outline between two steps would be taken to pass behind
-        // it).
-        float ray_z_prev = 1.0 / mix(inv_z0, inv_z1, t_prev);
-        float thickness = max(abs(ray_z - ray_z_prev) * 2.0, 0.04 * -ray_z);
-        if (ray_z < scene_z && scene_z - ray_z < thickness) {
-            t_hit = t;
-            break;
+    float t_start = min(2.0 / pixels, t_out);
+    // The march over the hierarchical depth. At `level`, the ray is in a
+    // block of 2^level pixels a side (level 0: one pixel). If it stays in
+    // front of the block's nearest depth until it leaves it, it can't hit
+    // anything there; nor if it stays behind the farthest by more than the
+    // thickness (it passes behind all of it, as behind a pillar). Then it
+    // skips to the next block, and tries a block twice as big next.
+    // Otherwise it might hit: it skips to where it reaches the nearest depth
+    // (nothing is nearer in the block), and looks at the smaller blocks. At
+    // one pixel, the ray is behind what the depth buffer holds: a hit, if
+    // it's not too far behind (else it passed behind something, and goes on).
+    float t = t_start, t_hit = -1.0;
+    int level = 0;
+    for (int i = 0; i < MAX_STEPS && t < t_out; ++i) {
+        vec2 p = p0 + dp * t;
+        float block = float(1 << level);
+        vec2 cell = floor(p * (1.0 / block)); // (exact: a power of two)
+        vec2 t_edges = ((cell + ahead) * block - p0) * inv_dp;
+        float t_exit = min(min(t_edges.x, t_edges.y), t_out);
+        vec2 depths = block_depths(ivec2(cell), level, size);
+        float nearest = depths.x;
+        float depth_in = mix(depth0, depth1, t), depth_out = mix(depth0, depth1, t_exit);
+        bool skip = max(depth_in, depth_out) < nearest; // in front
+        if (!skip) {
+            float z_in = view_z(depth_in), z_out = view_z(depth_out);
+            float ray_near_z = max(z_in, z_out); // the ray's point nearest the camera, in this block
+            skip = view_z(depths.y) - ray_near_z > thickness(ray_near_z, z_in, z_out); // behind
         }
-        t_prev = t;
+        if (skip) {
+            t = t_exit + nudge;
+            level = min(level + 1, top);
+            continue;
+        }
+        // Where the ray reaches the block's nearest depth (when it goes away
+        // from the camera and is still in front of it).
+        float t_reach = depth1 > depth0 && depth_in < nearest ? (nearest - depth0) / (depth1 - depth0) : t;
+        if (level > 0) {
+            t = clamp(t_reach, t, t_exit);
+            --level;
+            continue;
+        }
+        // One pixel, and the ray isn't far behind it (that was `behind`):
+        // a hit, where the ray reaches the surface.
+        t_hit = clamp(t_reach, t, t_exit);
+        break;
     }
     if (t_hit < 0.0) {
         imageStore(result, q, vec4(color, 1.0));
         return;
     }
-    // Halve the last step until the crossing is found.
-    float lo = t_prev, hi = t_hit;
-    for (int i = 0; i < REFINE_STEPS; ++i) {
-        float mid = 0.5 * (lo + hi);
-        float ray_z = 1.0 / mix(inv_z0, inv_z1, mid);
-        float scene_z = view_z(textureLod(depth_buffer, uv0 + d * mid, 0.0).r);
-        if (ray_z < scene_z) hi = mid;
-        else lo = mid;
-    }
-    vec2 hit_uv = uv0 + d * hi;
+    vec2 hit_uv = uv0 + d * t_hit;
     float hit_depth = textureLod(depth_buffer, hit_uv, 0.0).r;
     // Behind the hit there's only sky: the environment map is right there.
     vec3 hit_n = normalize(textureLod(normal_buffer, hit_uv, 0.0).xyz * 2.0 - 1.0);
@@ -163,7 +211,25 @@ void main() {
     // is the better guess.
     vec4 environment = texelFetch(environment_buffer, q, 0);
     confidence *= smoothstep(0.94, 0.985, environment.a);
+    // What was hit, blurred for a rough surface: its reflection is a cone
+    // around the mirror direction, about roughness^2 wide (GGX's alpha; the
+    // tangent of its half-angle), so where the ray landed, the cone covers
+    // a disc of 2 * distance * alpha. On the image that's so many pixels
+    // across, and the mip of the blurred picture whose texels are that big
+    // gives the average over it. (Mip m of `blur` has texels of 2^(m+1)
+    // pixels; below 2 pixels, the picture itself and blur's first mip are
+    // blended.)
+    vec3 hit_p = view_position_from_depth(hit_uv, hit_depth);
+    float alpha = roughness * roughness;
+    float focal = 0.5 * abs(scene.proj[1][1]) * float(scene.pre_rotation.y != 0.0 ? size.x : size.y); // pixels per unit at distance 1
+    float footprint = 2.0 * distance(o, hit_p) * alpha * focal / max(-hit_p.z, 1e-4);
+    float lod = log2(max(footprint, 1.0));
     vec3 found = textureLod(hdr, hit_uv, 0.0).rgb;
+    if (lod > 0.0) {
+        float max_lod = float(textureQueryLevels(blur) - 1);
+        vec3 blurred = textureLod(blur, hit_uv, clamp(lod - 1.0, 0.0, max_lod)).rgb;
+        found = mix(found, blurred, min(lod, 1.0));
+    }
 
     // Off comes what the lighting pass reflected here (the environment map,
     // as prepass_extra.frag worked it out), on goes what was found, both

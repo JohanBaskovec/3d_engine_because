@@ -1,0 +1,27 @@
+#version 450
+
+// One mip of screen-space reflections' blurred picture (see ssr.h): half the
+// size of the picture, or of the mip above, and smoothed. Rough surfaces
+// read their reflection from these, the rougher and the farther, the
+// smaller the mip.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source;  // the lit picture, or the mip above (bilinear)
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D destination;
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(destination);
+    if (any(greaterThanEqual(c, size))) return;
+    vec2 uv = (vec2(c) + 0.5) / vec2(size);
+    vec2 texel = 1.0 / vec2(textureSize(source, 0));
+    // Four bilinear reads, one texel off the centre each way: each averages
+    // a 2x2 block, together a 4x4 one, weighted towards the middle (a tent).
+    // A plain 2x2 average would leave the smallest mips blocky, and their
+    // blocks would show in the blurriest reflections.
+    vec3 sum = textureLod(source, uv + texel * vec2(-1.0, -1.0), 0.0).rgb +
+               textureLod(source, uv + texel * vec2(1.0, -1.0), 0.0).rgb +
+               textureLod(source, uv + texel * vec2(-1.0, 1.0), 0.0).rgb +
+               textureLod(source, uv + texel * vec2(1.0, 1.0), 0.0).rgb;
+    imageStore(destination, c, vec4(sum * 0.25, 1.0));
+}

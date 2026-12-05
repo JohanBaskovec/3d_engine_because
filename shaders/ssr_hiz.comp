@@ -1,0 +1,41 @@
+#version 450
+
+// One mip of screen-space reflections' hierarchical depth (see ssr.h): each
+// texel keeps the nearest (x) and the farthest (y) of the depths under it,
+// read from the depth buffer for the first mip, from the mip above for the
+// others. A ray in front of the nearest is in front of everything in those
+// pixels; one well behind the farthest is behind everything.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source;  // the depth buffer (r), or the mip above (xy) (nearest)
+// rgba32f, of which two channels are used: rg32f would need the optional
+// shaderStorageImageExtendedFormats feature.
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D destination;
+layout(push_constant) uniform Step {
+    int first; // 1: the source is the depth buffer, one depth per texel
+} pc;
+
+vec2 read(ivec2 p, ivec2 last) {
+    vec4 v = texelFetch(source, min(p, last), 0);
+    return pc.first != 0 ? v.rr : v.xy;
+}
+
+vec2 merge(vec2 a, vec2 b) { return vec2(min(a.x, b.x), max(a.y, b.y)); }
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(destination);
+    if (any(greaterThanEqual(c, size))) return;
+    ivec2 last = textureSize(source, 0) - 1;
+    ivec2 s = 2 * c;
+    vec2 z = merge(merge(read(s, last), read(s + ivec2(1, 0), last)),
+                   merge(read(s + ivec2(0, 1), last), read(s + ivec2(1, 1), last)));
+    // Halving an odd size drops a column (or row): the last texel takes it
+    // in, so that every pixel is under some texel of every mip.
+    bool extra_x = (last.x & 1) == 0 && last.x > 0 && c.x == size.x - 1;
+    bool extra_y = (last.y & 1) == 0 && last.y > 0 && c.y == size.y - 1;
+    if (extra_x) z = merge(z, merge(read(s + ivec2(2, 0), last), read(s + ivec2(2, 1), last)));
+    if (extra_y) z = merge(z, merge(read(s + ivec2(0, 2), last), read(s + ivec2(1, 2), last)));
+    if (extra_x && extra_y) z = merge(z, read(s + ivec2(2, 2), last));
+    imageStore(destination, c, vec4(z, 0.0, 0.0));
+}

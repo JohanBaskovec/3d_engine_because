@@ -199,7 +199,10 @@ works, slowly: the demo runs at about 8 fps.
   normal-mapped normal, the probes' specular occlusion, the material's occlusion): a change to
   how `mesh.glsl` reflects the environment goes there too. Check it on MetalRoughSpheres (the
   spheres reflect each other) and Sponza (the gold on the banners), and switch models with it
-  on under `--validation`.
+  on under `--validation`. It builds its own mip chains first (`hiz`: nearest and farthest
+  depth, RGBA32F because RG32F storage needs an optional feature; `blur`: the picture), both
+  shared by the frames in flight. To see how many strides the march takes, write a colour per
+  band of its step count instead of the result (Sponza's view: mostly under 32).
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

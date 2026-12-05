@@ -50,9 +50,10 @@ Current state:
   this frame and the last) let moving and animated things keep their history. With a render
   scale below 1 it upscales: the jittered samples of a smaller picture fill in the screen's
   pixels over frames (with a negative texture mip bias), much sharper than a plain upscale
-- Screen-space reflections (SSR, `--ssr` or R): smooth surfaces reflect what's on screen,
-  found by following each reflected ray across the depth buffer, instead of the environment
-  map's sky
+- Screen-space reflections (SSR, `--ssr` or R): smooth and glossy surfaces reflect what's on
+  screen, found by following each reflected ray across a hierarchical depth buffer (big
+  strides through empty space), blurred by roughness from a mip chain of the picture, instead
+  of the environment map's sky
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
   cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and resolution, the
@@ -419,7 +420,7 @@ src/render/
   transmission      The transmission pass: a copy of the picture with mips, and its render pass
   particles         GPU particles: systems, their simulation (compute) and drawing
   taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
-  ssr               Screen-space reflections: the march over the depth buffer (compute)
+  ssr               Screen-space reflections: depth and blur mip chains, the march (compute)
   light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
@@ -534,10 +535,11 @@ blended primitives go through weighted blended order-independent transparency in
       copied into an image whose mips are made by halving it with blits, then the transmissive
       primitives are drawn over the picture, farthest first, reading that copy for what shows
       through them (`mesh_transmission.frag`, `transmission.c`).
-   5c. **SSR** (with `--ssr` or R): a compute dispatch follows each smooth pixel's reflected
-      ray over the depth buffer and writes the picture with what it found in place of the
-      environment's reflection, which the steps below read instead of the HDR target
-      (`ssr.comp`, `ssr.c`).
+   5c. **SSR** (with `--ssr` or R): compute dispatches build two mip chains, the nearest and
+      farthest depths (`ssr_hiz.comp`) and the blurred picture (`ssr_blur.comp`); then one
+      follows each smooth or glossy pixel's reflected ray over the depths and writes the
+      picture with what it found in place of the environment's reflection, which the steps
+      below read instead of the HDR target (`ssr.comp`, `ssr.c`).
    5d. **TAA** (with `--taa` or T): a compute dispatch folds the picture (the HDR target, or
       SSR's) into the history of the previous frames and writes the result, which the steps
       below read instead (`taa.comp`, `taa.c`). FXAA is then skipped. The history and the
@@ -1478,26 +1480,43 @@ The picture just drawn does show the pillars, and the depth buffer says where ea
 pixels is: screen-space reflections (`ssr.c`, `ssr.comp`, with `--ssr` or R) look for the
 reflection there. After the lighting pass, a compute shader does this for each pixel:
 
-1. **Is it worth it?** The sky, surfaces that hardly reflect, and rough ones are left as they
-   are. A rough surface's reflection should be blurred, which a single ray can't give, so the
-   effect fades out between roughness 0.2 and 0.45, and the environment map's blurred
-   reflection takes over.
+1. **Is it worth it?** The sky, surfaces that hardly reflect, and the roughest ones are left
+   as they are. A rough surface reflects a wide cone of directions; one ray stands for it
+   (step 5 blurs what it finds), which works for glossy surfaces but not when the cone takes
+   in half the room, so the effect fades out between roughness 0.4 and 0.65, and the
+   environment map's blurred reflection takes over.
 2. **The ray.** The pixel's position comes back from its depth, and its view direction is
    mirrored about the prepass's normal (the geometric one). The ray starts a little off the
    surface, along the normal: models are flat facets with normals smoothed across them, and a
    ray leaving at a glancing angle would otherwise dip under the next facet.
-3. **The march.** The ray's two ends are projected onto the image, and the segment between them
-   is walked in 48 steps, short near the start (the i-th step is at (i/48)² of the way), where
-   what's reflected is close and covers many pixels, and longer further on. The ray's depth is
-   interpolated as 1/z, which unlike z changes linearly across the image. Each step compares
-   it with the depth buffer: the first time the ray is behind what the picture shows, but not
-   by more than a thickness (twice the depth the step covered, and at least 4% of the
-   distance), it has hit something. Further behind, it probably passed behind the object. That
-   thickness is a guess, since the depth buffer only holds each object's front: too thin and a
-   ray that crosses an object's outline between two steps is taken to pass behind it, too thick
-   and rays that do pass behind things hit them. A 4×4 dither shifts each pixel's steps by a
-   fraction, so that the steps' pattern becomes fine noise rather than bands.
-4. **Refining.** Five halvings of the last step find where the ray crosses the surface.
+3. **The march**, over a *hierarchical depth buffer*. The ray's two ends are projected onto
+   the image, and the segment between them is followed pixel by pixel, but in big strides
+   where nothing can be hit. Before the march, a compute pass per mip builds a chain (`hiz`,
+   `ssr_hiz.comp`): mip 0 at half size holds, for each 2×2 block of pixels, the nearest and the
+   farthest depth in it; mip 1 the same for 4×4 blocks (from mip 0's 2×2), and so on. The ray
+   starts at one pixel. In a block, if it stays in front of the block's nearest depth until it
+   leaves it, it can't hit anything there: it jumps to the block's edge and tries a block twice
+   as big next. If it stays behind the block's farthest depth by more than the thickness (it
+   passes behind everything there, like behind a pillar), the same. Otherwise it might hit:
+   it jumps to where it reaches the nearest depth (nothing in the block is nearer), and looks at
+   blocks half as big. Down to one pixel, that's the hit. Empty space is crossed in a few
+   strides, and a hit is found to the pixel, where a march in fixed steps could step over thin
+   things. One detail makes it cheap: the depth buffer holds a linear function of 1/z, and 1/z
+   changes linearly across the image, so the ray's depth-buffer value is a mix of its two
+   ends' by how far along the image it is: no division per step.
+
+   The thickness: the depth buffer only holds each object's front, so how deep things are is a
+   guess (twice the depth the ray covered across the block, and at least 4% of the distance).
+   Too thin and a ray that crosses an object's outline is taken to pass behind it, too thick and
+   rays that do pass behind things hit them.
+4. **Blurring.** A rough surface's reflection is a cone around the mirror direction about
+   `roughness²` wide (GGX's alpha, roughly the tangent of its half-angle). Where the ray
+   landed, the cone covers a disc of `2 × distance × alpha`; projected onto the image, that's
+   some number of pixels across. A second chain (`blur`, `ssr_blur.comp`) halves the picture
+   again and again with a small tent filter, and the found colour is read from the mip whose
+   texels are that big (trilinear, between two mips; below two pixels, between the picture
+   and the first mip). A mirror reads the sharp picture, a glossy floor a blurred one, more so
+   for what's farther from it.
 5. **How much to trust it.** The found colour counts less near the image's edges (just
    beyond, the ray would have found nothing, and a hard cut would show), on rougher surfaces,
    for rays heading back towards the camera (what they'd hit faces away from it, so the
@@ -1526,9 +1545,15 @@ With fog the result is only roughly right: the found colour carries the fog betw
 and what was hit, not between the reflector and it, and what's added isn't dimmed by the fog in
 front of the reflector.
 
-What it costs: the prepass writes two more RGBA16F targets and does the environment lookups,
-and the compute pass reads the depth buffer about fifty times per pixel of a smooth surface.
-It's off by default, so pixel checks run without it, and no preset turns it on.
+What it costs: the prepass writes two more RGBA16F targets and does the environment lookups;
+the two chains are small passes (half size and down); and the march takes up to 64 strides
+per pixel of a smooth or glossy surface, most rays far fewer. On lavapipe, which runs shaders
+on the CPU, the hierarchical march costs more than the 48 plain steps it replaced (Sponza: 48
+ms against 32 over the same pixels, 62 ms with the glossy surfaces it now also does): its
+strides do more arithmetic and branch more, and the memory traffic it saves is what a CPU
+cares least about. On a GPU, where the depth reads are the cost, it's the usual way to march
+(as in AMD's FidelityFX SSSR); check `--stats` there. It's off by default, so pixel checks run
+without it, and no preset turns it on.
 
 ## How shader variants work
 
@@ -1917,10 +1942,9 @@ vertex.
   projected rectangle), building them in a compute shader, and clustering the light probes and
   decals too
 - A scene/entity system
-- SSR: blurred reflections for rough surfaces (marching a lower mip of the picture, or
-  several rays averaged over frames with TAA), a hierarchical depth buffer (a mip chain of the
-  farthest depths) so rays skip empty space in big steps, and normal maps' detail in the ray's
-  direction
+- SSR: several rays per pixel for rough surfaces, spread over the GGX lobe and averaged over
+  frames with TAA (instead of one blurred hit), at half resolution; and normal maps' detail in
+  the ray's direction
 - TAA: a sharpening pass after it; reusing its history to denoise SSAO
   or take fewer fog steps; for upscaling, more jitter phases at lower render scales (8 cover a
   half-size picture's 4 window pixels twice each, but not all of a third-size one's 9), a reactive mask

@@ -909,7 +909,7 @@ static void release_file(const cgltf_memory_options* memory, const cgltf_file_op
     free(data);
 }
 
-bool gltf_load(Renderer* r, const char* path, Model* out) {
+static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) {
     double start = window_time();
     cgltf_options options = {.file = {.read = read_file, .release = release_file}};
     cgltf_data* data = NULL;
@@ -937,6 +937,7 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
 
     LoadContext lc = {.r = r, .path = path, .data = data};
     model_builder_init(&lc.builder);
+    lc.builder.keep_geometry = keep_geometry;
     for (int space = 0; space < 2; ++space) {
         lc.image_textures[space] = malloc(sizeof(int32_t) * (data->images_count + 1));
         lc.image_attempted[space] = calloc(data->images_count + 1, sizeof(bool));
@@ -1002,4 +1003,12 @@ bool gltf_load(Renderer* r, const char* path, Model* out) {
     free_animation(&lc);
     cgltf_free(data);
     return ok;
+}
+
+bool gltf_load(Renderer* r, const char* path, Model* out) {
+    return load(r, path, out, false);
+}
+
+bool gltf_load_with_geometry(Renderer* r, const char* path, Model* out) {
+    return load(r, path, out, true);
 }

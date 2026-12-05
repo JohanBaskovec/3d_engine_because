@@ -1,7 +1,8 @@
 /* Unit tests for animation playback (animation.c): keyframe interpolation,
  * the node hierarchy, skinned bounds, layers (mixed, masked, additive) and
- * synchronised cycles, gait measurement, and the walking character
- * (character.c). Runs on the CPU only. */
+ * synchronised cycles, gait measurement, the walking character
+ * (character.c) and its collision with a level (collision.c). Runs on the CPU
+ * only. */
 
 #include <math.h>
 #include <stdio.h>
@@ -483,7 +484,7 @@ static void test_character(void) {
     check(character_find_gaits(&model, &found), "finds walk and run", 0.0f, 1.0f);
     check(found.idle == 0 && found.walk == 1 && found.run == 2, "gaits by name", (float)found.idle, 0.0f);
     CharacterGaits g = {.idle = 0, .walk = 1, .run = 2, .walk_speed = 1.0f, .run_speed = 4.0f, .root_node = -1};
-    Vec3 lo = vec3(-10.0f, 0.0f, -10.0f), hi = vec3(10.0f, 0.0f, 10.0f);
+    CharacterBounds box = {.lo = vec3(-10.0f, 0.0f, -10.0f), .hi = vec3(10.0f, 0.0f, 10.0f)};
     int32_t animations[3];
     float times[3], shares[3];
 
@@ -495,7 +496,7 @@ static void test_character(void) {
 
     /* Pushing forward with the camera looking down -Z, already facing -Z:
      * speeds up by 1.5 x 4 units/s per second towards the walk speed. */
-    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 1.0f, 0.0f, 0.1f, &box);
     check_near("accelerates", c.speed, 0.6f);
     check_near("moves along its heading", c.position.z, -0.06f);
     check_near("keeps facing -Z", c.heading, VM_PI);
@@ -504,17 +505,17 @@ static void test_character(void) {
     check_near("slow: walk", shares[1], 0.6f);
     /* Below the walk speed the cycle plays at speed / walk speed (0.6). */
     check_near("slow walk cycle", c.phase, 0.06f);
-    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 1.0f, 0.0f, 0.1f, &box);
     check_near("reaches the speed asked for", c.speed, 1.0f);
     /* Much slower, the cycle doesn't slow below half rate. */
     c = (Character){.speed = 0.2f};
-    character_update(&c, &g, &model, (Vec2){0.0f, 0.2f}, 1.0f, VM_PI, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.2f}, 1.0f, VM_PI, 0.1f, &box);
     check_near("slowest walk cycle", c.phase, 0.05f);
 
     /* Halfway between walk and run speeds: half and half, in step; the
      * blended cycle is 0.75 s long and plays at normal rate. */
     c = (Character){.speed = 2.5f};
-    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 2.5f, VM_PI, 0.075f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 2.5f, VM_PI, 0.075f, &box);
     character_shares(&c, &g, &model, animations, times, shares);
     check_near("between: walk", shares[1], 0.5f);
     check_near("between: run", shares[2], 0.5f);
@@ -524,7 +525,7 @@ static void test_character(void) {
 
     /* Twice the run speed: all run, played twice as fast. */
     c = (Character){.speed = 8.0f};
-    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 8.0f, VM_PI, 0.05f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 1.0f}, 8.0f, VM_PI, 0.05f, &box);
     character_shares(&c, &g, &model, animations, times, shares);
     check_near("fast: run", shares[2], 1.0f);
     check_near("fast: run plays faster", c.phase, 0.2f);
@@ -532,35 +533,35 @@ static void test_character(void) {
     /* Turning is rate-limited: pushed to the right (+X) while facing +Z, it
      * turns a fifth of a full turn in 0.1 s, not all the way. */
     c = (Character){0};
-    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 1.0f, 0.0f, 0.1f, &box);
     check_near("turns at a limited rate", c.heading, 0.2f * VM_PI);
-    for (int i = 0; i < 10; ++i) character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    for (int i = 0; i < 10; ++i) character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 1.0f, 0.0f, 0.1f, &box);
     check_near("ends up facing the push", c.heading, 0.5f * VM_PI);
     /* The shorter way round: from just left of -Z to just right of it. */
     c = (Character){.heading = 0.9f * VM_PI};
-    character_update(&c, &g, &model, (Vec2){-sinf(0.1f * VM_PI), cosf(0.1f * VM_PI)}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){-sinf(0.1f * VM_PI), cosf(0.1f * VM_PI)}, 1.0f, 0.0f, 0.1f, &box);
     check_near("turns the short way", c.heading, 1.1f * VM_PI);
     c = (Character){.heading = -0.9f * VM_PI};
-    character_update(&c, &g, &model, (Vec2){sinf(0.1f * VM_PI), cosf(0.1f * VM_PI)}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){sinf(0.1f * VM_PI), cosf(0.1f * VM_PI)}, 1.0f, 0.0f, 0.1f, &box);
     check_near("turns the short way back", c.heading, -1.1f * VM_PI);
 
     /* Letting go: slows down at 3 x 4 units/s per second, and stops. */
     c = (Character){.speed = 2.0f};
-    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 1.0f, 0.0f, 0.1f, &box);
     check_near("decelerates", c.speed, 0.8f);
-    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 1.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 1.0f, 0.0f, 0.1f, &box);
     check_near("stops", c.speed, 0.0f);
 
     /* It can't walk off the floor. */
     c = (Character){.position = vec3(9.95f, 0.0f, 0.0f), .heading = 0.5f * VM_PI, .speed = 4.0f};
-    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 4.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 4.0f, 0.0f, 0.1f, &box);
     check_near("kept on the floor", c.position.x, 10.0f);
     check_near("slows to what it covered", c.speed, 0.5f);
-    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 4.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){1.0f, 0.0f}, 4.0f, 0.0f, 0.1f, &box);
     check_near("stopped by the edge", c.speed, 0.0f);
     /* Along the edge, it keeps the part of its speed that gets it anywhere. */
     c = (Character){.position = vec3(10.0f, 0.0f, 0.0f), .heading = 0.25f * VM_PI, .speed = 2.0f};
-    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 2.0f, 0.0f, 0.1f, lo, hi);
+    character_update(&c, &g, &model, (Vec2){0.0f, 0.0f}, 2.0f, 0.0f, 0.1f, &box);
     check_near("slides along the edge", c.speed, 0.8f * sqrtf(0.5f) * sqrtf(0.5f));
 
     /* Drawn at its position, facing its heading. */
@@ -569,6 +570,215 @@ static void test_character(void) {
     Vec4 nose = mat4_mul_vec4(m, (Vec4){0.0f, 0.0f, 1.0f, 1.0f});
     check_near("model +Z turned to the heading (x)", nose.x, 2.0f);
     check_near("model +Z turned to the heading (z)", nose.z, 2.0f);
+}
+
+/* Collision (collision.c): a level made of boxes, built from quads. */
+static Vec3 s_level_positions[1024];
+static uint32_t s_level_indices[2048];
+static uint32_t s_level_vertices, s_level_index_count;
+
+/* A quad a, b, c, d (counter-clockwise from the front): two triangles. */
+static void level_quad(Vec3 a, Vec3 b, Vec3 c, Vec3 d) {
+    uint32_t base = s_level_vertices;
+    s_level_positions[s_level_vertices++] = a;
+    s_level_positions[s_level_vertices++] = b;
+    s_level_positions[s_level_vertices++] = c;
+    s_level_positions[s_level_vertices++] = d;
+    uint32_t quad[6] = {0, 1, 2, 0, 2, 3};
+    for (int i = 0; i < 6; ++i) s_level_indices[s_level_index_count++] = base + quad[i];
+}
+
+/* A floor at y = 0 from -10 to 10, a wall across x = 3 (2 high), a step 0.2
+ * high and a step 0.8 high in front of z = -3, and a ledge: the floor stops at
+ * z = 10, with a lower floor (y = -2) beyond it. A ramp too steep to walk up
+ * (60 degrees) rises from x = -3 towards -X. The floor is made of many quads,
+ * like a real level's, so the grid has several columns to walk through. */
+static void build_level(CollisionMesh* m) {
+    s_level_vertices = s_level_index_count = 0;
+    for (int i = 0; i < 10; ++i) {
+        for (int j = 0; j < 10; ++j) {
+            float x = -10.0f + 2.0f * (float)i, z = -10.0f + 2.0f * (float)j;
+            level_quad(vec3(x, 0, z), vec3(x, 0, z + 2), vec3(x + 2, 0, z + 2), vec3(x + 2, 0, z));
+        }
+    }
+    level_quad(vec3(-10, -2, 10), vec3(-10, -2, 20), vec3(10, -2, 20), vec3(10, -2, 10));
+    /* The wall, facing -X, from z = -2 to 8. */
+    level_quad(vec3(3, 0, -2), vec3(3, 0, 8), vec3(3, 2, 8), vec3(3, 2, -2));
+    /* The low step: x from 0.5 to 1.5, z from -6 to -3, top at 0.2. */
+    level_quad(vec3(0.5f, 0.2f, -6), vec3(0.5f, 0.2f, -3), vec3(1.5f, 0.2f, -3), vec3(1.5f, 0.2f, -6));
+    level_quad(vec3(0.5f, 0, -3), vec3(1.5f, 0, -3), vec3(1.5f, 0.2f, -3), vec3(0.5f, 0.2f, -3));
+    /* The high step: x from -1.5 to -0.5, top at 0.8. */
+    level_quad(vec3(-1.5f, 0.8f, -6), vec3(-1.5f, 0.8f, -3), vec3(-0.5f, 0.8f, -3), vec3(-0.5f, 0.8f, -6));
+    level_quad(vec3(-1.5f, 0, -3), vec3(-0.5f, 0, -3), vec3(-0.5f, 0.8f, -3), vec3(-1.5f, 0.8f, -3));
+    /* The steep ramp: up 2 * tan(60) over 2 units, from x = -3 to -5, at z from 2 to 6. */
+    float top = 2.0f * tanf(VM_PI / 3.0f);
+    level_quad(vec3(-3, 0, 2), vec3(-3, 0, 6), vec3(-5, top, 6), vec3(-5, top, 2));
+    /* A low ceiling (a table's underside) 1.2 high: x from 5 to 9, z from -9 to -5. */
+    level_quad(vec3(5, 1.2f, -9), vec3(9, 1.2f, -9), vec3(9, 1.2f, -5), vec3(5, 1.2f, -5));
+    check(collision_mesh_build(m, s_level_positions, s_level_indices, s_level_index_count), "level builds", 0, 1);
+}
+
+static void test_collision(void) {
+    /* Closest point: inside, on an edge, at a corner. */
+    Vec3 a = vec3(0, 0, 0), b = vec3(2, 0, 0), c = vec3(0, 0, 2);
+    Vec3 q = collision_closest_point_on_triangle(vec3(0.5f, 3, 0.5f), a, b, c);
+    check_near("closest inside: x", q.x, 0.5f);
+    check_near("closest inside: y", q.y, 0.0f);
+    q = collision_closest_point_on_triangle(vec3(2, 1, 2), a, b, c);
+    check_near("closest on the long edge: x", q.x, 1.0f);
+    check_near("closest on the long edge: z", q.z, 1.0f);
+    q = collision_closest_point_on_triangle(vec3(-1, 0, -1), a, b, c);
+    check(q.x == 0.0f && q.z == 0.0f, "closest at a corner", q.x, 0.0f);
+    q = collision_closest_point_on_triangle(vec3(1, 0, -1), a, b, c);
+    check_near("closest on a short edge: x", q.x, 1.0f);
+    check_near("closest on a short edge: z", q.z, 0.0f);
+
+    /* A ray: from above, from below (either side), past the edge, too short. */
+    check_near("ray down", collision_ray_triangle(vec3(0.5f, 3, 0.5f), vec3(0, -1, 0), 10, a, b, c), 3.0f);
+    check_near("ray up", collision_ray_triangle(vec3(0.5f, -1, 0.5f), vec3(0, 1, 0), 10, a, b, c), 1.0f);
+    check(collision_ray_triangle(vec3(1.5f, 3, 1.5f), vec3(0, -1, 0), 10, a, b, c) < 0.0f, "ray misses", 0, 0);
+    check(collision_ray_triangle(vec3(0.5f, 3, 0.5f), vec3(0, -1, 0), 2, a, b, c) < 0.0f, "ray too short", 0, 0);
+
+    CollisionMesh m;
+    build_level(&m);
+    check(m.nx > 2 && m.nz > 2, "level in several columns", (float)(m.nx * m.nz), 9.0f);
+    float t;
+    Vec3 n;
+    /* Raycasts through the grid: down onto the floor, sideways into the wall
+     * (from far away, across many columns), and the normal faces the ray. */
+    check(collision_raycast(&m, vec3(1, 5, 1), vec3(0, -1, 0), 10, &t, &n), "raycast hits the floor", 0, 1);
+    check_near("floor distance", t, 5.0f);
+    check_near("floor normal up", n.y, 1.0f);
+    check(collision_raycast(&m, vec3(-9, 1, 0), vec3(1, 0, 0), 30, &t, &n), "raycast hits the wall", 0, 1);
+    check_near("wall distance", t, 12.0f);
+    check_near("wall normal faces the ray", n.x, -1.0f);
+    check(collision_raycast(&m, vec3(9, 1, 0), vec3(-1, 0, 0), 30, &t, &n), "raycast hits the wall's back", 0, 1);
+    check_near("back distance", t, 6.0f);
+    check_near("back normal faces the ray", n.x, 1.0f);
+    Vec3 diagonal = vec3_normalize(vec3(1, 0, 1));
+    check(collision_raycast(&m, vec3(-7, 1, -7), diagonal, 30, &t, &n), "diagonal raycast", 0, 1);
+    check_near("diagonal distance", t, 10.0f * sqrtf(2.0f));
+    check(!collision_raycast(&m, vec3(-9, 1, -9), vec3(-1, 0, 0), 30, &t, &n), "raycast off the level", 0, 0);
+    check(!collision_raycast(&m, vec3(1, 5, 1), vec3(0, -1, 0), 4, &t, &n), "raycast too short", 0, 0);
+
+    CharacterShape shape = {.radius = 0.3f, .height = 1.8f, .step_height = 0.35f, .max_slope = cosf(VM_PI / 4.0f),
+                            .gravity = 10.0f};
+    float vy = 0.0f;
+    bool ground = false;
+    float dt = 0.05f;
+    /* Standing on the floor, walking: stays on it. */
+    Vec3 p = collision_move_character(&m, &shape, vec3(0, 0, 0), vec3(0.1f, 0, 0), &vy, dt, &ground);
+    check(ground, "stands on the floor", 0, 1);
+    check_near("walks", p.x, 0.1f);
+    check_near("on the floor", p.y, 0.0f);
+    /* Into the wall: stopped a radius short of it, however fast. */
+    p = vec3(2, 0, 0);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&m, &shape, p, vec3(0.5f, 0, 0), &vy, dt, &ground);
+    check_near("stopped by the wall", p.x, 3.0f - shape.radius);
+    /* Even in one big move (sub-steps keep it from tunnelling). */
+    p = collision_move_character(&m, &shape, vec3(2, 0, 0), vec3(2.0f, 0, 0), &vy, dt, &ground);
+    check_near("doesn't pass through the wall", p.x, 3.0f - shape.radius);
+    /* Sliding along it: keeps the part of the move along the wall. */
+    p = collision_move_character(&m, &shape, vec3(2.7f, 0, 0), vec3(0.1f, 0, 0.1f), &vy, dt, &ground);
+    check_near("slides: x", p.x, 2.7f);
+    check_near("slides: z", p.z, 0.1f);
+    /* Onto the low step: climbs it. */
+    p = vec3(1, 0, -2.5f);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground);
+    check_near("climbs the low step", p.y, 0.2f);
+    check_near("walks onto it", p.z, -3.5f);
+    /* And down again, at once, without falling. */
+    p = collision_move_character(&m, &shape, vec3(1, 0.2f, -3.05f), vec3(0, 0, 0.1f), &vy, dt, &ground);
+    check_near("steps down", p.y, 0.0f);
+    check(ground, "steps down without falling", 0, 1);
+    /* The high step stops it. */
+    p = vec3(-1, 0, -2.5f);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground);
+    check_near("stopped by the high step", p.z, -3.0f + shape.radius);
+    check_near("stays below the high step", p.y, 0.0f);
+    /* Off the ledge: falls, faster and faster, and lands on the floor below. */
+    p = vec3(0, 0, 9.9f);
+    vy = 0.0f;
+    p = collision_move_character(&m, &shape, p, vec3(0, 0, 0.3f), &vy, dt, &ground);
+    check(!ground, "falls off the ledge", 0, 0);
+    check_near("falling speed", vy, -shape.gravity * dt);
+    check_near("falls", p.y, -shape.gravity * dt * dt);
+    for (int i = 0; i < 40; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, 0), &vy, dt, &ground);
+    check(ground, "lands", 0, 1);
+    check_near("on the floor below", p.y, -2.0f);
+    check_near("landing stops the fall", vy, 0.0f);
+    /* Up the steep ramp: it can't, it slides back and stays on the floor. */
+    p = vec3(-2.5f, 0, 4);
+    vy = 0.0f;
+    for (int i = 0; i < 40; ++i) p = collision_move_character(&m, &shape, p, vec3(-0.1f, 0, 0), &vy, dt, &ground);
+    check(p.x > -3.0f - 0.25f, "can't walk up the steep ramp", p.x, -3.0f);
+    check_near("stands at the ramp's foot", p.y, 0.0f);
+    check(ground, "on the floor at the ramp's foot", 0, 1);
+    /* Dropped onto the ramp: slides down it to the floor. */
+    p = vec3(-4, 1.8f, 4);
+    vy = 0.0f;
+    for (int i = 0; i < 60; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, 0), &vy, dt, &ground);
+    check(ground, "slides down to the floor", 0, 1);
+    check_near("ends on the floor", p.y, 0.0f);
+    check(p.x > -3.0f, "at the ramp's foot", p.x, -3.0f);
+    /* The low ceiling stops it: its head would go through. */
+    p = vec3(4, 0, -7);
+    for (int i = 0; i < 20; ++i) p = collision_move_character(&m, &shape, p, vec3(0.1f, 0, 0), &vy, dt, &ground);
+    check(p.x < 5.0f, "stopped by a low ceiling", p.x, 5.0f);
+    /* One the character fits under doesn't. */
+    CharacterShape small = shape;
+    small.height = 1.1f;
+    p = vec3(4, 0, -7);
+    for (int i = 0; i < 20; ++i) p = collision_move_character(&m, &small, p, vec3(0.1f, 0, 0), &vy, dt, &ground);
+    check_near("walks under a high enough ceiling", p.x, 6.0f);
+    collision_mesh_free(&m);
+
+    /* The grid walk: a floor, a long wall along a diagonal and two small
+     * posts. The ray starts in a column the wall reaches, but meets the
+     * nearer post in the next column first; another crosses the whole
+     * grid to a post in the far corner. */
+    s_level_vertices = s_level_index_count = 0;
+    for (int i = 0; i < 10; ++i) {
+        for (int j = 0; j < 10; ++j) {
+            float x = -10.0f + 2.0f * (float)i, z = -10.0f + 2.0f * (float)j;
+            level_quad(vec3(x, 0, z), vec3(x, 0, z + 2), vec3(x + 2, 0, z + 2), vec3(x + 2, 0, z));
+        }
+    }
+    level_quad(vec3(0, 0, 10), vec3(10, 0, 0), vec3(10, 2, 0), vec3(0, 2, 10));
+    level_quad(vec3(1.9f, 0, 2.1f), vec3(2.1f, 0, 1.9f), vec3(2.1f, 1, 1.9f), vec3(1.9f, 1, 2.1f));
+    level_quad(vec3(-8.1f, 0, 7.4f), vec3(-7.9f, 0, 7.6f), vec3(-7.9f, 1, 7.6f), vec3(-8.1f, 1, 7.4f));
+    check(collision_mesh_build(&m, s_level_positions, s_level_indices, s_level_index_count), "grid builds", 0, 1);
+    /* (The start and the near post must be in different columns.) */
+    check((uint32_t)((0.5f - m.bounds_min.x) / m.cell) != (uint32_t)((2.0f - m.bounds_min.x) / m.cell),
+          "post in the next column", m.cell, 0.0f);
+    check(collision_raycast(&m, vec3(0.5f, 0.5f, 0.5f), diagonal, 30, &t, &n), "ray to the near post", 0, 1);
+    check_near("the near post first", t, 1.5f * sqrtf(2.0f));
+    Vec3 from = vec3(8.5f, 0.5f, -8.5f), to = vec3(-8.0f, 0.5f, 7.5f);
+    float length = vec3_length(vec3_sub(to, from));
+    check(collision_raycast(&m, from, vec3_normalize(vec3_sub(to, from)), 30, &t, &n), "ray across the grid", 0, 1);
+    check(fabsf(t - length) < 0.2f, "to the far post", t, length);
+    collision_mesh_free(&m);
+
+    /* A character in a level, through character_update: walking into the
+     * wall slows its legs down to nothing. */
+    Animation anims[3] = {{.name = "Idle", .duration = 2.0f}, {.name = "Walk", .duration = 1.0f},
+                          {.name = "Run", .duration = 0.5f}};
+    ModelNode node = rest_node(-1);
+    Model model = {.nodes = &node, .node_count = 1, .animations = anims, .animation_count = 3};
+    CharacterGaits g = {.idle = 0, .walk = 1, .run = 2, .walk_speed = 1.0f, .run_speed = 4.0f, .root_node = -1};
+    build_level(&m);
+    CharacterBounds level = {.level = &m, .shape = shape};
+    Character ch = {.position = vec3(2.5f, 0, 0), .heading = 0.5f * VM_PI, .speed = 1.0f};
+    for (int i = 0; i < 20; ++i) character_update(&ch, &g, &model, (Vec2){1, 0}, 1.0f, 0.0f, 0.05f, &level);
+    check_near("character stopped by the wall", ch.position.x, 3.0f - shape.radius);
+    check_near("character's legs stop", ch.speed, 0.0f);
+    check(ch.on_ground, "character on the ground", 0, 1);
+    collision_mesh_free(&m);
+
+    /* Scaled: the model is drawn at the scale. */
+    ch = (Character){.scale = 2.0f};
+    Vec4 top_of_head = mat4_mul_vec4(character_transform(&ch), (Vec4){0.0f, 1.0f, 0.0f, 1.0f});
+    check_near("scaled model", top_of_head.y, 2.0f);
 }
 
 /* Not animation, but CPU-side math all the same (temporal anti-aliasing). */
@@ -617,6 +827,7 @@ int main(void) {
     test_mix_weights();
     test_gait();
     test_character();
+    test_collision();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

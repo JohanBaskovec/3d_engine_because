@@ -59,6 +59,10 @@ static void print_usage(const char* exe) {
            "                    only (I toggles them)\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
            "                    run cycles; N reaches it after the blend)\n"
+           "  --level FILE      a level (a glTF model) for the models to stand in and walk\n"
+           "                    through in play mode, colliding with its walls and floors\n"
+           "  --character-height H  in a level, scale models to this height (default 1.2)\n"
+           "  --spawn X,Y,Z     in a level, where models stand (default: its middle)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
@@ -130,6 +134,21 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.fog_anisotropy = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--play") == 0) {
             opts.play = true;
+        } else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
+            opts.level_path = argv[++i];
+        } else if (strcmp(argv[i], "--character-height") == 0 && i + 1 < argc) {
+            opts.character_height = strtof(argv[++i], NULL);
+            if (!(opts.character_height > 0.0f)) {
+                fprintf(stderr, "--character-height expects a positive number\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--spawn") == 0 && i + 1 < argc) {
+            Vec3* p = &opts.spawn;
+            if (sscanf(argv[++i], "%f,%f,%f", &p->x, &p->y, &p->z) != 3) {
+                fprintf(stderr, "--spawn expects X,Y,Z\n");
+                exit(EXIT_FAILURE);
+            }
+            opts.has_spawn = true;
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
         } else if (strcmp(argv[i], "--no-probes") == 0) {

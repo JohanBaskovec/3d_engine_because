@@ -30,6 +30,7 @@ AppOptions app_default_options(void) {
         .blend_weight = -1.0f,
         .additive = -1,
         .fog_anisotropy = 0.6f,
+        .character_height = 1.2f,
     };
 }
 
@@ -262,6 +263,134 @@ static void setup_blending(App* app, bool first) {
     }
 }
 
+/* In a level: the camera moved in front of whatever is between it and
+ * `target` (what it looks at), so walls don't hide the character. A ray
+ * from the target back to the camera stops a little short of what it meets. */
+static void keep_camera_in_view(App* app, Vec3 target) {
+    FlyCamera* cam = &app->camera;
+    Vec3 back = vec3_sub(cam->position, target);
+    float distance = vec3_length(back);
+    if (!app->has_level || distance <= 0.0f) return;
+    back = vec3_scale(back, 1.0f / distance);
+    float t;
+    Vec3 normal;
+    float margin = 0.1f * app->model_size;
+    if (collision_raycast(&app->collision, target, back, distance + margin, &t, &normal)) {
+        cam->position = vec3_add(target, vec3_scale(back, fmaxf(0.0f, t - margin)));
+    }
+}
+
+/* Where the model is drawn in play mode: the character's transform, lifted
+ * so that in a level the model's feet are where the character stands. */
+static Mat4 character_model_transform(const App* app) {
+    Mat4 m = character_transform(&app->character);
+    if (app->has_level) m = mat4_mul(m, mat4_translate(vec3(0.0f, app->feet_offset, 0.0f)));
+    return m;
+}
+
+/* A loaded model in the level: scaled to the character height, standing at
+ * the spawn point, with a body (for collisions) to fit. Model units become
+ * level units: the gaits' speeds, and the sizes the follow camera uses. */
+static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
+    float scale = app->opts.character_height / app->model_height;
+    app->feet_offset = -bounds_min.y;
+    app->character.position = app->spawn;
+    app->character.scale = scale;
+    app->gaits.walk_speed *= scale;
+    app->gaits.run_speed *= scale;
+    float width = scale * fmaxf(bounds_max.x - bounds_min.x, bounds_max.z - bounds_min.z);
+    app->model_height *= scale;
+    app->model_ground = 0.0f; /* the feet are at the character's position */
+    app->model_size *= scale;
+    float h = app->model_height;
+    /* A capsule about as wide as the model (a four-legged one is long:
+     * the capsule is a compromise between its length and width), with
+     * steps up to a third of its height. */
+    app->shape = (CharacterShape){
+        .radius = fmaxf(0.15f * h, fminf(0.4f * h, 0.3f * width)),
+        .height = h,
+        .step_height = 0.35f * h,
+        .max_slope = cosf(vm_radians(45.0f)),
+        .gravity = 9.8f, /* level units taken as metres */
+    };
+    app->model_transform = character_model_transform(app);
+    LOG_INFO("In the level: scaled %.3g times to %.3g high, at (%.2f, %.2f, %.2f), radius %.3g", scale, h,
+             app->spawn.x, app->spawn.y, app->spawn.z, app->shape.radius);
+}
+
+/* --level: a model kept for the whole run, with a collision mesh made from
+ * its static, solid surfaces (not what's blended, transmissive or cut out
+ * by alpha, like leaves; not what's skinned). Models are placed on its
+ * floor at the spawn point. */
+static void load_level(App* app, const char* path) {
+    Model* level = &app->level;
+    if (!gltf_load_with_geometry(&app->renderer, path, level)) {
+        app_show_message(app, "Could not load the level %s", file_name(path));
+        memset(level, 0, sizeof(*level));
+        return;
+    }
+    /* World-space triangles: every draw's primitive through its transform. */
+    uint32_t vertex_total = 0, index_total = 0;
+    for (uint32_t i = 0; i < level->draw_count; ++i) {
+        const ModelDraw* d = &level->draws[i];
+        const Primitive* p = &level->primitives[d->primitive];
+        const Material* material = &level->materials[p->material];
+        if (d->skin >= 0 || !material_is_solid(material) || material->alpha_mode == ALPHA_MODE_MASK) continue;
+        vertex_total += p->vertex_count;
+        index_total += p->index_count;
+    }
+    Vec3* positions = malloc(sizeof(Vec3) * (vertex_total ? vertex_total : 1));
+    uint32_t* indices = malloc(sizeof(uint32_t) * (index_total ? index_total : 1));
+    if (!positions || !indices) FATAL("Out of memory");
+    uint32_t vertex_count = 0, index_count = 0;
+    for (uint32_t i = 0; i < level->draw_count; ++i) {
+        const ModelDraw* d = &level->draws[i];
+        const Primitive* p = &level->primitives[d->primitive];
+        const Material* material = &level->materials[p->material];
+        if (d->skin >= 0 || !material_is_solid(material) || material->alpha_mode == ALPHA_MODE_MASK) continue;
+        /* Indices count from the primitive's first vertex (vertex_offset). */
+        for (uint32_t v = 0; v < p->vertex_count; ++v) {
+            Vec3 local = level->cpu_positions[(uint32_t)p->vertex_offset + v];
+            Vec4 world = mat4_mul_vec4(d->transform, vec4_from_vec3(local, 1.0f));
+            positions[vertex_count + v] = vec3(world.x, world.y, world.z);
+        }
+        for (uint32_t k = 0; k < p->index_count; ++k) {
+            indices[index_count + k] = vertex_count + level->cpu_indices[p->first_index + k];
+        }
+        vertex_count += p->vertex_count;
+        index_count += p->index_count;
+    }
+    bool built = collision_mesh_build(&app->collision, positions, indices, index_count);
+    free(positions);
+    free(indices);
+    /* The GPU has its own copy: the CPU's is no longer needed. */
+    free(level->cpu_positions);
+    free(level->cpu_indices);
+    level->cpu_positions = NULL;
+    level->cpu_indices = NULL;
+    if (!built) {
+        app_show_message(app, "The level %s has no solid surfaces to stand on", file_name(path));
+        model_destroy(&app->renderer, level);
+        return;
+    }
+    app->has_level = true;
+
+    /* Where models stand: the spawn point given, else the floor found by a
+     * ray down through the middle of the level. */
+    CollisionMesh* m = &app->collision;
+    Vec3 center = vec3_scale(vec3_add(m->bounds_min, m->bounds_max), 0.5f);
+    Vec3 above = app->opts.has_spawn ? vec3_add(app->opts.spawn, vec3(0.0f, 0.5f * app->opts.character_height, 0.0f))
+                                     : vec3(center.x, m->bounds_max.y + 1.0f, center.z);
+    float t;
+    Vec3 normal;
+    float reach = above.y - m->bounds_min.y + 1.0f;
+    if (collision_raycast(m, above, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal)) {
+        app->spawn = vec3(above.x, above.y - t, above.z);
+    } else {
+        app->spawn = app->opts.has_spawn ? app->opts.spawn : vec3(center.x, m->bounds_min.y, center.z);
+    }
+}
+
 /* Model number `index` (0 = the demo scene), with its camera, animation and
  * lighting. `first` is the model shown at startup, which the options can
  * place the camera for and start the animation of. */
@@ -302,6 +431,8 @@ static void scene_load(App* app, uint32_t index, bool first) {
     app->model_height = fmaxf(bounds_max.y - bounds_min.y, 1e-3f);
     app->model_ground = bounds_min.y;
     app->model_size = fmaxf(app->model_height, fmaxf(bounds_max.x - bounds_min.x, bounds_max.z - bounds_min.z));
+    bool in_level = app->has_level && app->has_model;
+    if (in_level) place_in_level(app, bounds_min, bounds_max);
     if (app->has_gaits && app->gaits.root_node >= 0) {
         /* Root motion: the root stays where it is in the walk's first frame,
          * and the character's own movement replaces the cycle's. */
@@ -314,9 +445,13 @@ static void scene_load(App* app, uint32_t index, bool first) {
         model_pose_free(&first_frame);
     }
     float radius = bounds_radius(bounds_min, bounds_max);
+    /* What the lighting fits: the level if there is one, else the model. */
+    Vec3 scene_min = in_level ? app->level.bounds_min : bounds_min;
+    Vec3 scene_max = in_level ? app->level.bounds_max : bounds_max;
+    float scene_radius = bounds_radius(scene_min, scene_max);
     /* Light probes fill the model's box (the demo scene is out in the open,
      * where the environment map is right). */
-    if (app->has_model) probes_set_volume(&renderer->probes, bounds_min, bounds_max);
+    if (app->has_model) probes_set_volume(&renderer->probes, scene_min, scene_max);
     else probes_clear_volume(&renderer->probes);
     /* Smoke sized to the model: the demo's is for a scene about 20 m across. */
     app->has_smoke = app->has_model && opts->has_smoke;
@@ -327,10 +462,20 @@ static void scene_load(App* app, uint32_t index, bool first) {
                  smoke.position.z, radius / 10.0f);
     }
     app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
-    if (app->has_model) frame_model(&app->camera, bounds_min, bounds_max);
+    if (in_level) {
+        /* Framing the model where it stands, seeing as far as the level goes. */
+        Vec3 half = vec3(0.5f * app->model_size, 0.0f, 0.5f * app->model_size);
+        Vec3 feet = app->character.position;
+        frame_model(&app->camera, vec3_sub(feet, half), vec3_add(vec3_add(feet, half), vec3(0, app->model_height, 0)));
+        app->camera.far_z = fmaxf(app->camera.far_z, 4.0f * scene_radius);
+        keep_camera_in_view(app, vec3_add(feet, vec3(0.0f, 0.5f * app->model_height, 0.0f)));
+    } else if (app->has_model) {
+        frame_model(&app->camera, bounds_min, bounds_max);
+    }
 
-    /* Optional floor under the model, about ten times its size. */
-    app->has_floor = app->has_model && app->floor_created;
+    /* Optional floor under the model, about ten times its size (a level
+     * brings its own). */
+    app->has_floor = app->has_model && app->floor_created && !in_level;
     app->floor_transform = mat4_identity();
     if (app->has_floor) {
         Vec3 center = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
@@ -367,10 +512,10 @@ static void scene_load(App* app, uint32_t index, bool first) {
         .exposure = opts->exposure,
         .auto_exposure = !opts->no_auto_exposure,
         /* Shadows reach about as far as the scene is big (the demo floor is 40 m). */
-        .shadow_distance = app->has_model ? 3.0f * radius : 30.0f,
+        .shadow_distance = app->has_model ? 3.0f * scene_radius : 30.0f,
         /* Ambient occlusion looks for blockers within about a metre in
          * room-sized scenes (Sponza's radius is about 17 m). */
-        .ao_radius = app->has_model ? 0.06f * radius : 1.0f,
+        .ao_radius = app->has_model ? 0.06f * scene_radius : 1.0f,
         .ao_power = opts->ao_power,
         .bloom_strength = opts->bloom,
     };
@@ -463,6 +608,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
         demo_create_floor(renderer, &app->floor);
         app->floor_created = true;
     }
+    if (opts->level_path) load_level(app, opts->level_path);
     scene_load(app, app->path_count > 0 && !opts->start_on_demo ? 1 : 0, true);
 
     app->start_time = window_time();
@@ -564,7 +710,12 @@ static Vec3 follow_target(const App* app) {
 
 static void place_follow_camera(App* app) {
     FlyCamera* cam = &app->camera;
-    cam->position = vec3_sub(follow_target(app), vec3_scale(fly_camera_forward(cam), app->follow_distance));
+    Vec3 target = follow_target(app);
+    cam->position = vec3_sub(target, vec3_scale(fly_camera_forward(cam), app->follow_distance));
+    if (app->has_level) {
+        keep_camera_in_view(app, target); /* the level's floors keep it up too */
+        return;
+    }
     /* Not under the floor: slide up instead. */
     cam->position.y = fmaxf(cam->position.y, app->model_ground + 0.1f * app->model_height);
 }
@@ -602,9 +753,13 @@ static void play_update(App* app, const Controls* controls, float dt) {
     if (length > 1.0f) input = (Vec2){input.x / length, input.y / length};
     const CharacterGaits* g = &app->gaits;
     float target_speed = controls->fast || controls->analog_move ? g->run_speed : g->walk_speed;
-    character_update(&app->character, g, &app->model, input, target_speed, cam->yaw, dt, app->play_lo,
-                     app->play_hi);
-    app->model_transform = character_transform(&app->character);
+    CharacterBounds bounds = {.lo = app->play_lo, .hi = app->play_hi};
+    if (app->has_level) {
+        bounds.level = &app->collision;
+        bounds.shape = app->shape;
+    }
+    character_update(&app->character, g, &app->model, input, target_speed, cam->yaw, dt, &bounds);
+    app->model_transform = character_model_transform(app);
     place_follow_camera(app);
 }
 
@@ -711,6 +866,7 @@ bool app_frame(App* app, const Controls* controls) {
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
     else if (!app->has_model) demo_scene_draw(renderer, &app->demo, t);
+    if (app->has_level && app->has_model) renderer_draw_model(renderer, &app->level, mat4_identity());
     if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
     renderer_end_frame(renderer);
 
@@ -743,6 +899,10 @@ void app_shutdown(App* app) {
     Renderer* renderer = &app->renderer;
     scene_unload(app);
     if (app->floor_created) model_destroy(renderer, &app->floor);
+    if (app->has_level) {
+        model_destroy(renderer, &app->level);
+        collision_mesh_free(&app->collision);
+    }
     for (uint32_t i = 0; i < app->path_count; ++i) free(app->paths[i]);
     free(app->paths);
     renderer_shutdown(renderer);

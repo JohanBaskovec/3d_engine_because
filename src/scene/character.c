@@ -63,7 +63,7 @@ static float angle_difference(float a, float b) {
 }
 
 void character_update(Character* c, const CharacterGaits* gaits, const Model* model, Vec2 input, float target_speed,
-                      float camera_yaw, float dt, Vec3 lo, Vec3 hi) {
+                      float camera_yaw, float dt, CharacterBounds* bounds) {
     /* The push, turned from the camera's point of view into the world. */
     Vec3 forward = vec3(sinf(camera_yaw), 0.0f, -cosf(camera_yaw));
     Vec3 right = vec3(cosf(camera_yaw), 0.0f, sinf(camera_yaw));
@@ -85,15 +85,23 @@ void character_update(Character* c, const CharacterGaits* gaits, const Model* mo
     c->speed += fmaxf(-rate, fminf(rate, wanted - c->speed));
     if (c->speed < 1e-4f * gaits->run_speed) c->speed = 0.0f;
 
-    /* Move along the heading, kept inside the floor. */
+    /* Move along the heading: through the level, or kept inside the box. */
     Vec3 facing = vec3(sinf(c->heading), 0.0f, cosf(c->heading));
     Vec3 start = c->position;
-    Vec3 moved = vec3_add(start, vec3_scale(facing, c->speed * dt));
-    c->position.x = fmaxf(lo.x, fminf(hi.x, moved.x));
-    c->position.z = fmaxf(lo.z, fminf(hi.z, moved.z));
+    Vec3 move = vec3_scale(facing, c->speed * dt);
+    Vec3 moved = vec3_add(start, move);
+    if (bounds->level) {
+        c->position = collision_move_character(bounds->level, &bounds->shape, start, move, &c->vertical_speed, dt,
+                                               &c->on_ground);
+    } else {
+        c->position.x = fmaxf(bounds->lo.x, fminf(bounds->hi.x, moved.x));
+        c->position.z = fmaxf(bounds->lo.z, fminf(bounds->hi.z, moved.z));
+        c->on_ground = true;
+    }
     if (dt > 0.0f && (c->position.x != moved.x || c->position.z != moved.z)) {
-        /* Against the edge: only as fast as it got forward, so its legs
-         * don't keep walking on the spot. */
+        /* Against an edge or a wall: only as fast as it got forward, so its
+         * legs don't keep walking on the spot. (Sliding along a wall still
+         * counts what it gets forward.) */
         float progress = vec3_dot(vec3_sub(c->position, start), facing) / dt;
         c->speed = fmaxf(0.0f, fminf(c->speed, progress));
     }
@@ -121,5 +129,7 @@ uint32_t character_shares(const Character* c, const CharacterGaits* gaits, const
 }
 
 Mat4 character_transform(const Character* c) {
-    return mat4_mul(mat4_translate(c->position), mat4_rotate(vec3(0.0f, 1.0f, 0.0f), c->heading));
+    Mat4 m = mat4_mul(mat4_translate(c->position), mat4_rotate(vec3(0.0f, 1.0f, 0.0f), c->heading));
+    if (c->scale > 0.0f && c->scale != 1.0f) m = mat4_mul(m, mat4_scale(vec3(c->scale, c->scale, c->scale)));
+    return m;
 }

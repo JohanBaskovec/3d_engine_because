@@ -90,6 +90,10 @@ typedef struct AppOptions {
     Vec3 sun_direction;
     bool has_smoke;         /* smoke rises from smoke_position in loaded models */
     Vec3 smoke_position;
+    const char* level_path; /* a static model to walk through: loaded models stand in it (see app.c) */
+    float character_height; /* in a level, models are scaled to this height (level units, metres) */
+    bool has_spawn;         /* in a level, models stand at `spawn` (else at its middle) */
+    Vec3 spawn;
 } AppOptions;
 
 AppOptions app_default_options(void);
@@ -151,6 +155,16 @@ typedef struct App {
     Vec3 play_lo, play_hi; /* where it can walk: the floor, less a margin */
     float pin_x, pin_z;    /* where the root stays, for cycles that move it forward (root motion) */
     Mat4 model_transform;  /* where the model is drawn: wherever play mode left it */
+
+    /* A level (--level), loaded once: drawn with every loaded model, which
+     * stands in it, scaled to the character height, and walks through it in
+     * play mode, colliding with it. */
+    Model level;
+    bool has_level;
+    CollisionMesh collision;
+    Vec3 spawn;           /* where models stand, on the level's floor */
+    float feet_offset;    /* model units from the model's origin up to its feet */
+    CharacterShape shape; /* the character's body, sized to the model */
 
     Quality quality;
     float fog;     /* the amount shown (see AppOptions.fog); 0 = off */

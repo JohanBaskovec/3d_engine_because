@@ -270,6 +270,14 @@ typedef struct Model {
      * with it, the morph deltas and the vertex buffer (see skinning.h). */
     GpuBuffer skin_buffer;
     VkDescriptorSet skin_set;
+
+    /* A copy of the geometry on the CPU, if the builder kept it
+     * (keep_geometry): the vertex positions and the index buffer, which
+     * primitives index as on the GPU. For collision with a level. */
+    Vec3* cpu_positions;
+    uint32_t cpu_vertex_count;
+    uint32_t* cpu_indices;
+    uint32_t cpu_index_count;
 } Model;
 
 /* Accumulates geometry, materials and textures on the CPU, then uploads
@@ -296,6 +304,7 @@ typedef struct ModelBuilder {
     uint32_t morph_delta_count, morph_delta_capacity;
     Vec3 *morph_target_min, *morph_target_max;
     uint32_t morph_target_count, morph_target_capacity;
+    bool keep_geometry; /* finish leaves a copy of the geometry in the model (Model.cpu_positions) */
 } ModelBuilder;
 
 void model_builder_init(ModelBuilder* b);

@@ -445,6 +445,20 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
     b->primitive_count = b->draw_count = b->texture_count = 0;
     b->primitive_capacity = b->draw_capacity = b->texture_capacity = 0;
 
+    if (b->keep_geometry && b->vertex_count > 0) {
+        out->cpu_positions = malloc(sizeof(Vec3) * b->vertex_count);
+        if (!out->cpu_positions) FATAL("Out of memory");
+        for (uint32_t i = 0; i < b->vertex_count; ++i) {
+            out->cpu_positions[i] = vec3(b->vertices[i].position[0], b->vertices[i].position[1],
+                                         b->vertices[i].position[2]);
+        }
+        out->cpu_vertex_count = b->vertex_count;
+        out->cpu_indices = b->indices;
+        out->cpu_index_count = b->index_count;
+        b->indices = NULL;
+        b->index_count = b->index_capacity = 0;
+    }
+
     create_materials(out, b, r);
     if (deformable && out->descriptor_pool) create_skin_set(out, r);
     compute_bounds(out);
@@ -473,6 +487,8 @@ void model_destroy(Renderer* r, Model* m) {
     free(m->rest_weights);
     free(m->morph_target_min);
     free(m->morph_target_max);
+    free(m->cpu_positions);
+    free(m->cpu_indices);
     for (uint32_t a = 0; a < m->animation_count; ++a) {
         for (uint32_t s = 0; s < m->animations[a].sampler_count; ++s) {
             free(m->animations[a].samplers[s].times);

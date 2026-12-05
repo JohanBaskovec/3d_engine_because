@@ -32,5 +32,8 @@ struct Renderer;
  * Returns false (and logs why) if the file cannot be loaded.
  */
 bool gltf_load(struct Renderer* r, const char* path, Model* out);
+/* The same, keeping a copy of the geometry on the CPU (Model.cpu_positions),
+ * for a level to collide with. */
+bool gltf_load_with_geometry(struct Renderer* r, const char* path, Model* out);
 
 #endif

@@ -22,6 +22,9 @@ Current state:
 - Play mode: walk a model with walk and run cycles around, with a camera that follows it.
   Idle, walk and run blend by its speed, measured from the animations so the feet keep up with
   the ground; cycles that move themselves forward (root motion) are held in place
+- Levels to walk through (`--level`): the character collides with the level's walls, climbs
+  steps, slides down slopes too steep to walk and falls off ledges, on the CPU, against a grid
+  of the level's triangles; the follow camera stays in front of walls
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -181,6 +184,9 @@ ctest --test-dir build
 | `--additive N`    | Add animation N on top of what plays, as its change from its first frame |
 | `--additive-node NAME` | Limit the additive animation to this node and those below it |
 | `--play`          | Start in play mode: walk the model around (needs animations named walk and run; N reaches it after the blend) |
+| `--level FILE`    | A level (a glTF model) for the models to stand in and, in play mode, walk through, colliding with it |
+| `--character-height H` | In a level, scale models to this height, in the level's units (default 1.2) |
+| `--spawn X,Y,Z`   | In a level, stand models on the floor below this point (default: below the level's middle) |
 
 Give several models to switch between them with M (the demo scene comes first, then the models
 in the order given; it starts on the first model): `./build/engine --floor a.glb b.gltf`.
@@ -370,6 +376,7 @@ src/platform/
 src/scene/
   fly_camera        Free-flying camera controller, driven by Controls
   character         Play mode's character: speed, turning, and its idle/walk/run blend
+  collision         Collision with a level: a grid of its triangles, raycasts, the character's body
   demo_scene        The built-in demo scene
 src/render/
   gpu_context       Instance, validation, device selection, queues
@@ -1511,8 +1518,57 @@ position, heading and speed, and `app.c` turns them into animation.
   is then pinned where it starts, horizontally (`ModelPose.pin_node`), and the character's
   movement replaces the cycle's own: the cycle stays in step with the ground either way.
 - **The camera** orbits a point above the character, at a distance the mouse wheel changes,
-  and never dips under the floor. Leaving play mode hands it back to the
-  free-flying camera where it is, and the model stays where it was left.
+  and never dips under the floor (in a level, it stays in front of walls: see below). Leaving
+  play mode hands it back to the free-flying camera where it is, and the model stays where it
+  was left.
+
+### Walking through a level: collision
+
+`--level sponza.gltf fox.glb --play` puts the model in a level, scaled to `--character-height`,
+and play mode walks it through: it stops at walls, climbs steps, follows the floor down and
+falls off ledges. All of it is on the CPU, in `collision.c`, against the level's triangles.
+
+- **The triangles**: the glTF loader can keep a copy of a model's geometry on the CPU
+  (`gltf_load_with_geometry`). The app turns every static, solid primitive of the level into
+  world space: not what's blended or transmissive, cut out by alpha (leaves: walked through),
+  or skinned. Sponza gives about 230 thousand triangles.
+- **A grid, so a query looks at a few**: testing all of them per query would take far too long.
+  The triangles are sorted into columns over the ground (x and z), sized for about 16 each if
+  they were spread evenly (Sponza: 152 × 94 columns of 20 cm). A triangle goes into every column
+  its box overlaps. A query only looks at the columns it touches, with a stamp per triangle so
+  that one in several columns is tested once. Columns rather than cubes, because levels are
+  mostly wider than they are tall.
+- **Raycasts** walk the columns along the ray in order (a 2D DDA, as in Amanatides and Woo's
+  voxel traversal) and test each column's triangles (Möller–Trumbore). They stop once a hit is
+  nearer than the column's far side: nothing further on can beat it.
+- **The body** is a capsule standing on its feet: spheres stacked from `step_height` above
+  the feet to its top. Each frame it moves in steps of at most half its radius, so a fast
+  character can't pass through a thin wall in one frame. After each step every sphere is
+  pushed out of the triangles it overlaps (the nearest point of the triangle, Ericson's
+  closest-point test), sideways only. Three rounds, for corners where leaving one wall
+  enters another.
+- **What blocks and what doesn't**: walls (anything steeper than 45°) and flat surfaces higher
+  than a step (a low ceiling, a table) block it. Below `step_height` the spheres don't reach,
+  so steps and kerbs are left to the floor test, which climbs them.
+- **The floor**: a ray down from a step's height above the feet. If it finds walkable ground
+  within a step below (or up to a step above), the feet go onto it: the character climbs steps
+  and follows the ground down without falling. Further down there's nothing to stand on, so it
+  falls, with gravity (9.8 m/s², level units taken as metres), until the ray finds ground
+  within the distance it falls that frame. On ground too steep to stand on it slides downhill
+  as it falls. Where a steep slope rises over its feet (the body stops above a step's height,
+  the toes don't), it steps back out downhill before standing.
+- **Speed and legs**: the character's speed drops to what it actually covers, as at the floor's
+  edge, so walking into a wall stops the legs too, and sliding along one keeps the part of the
+  speed that gets it somewhere.
+- **The camera**: a ray from the point it looks at back towards it. If a wall is in the way,
+  the camera comes in front of it, so walls never hide the character (backed against a wall,
+  the camera can end up inside the model).
+
+`tests/animation_test.c` builds small levels from quads and checks the closest point, the
+ray-triangle test, raycasts through the grid (a nearer hit in a later column, a ray across the
+whole grid), and the character: floors, walls (one big move doesn't pass through), sliding,
+a step it climbs and one it can't, stepping down, falling off a ledge and landing, a slope
+too steep to walk up or stand on, and a low ceiling.
 
 `tests/animation_test.c` checks each interpolation mode (including the spline's tangent
 scaling), looping, the hierarchy, morph weights, cross-fades, mixed, masked and additive
@@ -1548,6 +1604,8 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
 - A second set of texture coordinates (`TEXCOORD_1`), which baked occlusion maps often use
 - Loading textures in parallel, or compressed textures (KTX2/Basis)
 - Foot IK for play mode: plant the feet on slopes and steps, and lock them while they're down
+- Collision: jumping, moving platforms, a sphere cast for the camera (a ray lets it get too
+  close to edges), and collision between characters
 - Turning on the spot and starting/stopping animations, picked by the character's state
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Caching light shadow maps: a light and casters that haven't moved could keep last frame's

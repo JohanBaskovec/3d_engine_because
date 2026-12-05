@@ -96,6 +96,7 @@ typedef struct AppOptions {
     Vec3 spawn;
     float spawn_heading;    /* radians, the way they face: 0 = +Z, pi/2 = +X */
     bool no_foot_ik;        /* in a level, leave the feet as animated instead of on the ground */
+    uint32_t swarm;         /* this many small coloured lights wander over the scene (clustered lighting's demo) */
 } AppOptions;
 
 AppOptions app_default_options(void);
@@ -154,6 +155,7 @@ typedef struct App {
     float model_height;    /* of the model's first frame, and where its feet are */
     float model_ground;
     float model_size;      /* its height or length, whichever is more */
+    Vec3 swarm_min, swarm_max; /* the box the swarm of lights wanders in (see opts.swarm) */
     Vec3 play_lo, play_hi; /* where it can walk: the floor, less a margin */
     float pin_x, pin_z;    /* where the root stays, for cycles that move it forward (root motion) */
     Mat4 model_transform;  /* where the model is drawn: wherever play mode left it */

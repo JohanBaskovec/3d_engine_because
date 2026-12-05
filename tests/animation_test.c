@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "render/animation.h"
+#include "render/light_clusters.h"
 #include "scene/character.h"
 
 static int failures = 0;
@@ -915,6 +916,147 @@ static void test_inverse_and_halton(void) {
     check_near("halton 3: 5", vm_halton(5, 3), 7.0f / 9.0f);
 }
 
+/* A deterministic pseudo-random number in 0..1. */
+static float next_random(uint32_t* state) {
+    *state = *state * 1664525u + 1013904223u;
+    return (float)(*state >> 8) / 16777216.0f;
+}
+
+/* The cluster a fragment at world position p lands in, worked out the way
+ * scene.glsl's light_cluster does it; false if p isn't on the image. */
+static bool shader_cluster(const ClusterView* v, Vec3 p, int out[3]) {
+    Vec4 clip = mat4_mul_vec4(v->view_proj, vec4_from_vec3(p, 1.0f));
+    float depth = -(MAT4_AT(v->view, 2, 0) * p.x + MAT4_AT(v->view, 2, 1) * p.y + MAT4_AT(v->view, 2, 2) * p.z +
+                    MAT4_AT(v->view, 2, 3));
+    if (depth < v->near_z || depth > v->far_z || clip.w <= 0.0f) return false;
+    float u = clip.x / clip.w * 0.5f + 0.5f, w = clip.y / clip.w * 0.5f + 0.5f;
+    if (u < 0.0f || u >= 1.0f || w < 0.0f || w >= 1.0f) return false;
+    float slices = (float)CLUSTER_Z / logf(v->far_z / v->near_z);
+    float s = logf(depth) * slices - logf(v->near_z) * slices;
+    s = s < 0.0f ? 0.0f : s > CLUSTER_Z - 1 ? CLUSTER_Z - 1 : s;
+    out[0] = (int)(u * CLUSTER_X);
+    out[1] = (int)(w * CLUSTER_Y);
+    out[2] = (int)s;
+    return true;
+}
+
+static LightClusters s_clusters;
+static uint32_t s_cluster_words[CLUSTER_WORDS];
+
+static void test_light_clusters(void) {
+    ClusterView v = {.near_z = 0.1f, .far_z = 200.0f};
+    v.view = mat4_look_at(vec3(1.0f, 2.0f, 5.0f), vec3(0.0f, 0.5f, -3.0f), vec3(0.0f, 1.0f, 0.0f));
+    v.view_proj = mat4_mul(mat4_perspective(1.0f, 16.0f / 9.0f, v.near_z, v.far_z), v.view);
+
+    /* Slices: thicker further away, the first at the near plane, the last at the far one. */
+    check(light_cluster_slice(&v, 0.05f) == 0, "slice before near", (float)light_cluster_slice(&v, 0.05f), 0.0f);
+    check(light_cluster_slice(&v, 0.11f) == 0, "slice at near", (float)light_cluster_slice(&v, 0.11f), 0.0f);
+    check(light_cluster_slice(&v, 199.0f) == CLUSTER_Z - 1, "slice at far", (float)light_cluster_slice(&v, 199.0f),
+          CLUSTER_Z - 1);
+    check(light_cluster_slice(&v, 1000.0f) == CLUSTER_Z - 1, "slice beyond far", (float)light_cluster_slice(&v, 1000.0f),
+          CLUSTER_Z - 1);
+    check(light_cluster_slice(&v, sqrtf(0.1f * 200.0f)) == CLUSTER_Z / 2, "slice halfway (geometric mean)",
+          (float)light_cluster_slice(&v, sqrtf(0.1f * 200.0f)), CLUSTER_Z / 2);
+
+    /* Every point of a light's sphere that a fragment can be at must land in
+     * the light's range, whatever the sphere: near, far, small, big, at the
+     * image's edges, through the near plane. */
+    uint32_t state = 12345u;
+    int misses = 0, ranges = 0, full_width = 0;
+    for (int n = 0; n < 400; ++n) {
+        ClusterLight light = {
+            .center = vec3(next_random(&state) * 40.0f - 20.0f, next_random(&state) * 20.0f - 10.0f,
+                           next_random(&state) * -60.0f + 6.0f),
+            .radius = 0.05f + next_random(&state) * next_random(&state) * 8.0f,
+        };
+        int lo[3], hi[3];
+        bool any = light_cluster_range(&v, &light, lo, hi);
+        ranges += any;
+        full_width += any && lo[0] == 0 && hi[0] == CLUSTER_X - 1;
+        for (int k = 0; k < 300; ++k) {
+            /* A point in the sphere, more of them near its surface. */
+            Vec3 d = vec3(next_random(&state) * 2.0f - 1.0f, next_random(&state) * 2.0f - 1.0f,
+                          next_random(&state) * 2.0f - 1.0f);
+            float len = vec3_length(d);
+            if (len < 1e-3f || len > 1.0f) continue;
+            Vec3 p = vec3_add(light.center, vec3_scale(d, light.radius * sqrtf(sqrtf(len)) / len));
+            int c[3];
+            if (!shader_cluster(&v, p, c)) continue;
+            bool inside = any;
+            for (int a = 0; a < 3 && inside; ++a) inside = c[a] >= lo[a] && c[a] <= hi[a];
+            misses += !inside;
+        }
+    }
+    check(misses == 0, "points of a light's sphere outside its clusters", (float)misses, 0.0f);
+    /* And the ranges are not just everything. */
+    check(ranges > 100 && full_width < ranges / 2, "lights get narrow ranges", (float)full_width, (float)ranges);
+
+    /* Behind the camera, or beyond the far plane: no clusters. A light
+     * around the camera: the whole image, from the first slice. */
+    int lo[3], hi[3];
+    ClusterLight behind = {.center = vec3(1.0f, 2.0f, 12.0f), .radius = 2.0f};
+    check(!light_cluster_range(&v, &behind, lo, hi), "light behind the camera", 1.0f, 0.0f);
+    ClusterLight around = {.center = vec3(1.0f, 2.0f, 5.5f), .radius = 1.0f};
+    check(light_cluster_range(&v, &around, lo, hi) && lo[0] == 0 && hi[0] == CLUSTER_X - 1 && lo[1] == 0 &&
+              hi[1] == CLUSTER_Y - 1 && lo[2] == 0,
+          "light around the camera covers the image", (float)hi[0], CLUSTER_X - 1);
+    /* Just off the image's left edge, poking a little into it: the first
+     * column of tiles. */
+    float half_width = 10.0f * tanf(0.5f) * 16.0f / 9.0f;
+    Vec4 edge = mat4_mul_vec4(mat4_inverse(v.view), vec4(-1.04f * half_width, 0.0f, -10.0f, 1.0f));
+    ClusterLight poking = {.center = vec3(edge.x, edge.y, edge.z), .radius = 0.6f};
+    check(light_cluster_range(&v, &poking, lo, hi) && lo[0] == 0 && hi[0] == 0,
+          "light poking into the image's edge", (float)hi[0], 0.0f);
+    ClusterLight sun = {.everywhere = true};
+    check(light_cluster_range(&v, &sun, lo, hi) && hi[2] == CLUSTER_Z - 1 && hi[0] == CLUSTER_X - 1,
+          "directional light everywhere", (float)hi[2], CLUSTER_Z - 1);
+
+    /* The lists: each cluster's lights, in increasing order, nothing else. */
+    ClusterLight lights[5] = {
+        {.center = vec3(0.0f, 0.5f, -3.0f), .radius = 1.0f},
+        behind,
+        {.center = vec3(-6.0f, 0.0f, -20.0f), .radius = 3.0f},
+        sun,
+        {.center = vec3(0.5f, 0.5f, -4.0f), .radius = 2.0f},
+    };
+    uint32_t total = light_clusters_build(&s_clusters, &v, lights, 5, s_cluster_words);
+    uint32_t expected_total = 0;
+    int wrong = 0;
+    for (int z = 0; z < CLUSTER_Z; ++z) {
+        for (int y = 0; y < CLUSTER_Y; ++y) {
+            for (int x = 0; x < CLUSTER_X; ++x) {
+                uint32_t want[5], want_count = 0;
+                for (uint32_t i = 0; i < 5; ++i) {
+                    if (light_cluster_range(&v, &lights[i], lo, hi) && x >= lo[0] && x <= hi[0] && y >= lo[1] &&
+                        y <= hi[1] && z >= lo[2] && z <= hi[2]) {
+                        want[want_count++] = i;
+                    }
+                }
+                expected_total += want_count;
+                uint32_t word = s_cluster_words[(z * CLUSTER_Y + y) * CLUSTER_X + x];
+                uint32_t first = word & ((1u << CLUSTER_OFFSET_BITS) - 1u), count = word >> CLUSTER_OFFSET_BITS;
+                wrong += count != want_count;
+                for (uint32_t k = 0; k < count && k < want_count; ++k) {
+                    wrong += s_cluster_words[CLUSTER_COUNT + first + k] != want[k];
+                }
+            }
+        }
+    }
+    check(wrong == 0, "cluster lists", (float)wrong, 0.0f);
+    check(total == expected_total && s_clusters.dropped == 0, "cluster entries", (float)total, (float)expected_total);
+
+    /* More entries than fit: the lists are cut short, nothing overflows. */
+    ClusterLight many[48];
+    for (int i = 0; i < 48; ++i) many[i] = sun;
+    total = light_clusters_build(&s_clusters, &v, many, 48, s_cluster_words);
+    check(total == CLUSTER_INDEX_CAPACITY, "full clusters hold the capacity", (float)total, CLUSTER_INDEX_CAPACITY);
+    check(s_clusters.dropped == 48u * CLUSTER_COUNT - CLUSTER_INDEX_CAPACITY, "dropped entries counted",
+          (float)s_clusters.dropped, 48.0f * CLUSTER_COUNT - CLUSTER_INDEX_CAPACITY);
+    uint32_t last = s_cluster_words[CLUSTER_COUNT - 1];
+    check((last >> CLUSTER_OFFSET_BITS) == 0, "the last cluster's list is empty when full",
+          (float)(last >> CLUSTER_OFFSET_BITS), 0.0f);
+}
+
 int main(void) {
     test_inverse_and_halton();
     test_step_and_linear();
@@ -933,6 +1075,7 @@ int main(void) {
     test_character();
     test_collision();
     test_foot_ik();
+    test_light_clusters();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

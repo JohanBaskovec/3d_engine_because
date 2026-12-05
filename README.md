@@ -35,6 +35,9 @@ Current state:
 - Any number of point, spot and extra directional lights, from code or from glTF files
   (`KHR_lights_punctual`). The lights that matter most to the view cast shadows too: a
   perspective shadow map per spot light, six (a cube) per point light
+- Clustered light culling: the view is cut into a grid of cells in depth, and each pixel only
+  adds up the lights that reach its cell, so hundreds of lights cost about what a handful
+  would (`--lights 300 --night` for a swarm of them)
 - Screen-space ambient occlusion (SSAO) at half resolution, which darkens environment light in
   creases and corners
 - A depth prepass, a 16-bit float HDR render target and a separate tone-mapping pass
@@ -161,6 +164,7 @@ ctest --test-dir build
 | `--env-intensity X` | Environment light strength (default 1)           |
 | `--night`         | No sun and a dim sky, to show off the other lights   |
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
+| `--lights N`      | N small coloured lights wander low over the scene, without shadows (clustered lighting's demo; try with `--night`) |
 | `--smoke X,Y,Z`   | Smoke rising from this point of the loaded models (GPU particles), scaled as the demo's would be in a scene of the model's size: a plume in a building like Sponza, a small puff by a single object |
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
@@ -398,6 +402,7 @@ src/render/
   transmission      The transmission pass: a copy of the picture with mips, and its render pass
   particles         GPU particles: systems, their simulation (compute) and drawing
   taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
+  light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
@@ -473,7 +478,8 @@ blended primitives go through weighted blended order-independent transparency in
    posed models' joint matrices to the GPU. Fit the shadow cascades to the view and the drawn
    primitives, pick the point and spot lights that get shadow maps, and write per-frame
    `SceneData` (camera, lights, cascades, light shadow matrices, AO settings, the probe grid)
-   into a persistently mapped uniform buffer, and the lights in view into a storage buffer.
+   into a persistently mapped uniform buffer, and the lights in view into a storage buffer,
+   followed by the light clusters: which of them reach each cell of the view (`light_clusters.c`).
    If the light probes are baking, pick this frame's batch and write the bake's own
    `SceneData`.
 5. Record the passes, each with the barriers that hand its outputs to the next:
@@ -839,12 +845,56 @@ its animation.
   than the demo; auto exposure takes care of that.
 - **Culling**: at the end of the frame, each light whose range (as a cube around it) is
   entirely out of view is dropped, and the rest (up to 1024) are written to a per-frame storage
-  buffer. `mesh.glsl` loops over all of them for every pixel. That's fine for tens of lights.
-  For hundreds, the usual next step is tiled or clustered shading: split the screen (or view
-  volume) into cells, list the lights that reach each cell, and loop only over those.
+  buffer, with the list of those that reach each part of the view: see "How clustered lighting
+  works" below.
 - **The sun**: other directional lights cast no shadows, so a model's first directional
   light, if it has one, replaces the default sun, keeping its shadows (`take_model_sun` in
   `app.c`). Point and spot lights can have shadows: see "How shadows work".
+
+## How clustered lighting works
+
+A point or spot light reaches only as far as its range. With a handful of lights, every pixel
+can simply try them all; with hundreds, nearly all of that work gives zero. Clustered shading
+(Olsson, Billeter and Assarsson 2012) finds, once per frame, which lights can reach each part of
+the view, so that a pixel only looks at those (`light_clusters.c`, `light_cluster` in
+`scene.glsl`).
+
+1. **The clusters**: the image is cut into 16 × 9 tiles, and each tile's stretch of view into
+   24 slices of depth, 3456 cells in all. The slices are spaced exponentially between the
+   camera's near and far planes (each is the same factor deeper than the one before): near the
+   camera, where a light covers many pixels, they're thin, while a far slice holds a lot of
+   depth but few pixels. A pixel's slice is `log(depth) * a + b`, with `a` and `b` worked out
+   on the CPU from the near and far planes.
+2. **Which clusters a light touches** (on the CPU, every frame): the light's sphere of reach is
+   put in a box lined up with the camera, and the box's eight corners are projected onto the
+   image. Their rectangle gives the tiles, the sphere's nearest and farthest depths the slices.
+   A sphere that reaches the camera's plane could be anywhere on the image (and projecting
+   points behind the camera means nothing): it gets every tile. This is conservative: a cluster
+   in a corner of the box may miss the sphere, which only costs that cluster's pixels a light
+   that gives nothing. Directional lights reach everywhere, so every cluster lists them.
+3. **The lists**: each cluster's lights are counted first, so that the lists can be laid out
+   one after another in one array, then filled light by light, which keeps every list in light
+   order. That matters for a pixel-exact result: floating-point sums depend on their order, and
+   a light that is skipped would have added exactly zero (its window is zero beyond its range),
+   so the picture is the same, to the bit, as when every pixel tried every light. The array goes
+   into the light buffer after the lights: a word per cluster (where its list starts in the low
+   20 bits, how long it is in the rest), then the lists.
+4. **Shading**: a fragment takes its tile from `gl_FragCoord` and its slice from its view
+   depth, reads its cluster's word, and loops over that list. The fog's march does the same at
+   each step (its ray stays in one tile and goes deeper through the slices), and so does each
+   particle, from where it lands on the image.
+
+The CPU's share costs little: each light visits only the clusters in its range. Small margins
+(a thousandth of the depth, a ten-thousandth of the image) cover the difference between the
+CPU's and the GPU's floating point at the cells' edges. The lists hold up to 131072 entries a
+frame (512 KB); more are dropped with a warning. A unit test checks that every point of many
+random spheres lands in its light's clusters, and the lists against a brute-force count.
+
+To see it, `--lights N` adds N small coloured point lights that wander low over the scene,
+spaced evenly (by the Halton sequence) and each reaching one and a half times the spacing, so a
+point sees about seven of them. They cast no shadows: 16 shadow layers would go nowhere among
+hundreds. On Sponza with `--lights 400 --night`, a frame on lavapipe takes 280 ms against 630
+when every pixel tries all the lights in view, for the same picture.
 
 ## How image-based lighting works
 
@@ -1681,7 +1731,9 @@ vertex.
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Caching light shadow maps: a light and casters that haven't moved could keep last frame's
   map instead of redrawing it
-- Tiled or clustered light culling, for hundreds of lights
+- Clustered lighting: tighter lists (test each cluster's box against the sphere, not just the
+  projected rectangle), building them in a compute shader, and clustering the light probes and
+  decals too
 - A scene/entity system
 - TAA: a sharpening pass after it; reusing its history to denoise SSAO
   or take fewer fog steps; and upscaling with it (rendering smaller and resolving to the

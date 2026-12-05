@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 cascade_texel_size;   // world-space size of one shadow map texel, per cascade
     vec4 shadow;               // x: cascades in use (0 = off), y: 1 / map size, z: cascade blend band, w: 1 = tint cascades
     vec4 ao;                   // x: radius (world units), y: power, z: 1 = on
-    vec4 light_info;           // x: number of lights in light_buffer
+    vec4 light_info;           // x: number of lights in light_buffer (shaders find theirs through the clusters)
     vec4 pre_rotation;         // xy: cos, sin of the screen rotation (phones; see below)
     // Spot and point light shadows (see shadows.h): layers of local_shadow_map.
     mat4 local_shadow_view_proj[16]; // world -> each layer
@@ -25,6 +25,9 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 probe_origin;               // xyz: the first probe's position; w: 1 = shade with the probes
     vec4 probe_cell;                 // xyz: spacing between probes
     vec4 probe_dims;                 // xyz: probes along each axis; w: rows per z slice of probe_grid
+    // Clustered lights (see light_cluster below): xy: 1 / the render size in pixels; zw: view
+    // depth to slice, log(depth) * z + w.
+    vec4 clusters;
 } scene;
 
 // Image-based lighting, baked from the environment (see environment.c).
@@ -48,7 +51,31 @@ struct Light {
     vec4 shadow;         // x: first layer of local_shadow_map (-1 = no shadow), y: texel size per unit of distance,
                          // z: 1 = six layers, one per cube face (point lights, very wide spots)
 };
-layout(set = 0, binding = 7) readonly buffer LightBuffer { Light lights[]; } light_buffer;
+// Clustered light culling (see light_clusters.h): the view is cut into
+// CLUSTER_X x CLUSTER_Y tiles across the image, and each into CLUSTER_Z slices
+// of depth, thicker further away. `clusters` holds a word per cluster (where
+// its list of lights starts, and how many: CLUSTER_OFFSET_BITS and the rest),
+// then the lists, each the numbers of the lights that can reach that part of
+// the view, in increasing order.
+const uint CLUSTER_X = 16u, CLUSTER_Y = 9u, CLUSTER_Z = 24u;
+const uint CLUSTER_COUNT = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
+const uint CLUSTER_OFFSET_BITS = 20u;
+const int MAX_LIGHTS = 1024;
+layout(set = 0, binding = 7) readonly buffer LightBuffer {
+    Light lights[MAX_LIGHTS];
+    uint clusters[];
+} light_buffer;
+
+// The word of the cluster at `uv` on the image (0..1), `depth` from the
+// camera along its view direction.
+uint light_cluster(vec2 uv, float depth) {
+    vec2 tile = clamp(uv * vec2(CLUSTER_X, CLUSTER_Y), vec2(0.0), vec2(CLUSTER_X - 1u, CLUSTER_Y - 1u));
+    float slice = clamp(log(max(depth, 1e-6)) * scene.clusters.z + scene.clusters.w, 0.0, float(CLUSTER_Z - 1u));
+    return light_buffer.clusters[(uint(slice) * CLUSTER_Y + uint(tile.y)) * CLUSTER_X + uint(tile.x)];
+}
+// A cluster's list: where it starts among the lists, and how long it is.
+uint cluster_first(uint cluster) { return CLUSTER_COUNT + (cluster & ((1u << CLUSTER_OFFSET_BITS) - 1u)); }
+uint cluster_count(uint cluster) { return cluster >> CLUSTER_OFFSET_BITS; }
 
 // Pre-rotation: on a phone held sideways, the image is drawn rotated to match
 // the screen's natural orientation (see swapchain.c). view_proj includes that

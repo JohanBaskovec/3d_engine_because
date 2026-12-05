@@ -398,8 +398,12 @@ void main() {
 
 #ifndef PROBE
     // --- Other lights ------------------------------------------------------
-    uint light_count = uint(scene.light_info.x);
-    for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, m, i, v_world_position, ng);
+    // Only those that can reach this fragment's cluster (see scene.glsl).
+    uint cluster = light_cluster(gl_FragCoord.xy * scene.clusters.xy, -(scene.view * vec4(v_world_position, 1.0)).z);
+    uint first = cluster_first(cluster), count = cluster_count(cluster);
+    for (uint k = 0u; k < count; ++k) {
+        color += punctual_light(s, m, light_buffer.clusters[first + k], v_world_position, ng);
+    }
 #endif
 
     float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, material_uv(SLOT_OCCLUSION, v_uv)).r - 1.0);

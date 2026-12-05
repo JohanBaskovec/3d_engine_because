@@ -6,6 +6,7 @@
 #include "render/environment.h"
 #include "platform/window.h"
 #include "render/gpu_context.h"
+#include "render/light_clusters.h"
 #include "render/model.h"
 #include "render/overlay.h"
 #include "render/pipeline.h"
@@ -48,6 +49,7 @@ typedef struct SceneData {
     Vec4 probe_origin;       /* xyz: the first light probe; w: 1 = shade with the probes (see probes.h) */
     Vec4 probe_cell;         /* xyz: spacing between probes */
     Vec4 probe_dims;         /* xyz: probes along each axis; w: rows per z slice of the grid image */
+    Vec4 clusters;           /* xy: 1 / render size; zw: view depth -> cluster slice (see light_clusters.h) */
 } SceneData;
 
 /* Per-draw push constants of the mesh shaders (mesh.vert, probe.vert). */
@@ -76,7 +78,11 @@ typedef struct GpuLight {
     Vec4 shadow; /* x: first local shadow layer (-1 = no shadow), y: texel size per unit of distance, z: 1 = six layers (a cube) */
 } GpuLight;
 
-#define MAX_LIGHTS 1024 /* per frame, after culling */
+#define MAX_LIGHTS 1024 /* per frame, after culling; scene.glsl's MAX_LIGHTS */
+_Static_assert(MAX_LIGHTS == CLUSTER_MAX_LIGHTS, "the clusters must hold every light");
+/* A frame's light buffer: MAX_LIGHTS GpuLights, then the light clusters
+ * (CLUSTER_WORDS uints, see light_clusters.h), as scene.glsl's LightBuffer. */
+#define LIGHT_BUFFER_SIZE (sizeof(GpuLight) * MAX_LIGHTS + sizeof(uint32_t) * CLUSTER_WORDS)
 
 typedef struct Camera {
     Vec3 position;
@@ -177,7 +183,7 @@ typedef struct FrameData {
     VkSemaphore image_available;
     VkFence in_flight;
     GpuBuffer scene_buffer; /* persistently mapped uniform buffer */
-    GpuBuffer light_buffer; /* persistently mapped, MAX_LIGHTS GpuLights */
+    GpuBuffer light_buffer; /* persistently mapped, LIGHT_BUFFER_SIZE: the lights and their clusters */
     bool measured_exposure; /* its post-processing ran auto exposure */
     VkDescriptorSet scene_set;
     /* Set 0 for baking light probes: its own SceneData (the bake's shadow
@@ -308,6 +314,8 @@ typedef struct Renderer {
     uint32_t skin_job_count, skin_job_capacity;
     Light* lights; /* queued by renderer_draw_light and with models */
     uint32_t light_count, light_capacity;
+    ClusterLight cluster_lights[MAX_LIGHTS]; /* the uploaded lights' reach, for the clusters */
+    LightClusters clusters;
     ParticleSystem* particle_queue[PARTICLE_SYSTEMS_MAX]; /* queued by renderer_draw_particles */
     uint32_t particle_queue_count;
     /* Last frame's queue and draws, kept with TAA to find where each draw

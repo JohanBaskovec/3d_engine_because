@@ -79,6 +79,7 @@ set(ENGINE_SOURCES
     src/scene/fly_camera.c
     src/scene/character.c
     src/scene/collision.c
+    src/render/light_clusters.c
     src/render/gpu_context.c
     src/render/gpu_resources.c
     src/render/swapchain.c
@@ -138,7 +139,8 @@ endif()
 # Tests (CPU only): ctest --test-dir build
 if(NOT ANDROID)
 enable_testing()
-add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c src/core/log.c)
+add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c
+    src/render/light_clusters.c src/core/log.c)
 target_include_directories(animation_test PRIVATE src)
 # Headers only (model.h pulls in Vulkan types); nothing is called.
 target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)

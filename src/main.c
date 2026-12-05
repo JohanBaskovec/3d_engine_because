@@ -28,6 +28,7 @@ static void print_usage(const char* exe) {
            "  --no-light-shadows  no shadows from spot and point lights\n"
            "  --sun X,Y,Z       direction towards the sun\n"
            "  --smoke X,Y,Z     smoke rising from this point of the model (GPU particles)\n"
+           "  --lights N        N small coloured lights wander over the scene (clustered lighting)\n"
            "  --ao-radius X     ambient occlusion radius in world units\n"
            "                    (default: fitted to the scene; 0 = off)\n"
            "  --ao-power X      ambient occlusion strength (default 2)\n"
@@ -187,6 +188,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
                 exit(EXIT_FAILURE);
             }
             opts.has_sun = true;
+        } else if (strcmp(argv[i], "--lights") == 0 && i + 1 < argc) {
+            opts.swarm = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--smoke") == 0 && i + 1 < argc) {
             Vec3* p = &opts.smoke_position;
             if (sscanf(argv[++i], "%f,%f,%f", &p->x, &p->y, &p->z) != 3) {

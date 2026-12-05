@@ -19,7 +19,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   NDK and CMake versions named in `android/app/build.gradle.kts`). CI (`.github/workflows/build.yml`)
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
-  blending, gait measurement, the play-mode character). Add tests there for new CPU-side math.
+  blending, gait measurement, the play-mode character, collision, foot IK, light clusters). Add tests there for new CPU-side math.
 
 ## Running without a display
 
@@ -123,6 +123,13 @@ works, slowly: the demo runs at about 8 fps.
   one waits for the GPU and recreates targets, so anything sized by the render scale or the
   shadow map size must be rebuilt by `renderer_set_render_scale` / `renderer_set_shadow_quality`
   / `renderer_set_light_shadow_size`.
+- **Light clusters** (`light_clusters.c`): fragments, the fog's steps and particles only see
+  the lights of their cluster, and the lists keep light order, so the picture is the same as
+  looping over every light: check that by swapping the cluster loop in `mesh.glsl` for one over
+  all `scene.light_info.x` lights and comparing (with `--lights 400` on Sponza, frozen by
+  passing 0 for `t` in `draw_swarm`). The light buffer is the lights, then the clusters
+  (`LIGHT_BUFFER_SIZE`, `LightBuffer` in `scene.glsl`); `CLUSTER_*` exist in both C and GLSL.
+  Clustering is CPU math: its unit tests are in `tests/animation_test.c`.
 - **Light shadows**: point and spot lights share 16 layers of one depth array (`LOCAL_SHADOW_*`
   in `shadows.h`; a point light takes 6), handed out each frame by `assign_local_shadows`. Their
   matrices are in `SceneData`, and `GpuLight.shadow.x` is a light's first layer or −1. They use

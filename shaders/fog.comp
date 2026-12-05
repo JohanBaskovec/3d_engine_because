@@ -67,7 +67,6 @@ void main() {
     // The sky's light, scattered evenly.
     vec3 sky = sky_in_scattering();
     vec3 sun = scene.sun_color.rgb * henyey_greenstein(dot(normalize(scene.sun_direction.xyz), dir), g);
-    uint light_count = uint(scene.light_info.x);
 
     // Each step's air lets exp(-sigma * length) through. Integrated exactly
     // over the step (Hillaire, 2015), constant light L scattered by it adds
@@ -88,7 +87,13 @@ void main() {
         // In the sun's shadow, only part of the sky (see SHADED_SKY).
         float sun_lit = sun_visibility(p, -view_dir.z * t);
         vec3 light = sky * (SHADED_SKY + (1.0 - SHADED_SKY) * sun_lit) + sun * sun_lit;
-        for (uint l = 0u; l < light_count; ++l) light += light_in_scattering(l, p, dir, g, nearest);
+        // The lights of the cluster this step is in (the same tile all along
+        // the ray, a deeper slice now and then).
+        uint cluster = light_cluster(uv, -view_dir.z * t);
+        uint first = cluster_first(cluster), count = cluster_count(cluster);
+        for (uint k = 0u; k < count; ++k) {
+            light += light_in_scattering(light_buffer.clusters[first + k], p, dir, g, nearest);
+        }
         scattered += transmittance * step_scattering * light;
         transmittance *= step_transmittance;
     }

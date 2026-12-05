@@ -31,6 +31,7 @@ typedef struct Light {
     float range;     /* point, spot: no light beyond this; 0 = where it becomes negligible */
     float inner_cone; /* spot: angle from the axis (radians) up to which it is at full strength... */
     float outer_cone; /* ...and beyond which it gives no light */
+    bool no_shadow;   /* point, spot: never given a shadow map (one of many small lights) */
 } Light;
 
 #endif

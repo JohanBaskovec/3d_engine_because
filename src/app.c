@@ -469,6 +469,9 @@ static void scene_load(App* app, uint32_t index, bool first) {
     Vec3 scene_min = in_level ? app->level.bounds_min : bounds_min;
     Vec3 scene_max = in_level ? app->level.bounds_max : bounds_max;
     float scene_radius = bounds_radius(scene_min, scene_max);
+    /* The swarm of lights: over the model (or level), or the demo's floor. */
+    app->swarm_min = app->has_model ? scene_min : vec3(-12.0f, 0.0f, -12.0f);
+    app->swarm_max = app->has_model ? scene_max : vec3(12.0f, 3.0f, 12.0f);
     /* Light probes fill the model's box (the demo scene is out in the open,
      * where the environment map is right). */
     if (app->has_model) probes_set_volume(&renderer->probes, scene_min, scene_max);
@@ -863,6 +866,41 @@ static void play_update(App* app, const Controls* controls, float dt) {
     place_follow_camera(app);
 }
 
+/* The clustered lighting's demo (--lights N): N small coloured point lights
+ * low over the scene, each circling its own spot. The spots are spread
+ * evenly by the Halton sequence; each light reaches about one and a half
+ * times the distance between spots, so any point is lit by about seven of
+ * them, out of hundreds: what clustered culling is for. They cast
+ * no shadows (16 shadow layers would go nowhere among hundreds). */
+static void draw_swarm(App* app, float t) {
+    uint32_t n = app->opts.swarm;
+    if (n == 0) return;
+    Vec3 lo = app->swarm_min, size = vec3_sub(app->swarm_max, app->swarm_min);
+    float spacing = sqrtf(fmaxf(size.x * size.z, 1e-6f) / (float)n);
+    for (uint32_t i = 0; i < n; ++i) {
+        float hx = vm_halton(i + 1, 2), hz = vm_halton(i + 1, 3), hy = vm_halton(i + 1, 5);
+        float speed = 0.3f + 0.5f * vm_halton(i + 1, 7);
+        float a = t * speed * (i % 2 ? 1.0f : -1.0f) + 6.2831853f * hy;
+        Vec3 spot = vec3(lo.x + hx * size.x, lo.y + size.y * (0.04f + 0.2f * hy), lo.z + hz * size.z);
+        /* A hue around the colour wheel per light (the golden ratio spreads
+         * them), fully saturated. */
+        float hue = fmodf((float)i * 0.618034f, 1.0f) * 6.0f;
+        Vec3 color = vec3(fminf(fmaxf(fabsf(fmodf(hue, 6.0f) - 3.0f) - 1.0f, 0.0f), 1.0f),
+                          fminf(fmaxf(2.0f - fabsf(fmodf(hue, 6.0f) - 2.0f), 0.0f), 1.0f),
+                          fminf(fmaxf(2.0f - fabsf(fmodf(hue, 6.0f) - 4.0f), 0.0f), 1.0f));
+        Light light = {
+            .type = LIGHT_POINT,
+            .position = vec3_add(spot, vec3(spacing * cosf(a), 0.0f, spacing * sinf(a))),
+            .color = color,
+            /* About 1 lux at one spacing away: pools of light, at night. */
+            .intensity = 1.0f * spacing * spacing,
+            .range = 1.5f * spacing,
+            .no_shadow = true,
+        };
+        renderer_draw_light(&app->renderer, &light);
+    }
+}
+
 bool app_frame(App* app, const Controls* controls) {
     Renderer* renderer = &app->renderer;
     Model* model = &app->model;
@@ -969,6 +1007,7 @@ bool app_frame(App* app, const Controls* controls) {
     else if (!app->has_model) demo_scene_draw(renderer, &app->demo, t);
     if (app->has_level && app->has_model) renderer_draw_model(renderer, &app->level, mat4_identity());
     if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
+    draw_swarm(app, t);
     renderer_end_frame(renderer);
 
     ++app->frame_count;

@@ -151,7 +151,7 @@ static void create_frames(Renderer* r) {
         gpu_buffer_create(ctx, sizeof(SceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           &f->scene_buffer);
-        gpu_buffer_create(ctx, sizeof(GpuLight) * MAX_LIGHTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        gpu_buffer_create(ctx, LIGHT_BUFFER_SIZE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           &f->light_buffer);
         gpu_buffer_create(ctx, sizeof(SceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -1417,7 +1417,7 @@ static void assign_local_shadows(Renderer* r, LocalShadows* out) {
         uint32_t best = 0;
         for (uint32_t i = 0; i < r->light_count; ++i) {
             const Light* l = &r->lights[i];
-            if (l->type == LIGHT_DIRECTIONAL || light_peak(l) <= 0.0f) continue;
+            if (l->type == LIGHT_DIRECTIONAL || l->no_shadow || light_peak(l) <= 0.0f) continue;
             bool point = l->type == LIGHT_POINT || l->outer_cone > WIDE_SPOT_RADIANS;
             uint32_t cost = point ? LOCAL_SHADOW_POINT_FACES : 1;
             if (cost > free_layers) continue;
@@ -1444,8 +1444,10 @@ static void assign_local_shadows(Renderer* r, LocalShadows* out) {
 }
 
 /* Writes this frame's lights that can reach anything in view into the
- * frame's light buffer, in the form the shader wants; returns how many. */
-static uint32_t upload_lights(Renderer* r, FrameData* f, const LocalShadows* local) {
+ * frame's light buffer, in the form the shader wants, followed by the
+ * clusters of the view `scene` describes (see light_clusters.h); returns
+ * how many lights. */
+static uint32_t upload_lights(Renderer* r, FrameData* f, const LocalShadows* local, SceneData* scene) {
     GpuLight* out = f->light_buffer.mapped;
     uint32_t count = 0;
     for (uint32_t i = 0; i < r->light_count; ++i) {
@@ -1481,7 +1483,27 @@ static uint32_t upload_lights(Renderer* r, FrameData* f, const LocalShadows* loc
             .spot = l->type == LIGHT_SPOT ? vec4(scale, -cos_outer * scale, 0.0f, 0.0f) : vec4(0.0f, 1.0f, 0.0f, 0.0f),
             .shadow = shadow,
         };
+        r->cluster_lights[count - 1] = (ClusterLight){
+            .center = l->position,
+            .radius = range,
+            .everywhere = l->type == LIGHT_DIRECTIONAL,
+        };
     }
+
+    /* The clusters, for this frame's camera and the picture's size. */
+    const Camera* camera = &r->frame_camera;
+    ClusterView view = {.view = scene->view, .view_proj = scene->view_proj, .near_z = camera->near_z,
+                        .far_z = camera->far_z};
+    uint32_t* words = (uint32_t*)((char*)f->light_buffer.mapped + sizeof(GpuLight) * MAX_LIGHTS);
+    light_clusters_build(&r->clusters, &view, r->cluster_lights, count, words);
+    if (r->clusters.dropped > 0) {
+        static bool warned;
+        if (!warned) LOG_WARN("Light clusters full: %u entries dropped", r->clusters.dropped);
+        warned = true;
+    }
+    float slices = (float)CLUSTER_Z / logf(camera->far_z / camera->near_z);
+    scene->clusters = vec4(1.0f / (float)r->render_extent.width, 1.0f / (float)r->render_extent.height, slices,
+                           -logf(camera->near_z) * slices);
     return count;
 }
 
@@ -1851,7 +1873,7 @@ void renderer_end_frame(Renderer* r) {
                 0.5f * vec3_length(vec3_sub(scene_max, scene_min));
     }
     scene.oit = vec4(1.0f / fmaxf(reach, 1e-3f), 0.0f, 0.0f, 0.0f);
-    r->stats_lights = upload_lights(r, f, &local);
+    r->stats_lights = upload_lights(r, f, &local, &scene);
     scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
 

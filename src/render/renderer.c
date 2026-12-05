@@ -104,8 +104,8 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
     static const char* const names[GPU_TIMER_COUNT] = {"shadows",  "probes",   "prepass", "ssao",
-                                                       "particles", "fog",     "lighting", "exposure",
-                                                       "bloom",    "tonemap", "fxaa"};
+                                                       "particles", "fog",     "lighting", "taa",
+                                                       "exposure", "bloom",   "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
 
@@ -419,8 +419,15 @@ static void create_targets(Renderer* r) {
     fog_resize(ctx, &r->fog, extent, r->depth.view, r->nearest_sampler);
     particles_resize(ctx, &r->particles, r->depth.view, r->normal_target.view, r->nearest_sampler);
     transmission_resize(ctx, &r->transmission, extent, r->hdr_target.view, r->depth.view);
+    /* With TAA, post-processing reads its result instead of the HDR target. */
+    VkImageView post_input = r->hdr_target.view;
+    if (r->use_taa) {
+        taa_resize(ctx, &r->taa, extent, r->hdr_target.view, r->depth.view, r->nearest_sampler,
+                   r->environment_sampler);
+        post_input = r->taa.resolved.view;
+    }
 
-    postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
+    postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, post_input, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
     write_scene_image(r, SCENE_AO_BINDING, r->nearest_sampler, r->ssao.result.view,
@@ -435,6 +442,7 @@ static void destroy_targets(Renderer* r) {
     vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
     oit_destroy_targets(&r->ctx, &r->oit);
     transmission_destroy_targets(&r->ctx, &r->transmission);
+    taa_destroy_targets(&r->ctx, &r->taa);
     gpu_image_destroy(&r->ctx, &r->hdr_target);
     gpu_image_destroy(&r->ctx, &r->normal_target);
     gpu_image_destroy(&r->ctx, &r->depth);
@@ -451,6 +459,15 @@ void renderer_set_render_scale(Renderer* r, float scale) {
     destroy_targets(r);
     create_targets(r);
     LOG_INFO("Rendering at %ux%u (%.0f%%)", r->render_extent.width, r->render_extent.height, scale * 100.0f);
+}
+
+void renderer_set_taa(Renderer* r, bool on) {
+    if (on == r->use_taa) return;
+    r->use_taa = on;
+    if (!r->hdr_target.handle || !r->swapchain.handle) return;
+    vkDeviceWaitIdle(r->ctx.device);
+    destroy_targets(r);
+    create_targets(r);
 }
 
 /* Render passes and the pipelines built against them. They depend on the
@@ -654,6 +671,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     oit_create(&r->ctx, r->depth_format, &r->oit);
     transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
+    taa_create(&r->ctx, &r->taa);
     particles_create(&r->ctx, r->scene_set_layout, &r->particles);
     postfx_create(&r->ctx, &r->postfx);
     skinning_create(&r->ctx, &r->skinning);
@@ -699,6 +717,7 @@ void renderer_shutdown(Renderer* r) {
     transmission_destroy(ctx, &r->transmission);
     fog_destroy(ctx, &r->fog);
     particles_destroy(ctx, &r->particles);
+    taa_destroy(ctx, &r->taa);
     probes_destroy(ctx, &r->probes);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
@@ -1530,6 +1549,10 @@ void renderer_end_frame(Renderer* r) {
 
     SceneData scene = build_scene_data(r, &r->frame_camera, lighting, renderer_aspect_ratio(r), &cascades, shadows_on);
     frustum_planes(scene.view_proj, r->frustum);
+    /* TAA: everything drawn this frame lands a fraction of a pixel off;
+     * the resolve needs the matrix without that. */
+    Mat4 unjittered_view_proj = scene.view_proj;
+    if (r->use_taa) scene.view_proj = taa_jitter(&r->taa, scene.view_proj, r->render_extent);
     LocalShadows local;
     assign_local_shadows(r, &local);
     for (uint32_t i = 0; i < local.layer_count; ++i) scene.local_shadow_view_proj[i] = local.view_proj[i];
@@ -1600,13 +1623,15 @@ void renderer_end_frame(Renderer* r) {
     if (pass_in_view(r, DRAW_TRANSMISSION)) record_transmission_pass(r, f->cmd);
     finish_lighting(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_LIGHTING);
+    if (r->use_taa) taa_record(&r->taa, f->cmd, unjittered_view_proj);
+    write_timestamp(r, f, GPU_TIMER_TAA);
     PostFxSettings post = {
         .exposure = lighting->exposure,
         .auto_exposure = lighting->auto_exposure,
         .frame = r->frame_index,
         .dt = dt < 0.25f ? dt : 0.25f, /* after a hitch, adapt no faster than at 4 fps */
         .bloom_strength = lighting->bloom_strength,
-        .fxaa = r->fxaa,
+        .fxaa = r->fxaa && !r->use_taa, /* TAA already smooths edges */
         .show_ao = r->show_ao,
         .step_done = postfx_step_done,
         .step_user = r,

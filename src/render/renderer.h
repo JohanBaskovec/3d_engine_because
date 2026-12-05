@@ -19,6 +19,7 @@
 #include "render/ssao.h"
 #include "render/swapchain.h"
 #include "render/transmission.h"
+#include "render/taa.h"
 #include "render/texture.h"
 
 /* How many frames the CPU may record ahead of the GPU. */
@@ -147,6 +148,7 @@ typedef enum GpuTimer {
     GPU_TIMER_PARTICLES, /* moving and lighting the particles (drawing them is part of lighting) */
     GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
     GPU_TIMER_LIGHTING, /* the lit scene and the sky */
+    GPU_TIMER_TAA,      /* temporal anti-aliasing's resolve */
     GPU_TIMER_EXPOSURE, /* auto exposure: luminance histogram and adaptation */
     GPU_TIMER_BLOOM,
     GPU_TIMER_TONEMAP,
@@ -225,6 +227,8 @@ typedef struct Renderer {
     float particle_density; /* fraction of each system's particles simulated and drawn (1 = all) */
     LightProbes probes; /* indirect light (set probes.batch to 0 to turn off) */
     uint32_t environment_version; /* counts environment changes: the probes bake again */
+    Taa taa;       /* temporal anti-aliasing (see renderer_set_taa) */
+    bool use_taa;
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
@@ -294,6 +298,9 @@ void renderer_set_shadow_quality(Renderer* r, uint32_t cascades, uint32_t size);
 /* Shadows for spot and point lights: each layer's size (0 = none). Waits for
  * the GPU when it changes. */
 void renderer_set_light_shadow_size(Renderer* r, uint32_t size);
+/* Temporal anti-aliasing (see taa.h), instead of FXAA. Waits for the GPU
+ * when it changes (its images are only made while it's on). */
+void renderer_set_taa(Renderer* r, bool on);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
 
 /* Replace the environment (skybox + image-based lighting). The renderer

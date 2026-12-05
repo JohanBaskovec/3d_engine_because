@@ -36,6 +36,7 @@ static void print_usage(const char* exe) {
            "  --no-fxaa         disable anti-aliasing\n"
            "  --no-oit          sort transparent surfaces instead of order-independent\n"
            "                    transparency\n"
+           "  --taa             temporal anti-aliasing instead of FXAA (T toggles it)\n"
            "  --quality Q       low, medium or high (default high; P cycles them)\n"
            "  --render-scale X  render at X times the window's resolution, 0.25 to 1\n"
            "                    (default: the quality preset's); the picture is scaled\n"
@@ -61,7 +62,7 @@ static void print_usage(const char* exe) {
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
-           "          P for the next quality preset, F for fog, I for light probes,\n"
+           "          P for the next quality preset, F for fog, I for light probes, T for TAA,\n"
            "          M for the next model (the demo scene,\n"
            "          then the models given), Esc to quit. Drop a model file on the window\n"
            "          to open it.\n",
@@ -135,6 +136,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.no_probes = true;
         } else if (strcmp(argv[i], "--no-oit") == 0) {
             opts.no_oit = true;
+        } else if (strcmp(argv[i], "--taa") == 0) {
+            opts.taa = true;
         } else if (strcmp(argv[i], "--no-light-shadows") == 0) {
             opts.no_light_shadows = true;
         } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {

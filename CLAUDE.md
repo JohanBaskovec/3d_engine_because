@@ -141,6 +141,12 @@ works, slowly: the demo runs at about 8 fps.
   all three. The demo scene has smoke and sparks; loaded models have none unless `--smoke`, so
   pixel checks are unaffected. The fragment shader samples depth while it is the read-only
   depth attachment: no pass that draws particles may write depth.
+- **TAA** (`taa.c`): off unless `--taa` or T, and no preset turns it on, so pixel checks run
+  without it. The jitter is only in `scene.view_proj` (`scene.proj`, culling and the resolve's
+  reprojection don't have it); while it's on, postfx reads `taa.resolved` instead of the HDR
+  target, and FXAA is skipped. Its two history images are shared by the frames in flight. It
+  only knows the camera's motion: check changes to it on the demo (moving cubes) as well as a
+  still Sponza, and remember lavapipe's low frame rate exaggerates trails.
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

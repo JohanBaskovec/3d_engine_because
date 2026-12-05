@@ -571,7 +571,38 @@ static void test_character(void) {
     check_near("model +Z turned to the heading (z)", nose.z, 2.0f);
 }
 
+/* Not animation, but CPU-side math all the same (temporal anti-aliasing). */
+static void test_inverse_and_halton(void) {
+    Mat4 view = mat4_look_at(vec3(1.0f, 2.0f, 5.0f), vec3(0.0f, 1.0f, 0.0f), vec3(0.0f, 1.0f, 0.0f));
+    Mat4 m = mat4_mul(mat4_perspective(1.0f, 1.5f, 0.1f, 100.0f), view);
+    Mat4 id = mat4_mul(mat4_inverse(m), m);
+    float worst = 0.0f;
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            float want = row == col ? 1.0f : 0.0f;
+            worst = fmaxf(worst, fabsf(MAT4_AT(id, row, col) - want));
+        }
+    }
+    check(worst < 1e-4f, "inverse times matrix is the identity", worst, 0.0f);
+    /* Back from the screen: a point projected, then unprojected. */
+    Vec4 p = {0.3f, -0.7f, -2.0f, 1.0f};
+    Vec4 clip = mat4_mul_vec4(m, p);
+    Vec4 ndc = {clip.x / clip.w, clip.y / clip.w, clip.z / clip.w, 1.0f};
+    Vec4 back = mat4_mul_vec4(mat4_inverse(m), ndc);
+    check_near("unprojected x", back.x / back.w, p.x);
+    check_near("unprojected z", back.z / back.w, p.z);
+    Mat4 singular = mat4_scale(vec3(1.0f, 0.0f, 1.0f));
+    check_near("no inverse: identity", MAT4_AT(mat4_inverse(singular), 1, 1), 1.0f);
+
+    check_near("halton 2: 1", vm_halton(1, 2), 0.5f);
+    check_near("halton 2: 3", vm_halton(3, 2), 0.75f);
+    check_near("halton 2: 6", vm_halton(6, 2), 0.375f);
+    check_near("halton 3: 1", vm_halton(1, 3), 1.0f / 3.0f);
+    check_near("halton 3: 5", vm_halton(5, 3), 7.0f / 9.0f);
+}
+
 int main(void) {
+    test_inverse_and_halton();
     test_step_and_linear();
     test_clamp_before_first_key();
     test_slerp();

@@ -37,6 +37,8 @@ Current state:
 - Auto exposure that adapts to the scene's brightness over time, like eyes do (centre-weighted,
   and metering the scene rather than the sky)
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
+- Temporal anti-aliasing (TAA, `--taa` or T): a jittered sample per frame, reprojected and
+  averaged with the previous ones, which also calms shimmering highlights and thin lines
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
   cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps, the
@@ -159,6 +161,7 @@ ctest --test-dir build
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
+| `--taa`           | Temporal anti-aliasing instead of FXAA (T toggles it) |
 | `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
 | `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
@@ -201,6 +204,7 @@ the right mouse button turns the camera around it, and the wheel zooms.
 | P                      | Next quality preset (low, medium, high) |
 | F                      | Volumetric fog on or off |
 | I                      | Light probes on or off (indirect light) |
+| T                      | Temporal anti-aliasing on or off (instead of FXAA) |
 | M                      | Next model: the demo scene, then those given on the command line |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
 | Esc                    | Quit                        |
@@ -379,6 +383,7 @@ src/render/
   oit               Weighted blended order-independent transparency: targets, composite
   transmission      The transmission pass: a copy of the picture with mips, and its render pass
   particles         GPU particles: systems, their simulation (compute) and drawing
+  taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
@@ -488,6 +493,9 @@ blended primitives go through weighted blended order-independent transparency in
       copied into an image whose mips are made by halving it with blits, then the transmissive
       primitives are drawn over the picture, farthest first, reading that copy for what shows
       through them (`mesh_transmission.frag`, `transmission.c`).
+   5c. **TAA** (with `--taa` or T): a compute dispatch folds the HDR target into the history
+      of the previous frames and writes the result, which the steps below read instead of the
+      HDR target (`taa.comp`, `taa.c`). FXAA is then skipped.
    6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
    7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
@@ -500,7 +508,7 @@ blended primitives go through weighted blended order-independent transparency in
 
    A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
    SSAO, the particles' simulation, fog, lighting (with transparency, the particles' drawing and transmission),
-   auto exposure, bloom, tone mapping and FXAA (with the overlay).
+   TAA, auto exposure, bloom, tone mapping and FXAA (with the overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -1239,6 +1247,63 @@ costs is mostly its texture reads. So it reads as little as it can:
   the desktop picture doesn't change. Texture coordinates stay 32-bit: a 16-bit float can't
   tell neighbouring pixels apart across a 2400-pixel screen.
 
+## How temporal anti-aliasing works
+
+A pixel shows the scene at one point, its centre. An edge that crosses the pixel is either in
+or out, which makes stairs; a line thinner than a pixel is hit on some frames and missed on
+others, and a tiny highlight flickers as it moves. FXAA blurs the stairs it can find in the
+final image, but it can't bring back what the samples missed. Taking more samples per pixel
+(supersampling, MSAA) costs shading or memory every frame. Temporal anti-aliasing takes one
+sample per pixel per frame, each at a different place inside the pixel, and keeps a running
+average of them (`taa.c`, `taa.comp`, after the lighting pass, with `--taa` or T):
+
+1. **Jitter**: before anything is drawn, the projection is shifted by less than a pixel:
+   `view_proj`'s first two rows get the offset times its last row, which moves every point by
+   the same amount on screen after the division by w. The offsets are points 1 to 8 of the
+   Halton sequence in bases 2 and 3 (`vm_halton`): a sequence that fills the square evenly
+   however many of its points are taken, so a few frames already cover the pixel. Only
+   `scene.view_proj` is jittered; culling uses the matrix without it, and so does the resolve.
+2. **Reprojection**: the camera moved since the last frame, so this pixel's surface was
+   somewhere else on the screen then. The depth buffer gives the surface's position, and
+   `previous_view_proj * inverse(view_proj)` (both without jitter) takes it straight from this
+   frame's screen to last frame's. The depth used is the nearest of the 3×3 neighbourhood, so
+   at the edge of something in front, the pixel moves with it rather than with the background.
+   Only the camera's motion is known: something that moves by itself (a turning cube, an
+   animated character) is reprojected as if it stood still, and step 3 alone stops it from
+   leaving trails. That works well at a high frame rate, where things move little in a frame;
+   at lavapipe's 8 fps, fast-turning objects smear a little.
+3. **Clipping**: the history there might show something else: what was behind an object that
+   moved, or something off screen. The 3×3 neighbourhood's colours this frame give the range
+   this pixel can plausibly have: their mean plus or minus 1.25 standard deviations (variance
+   clipping, Salvi 2016), in YCoCg (brightness and two colour differences, where colours of a
+   neighbourhood fit a box better than in RGB). A history colour outside that box is pulled
+   towards its centre until it's inside, which keeps its hue rather than clamping each channel.
+4. **Blend**: result = 90% history + 10% this frame, so it's an average whose weights fall off
+   over about the last ten frames: ten samples per pixel, for the price of one plus the resolve.
+   Very bright samples are tamed first: each colour is divided by 1 + its luma before averaging
+   and multiplied back after (Karis 2014), so a sub-pixel highlight that comes and goes doesn't
+   swing the whole average.
+
+The history is read where the reprojection lands, which is between texels, with a Catmull-Rom
+filter: bilinear filtering would blur it a little more every frame, and the blur would build
+up. Catmull-Rom's sixteen texels are read with five bilinear reads (in each direction the two
+middle weights are merged into one read between them, and the corners, with tiny weights, are
+left out).
+
+Two history images take turns: each frame reads the one the last frame wrote and writes the
+other, and also writes `resolved`, which auto exposure, bloom and tone mapping read in place of
+the HDR target. The history images are shared by the frames in flight, like the screen-sized
+targets: each frame's resolve waits for the last one. Everything runs at the render
+resolution, before post-processing, and in HDR (the tone mapping's curve after it doesn't
+change the average's brightness, as averaging tone-mapped colours would). The first frame
+after the images are made, or after a jump the history doesn't cover (off the screen's edge),
+uses this frame's colour alone.
+
+What it costs: a softer picture than FXAA's in motion (the clipping lets some blur through),
+and a compute pass over the picture with about fifteen reads per pixel. It's off by default,
+so pixel checks run without it, and no preset turns it on: phones would want it with
+upscaling, where it pays for itself.
+
 ## How quality presets and GPU timing work
 
 A phone's GPU has a small fraction of a desktop's power, but its screen has as many pixels
@@ -1443,7 +1508,11 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
   map instead of redrawing it
 - Tiled or clustered light culling, for hundreds of lights
 - A scene/entity system
-- Temporal anti-aliasing (TAA), which also smooths shimmering and could denoise SSAO
+- TAA: motion vectors (a velocity target written by the prepass, from each object's matrix and
+  its last frame's, and the skinned vertices' previous positions) so moving objects keep their
+  history instead of trailing; a sharpening pass after it; reusing its history to denoise SSAO
+  or take fewer fog steps; and upscaling with it (rendering smaller and resolving to the
+  screen's size, like FSR 2), which would make it worth having on phones
 - Lens effects on top of bloom: lens dirt, flares
 - Hot-reloading of shaders
 - Adaptive resolution: lower the render scale when frames take too long, raise it when there's

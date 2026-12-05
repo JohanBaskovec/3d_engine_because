@@ -95,6 +95,7 @@ set(ENGINE_SOURCES
     src/render/probes.c
     src/render/transmission.c
     src/render/particles.c
+    src/render/taa.c
     src/render/postfx.c
     src/render/overlay.c
     src/render/skinning.c

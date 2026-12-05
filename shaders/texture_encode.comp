@@ -61,12 +61,21 @@ layout(push_constant) uniform Push {
     int height;
 } pc;
 
-// Each invocation's block, as 0..255 bytes, row by row (index y * 4 + x), in
-// shared memory: 64 invocations x 16 texels x 16 bytes = 16 KiB, the least
-// any device offers. Every invocation only touches its own 16, so no
-// barriers are needed.
-shared vec4 s_texels[64 * 16];
-#define TEXEL(i) s_texels[gl_LocalInvocationIndex * 16u + uint(i)]
+// Each invocation's block, row by row (index y * 4 + x), in shared memory,
+// each texel's four bytes packed in one uint: 64 invocations x 16 texels x
+// 4 bytes = 4 KiB. Every invocation only touches its own 16, so no barriers
+// are needed. Packed, a workgroup takes a quarter of the memory it would as
+// vec4s, so more of them fit on the GPU at once to hide each other's waits
+// (as vec4s, the Adreno 618 encoded about 5 times slower than lavapipe).
+shared uint s_texels[64 * 16];
+#define TEXEL_SLOT(i) s_texels[gl_LocalInvocationIndex * 16u + uint(i)]
+#define TEXEL(i) texel(uint(i))
+
+// Texel i as 0..255 values.
+vec4 texel(uint i) {
+    uint v = TEXEL_SLOT(i);
+    return vec4(uvec4(v, v >> 8, v >> 16, v >> 24) & 0xFFu);
+}
 
 vec3 linear_to_srgb(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
@@ -83,7 +92,8 @@ void load_block(uvec2 block) {
         // An sRGB source reads back linear: encode it again, as the
         // compressed format holds sRGB values too (decoded after filtering).
         if (SRGB) t.rgb = linear_to_srgb(t.rgb);
-        TEXEL(i) = round(clamp(t, 0.0, 1.0) * 255.0);
+        uvec4 b = uvec4(round(clamp(t, 0.0, 1.0) * 255.0));
+        TEXEL_SLOT(i) = b.r | (b.g << 8) | (b.b << 16) | (b.a << 24);
     }
 }
 
@@ -271,20 +281,28 @@ bool etc_second_half(uint i, uint flip) {
     return flip == 0u ? (i & 3u) >= 2u : i >= 8u;
 }
 
+// Texel j (0..7) of a half, in row-major order: of the left or right two
+// columns (flip 0), or the top or bottom two rows (flip 1).
+uint etc_half_texel(uint j, uint flip, uint half_index) {
+    return flip == 0u ? (j >> 1) * 4u + 2u * half_index + (j & 1u) : j + 8u * half_index;
+}
+
 // The best table for one half around `base`, and its error.
 float etc_half(vec3 base, uint flip, uint half_index, out uint best_table) {
     float best_error = 1e30;
     best_table = 0u;
     for (uint table = 0u; table < 8u; ++table) {
+        // The four colours this table offers, worked out once for the half.
+        vec3 c0 = clamp(base + float(etc_modifier(table, 0u)), 0.0, 255.0);
+        vec3 c1 = clamp(base + float(etc_modifier(table, 1u)), 0.0, 255.0);
+        vec3 c2 = clamp(base + float(etc_modifier(table, 2u)), 0.0, 255.0);
+        vec3 c3 = clamp(base + float(etc_modifier(table, 3u)), 0.0, 255.0);
         float error = 0.0;
-        for (uint i = 0u; i < 16u; ++i) {
-            if (etc_second_half(i, flip) != (half_index == 1u)) continue;
-            float e = 1e30;
-            for (uint k = 0u; k < 4u; ++k) {
-                vec3 d = TEXEL(i).rgb - clamp(base + float(etc_modifier(table, k)), 0.0, 255.0);
-                e = min(e, dot(d, d));
-            }
-            error += e;
+        for (uint j = 0u; j < 8u && error < best_error; ++j) {
+            // (A table already worse than the best can stop: errors only add up.)
+            vec3 t = TEXEL(etc_half_texel(j, flip, half_index)).rgb;
+            vec3 d0 = t - c0, d1 = t - c1, d2 = t - c2, d3 = t - c3;
+            error += min(min(min(dot(d0, d0), dot(d1, d1)), dot(d2, d2)), dot(d3, d3));
         }
         if (error < best_error) {
             best_error = error;
@@ -407,26 +425,39 @@ float eac_value(float base, float multiplier, int modifier, bool r11) {
                : clamp(base + float(modifier) * multiplier, 0.0, 255.0);
 }
 
-// The nearest of the table's eight values to `target`, as (error, index).
-vec2 eac_nearest(float target, float base, float multiplier, ivec4 low, ivec4 high, bool r11) {
-    vec2 best = vec2(1e30, 0.0);
-    for (int k = 0; k < 8; ++k) {
-        ivec4 half_table = k < 4 ? low : high;
-        int j = k & 3;
-        int modifier = j == 0 ? half_table.x : j == 1 ? half_table.y : j == 2 ? half_table.z : half_table.w;
-        float d = target - eac_value(base, multiplier, modifier, r11);
-        if (d * d < best.x) best = vec2(d * d, float(k));
-    }
+// The nearest of the table's eight values (indices 0..3 in `low`, 4..7 in
+// `high`) to `target`, as (error, index); the first of equals.
+vec2 eac_nearest(float target, vec4 low, vec4 high) {
+    vec4 dl = target - low, dh = target - high;
+    dl *= dl;
+    dh *= dh;
+    vec2 best = vec2(dl.x, 0.0);
+    if (dl.y < best.x) best = vec2(dl.y, 1.0);
+    if (dl.z < best.x) best = vec2(dl.z, 2.0);
+    if (dl.w < best.x) best = vec2(dl.w, 3.0);
+    if (dh.x < best.x) best = vec2(dh.x, 4.0);
+    if (dh.y < best.x) best = vec2(dh.y, 5.0);
+    if (dh.z < best.x) best = vec2(dh.z, 6.0);
+    if (dh.w < best.x) best = vec2(dh.w, 7.0);
     return best;
 }
 
-float eac_error(uint table, float base, float multiplier, bool r11, int channel, bool store, inout uvec2 block) {
-    ivec4 low, high;
-    eac_table(table, low, high);
+// The block's error with this table, base and multiplier; it stops once it
+// reaches `limit` (the best so far: errors only add up). With `store`, it
+// also writes each texel's index into `block`.
+float eac_error(uint table, float base, float multiplier, bool r11, int channel, float limit, bool store,
+                inout uvec2 block) {
+    ivec4 low_offsets, high_offsets;
+    eac_table(table, low_offsets, high_offsets);
+    // The eight values a texel can take, worked out once for the block.
+    vec4 low = vec4(eac_value(base, multiplier, low_offsets.x, r11), eac_value(base, multiplier, low_offsets.y, r11),
+                    eac_value(base, multiplier, low_offsets.z, r11), eac_value(base, multiplier, low_offsets.w, r11));
+    vec4 high = vec4(eac_value(base, multiplier, high_offsets.x, r11), eac_value(base, multiplier, high_offsets.y, r11),
+                     eac_value(base, multiplier, high_offsets.z, r11), eac_value(base, multiplier, high_offsets.w, r11));
     float error = 0.0;
-    for (uint i = 0u; i < 16u; ++i) {
+    for (uint i = 0u; i < 16u && error < limit; ++i) {
         float value = channel_of(TEXEL(i), channel);
-        vec2 nearest = eac_nearest(r11 ? value * (2047.0 / 255.0) : value, base, multiplier, low, high, r11);
+        vec2 nearest = eac_nearest(r11 ? value * (2047.0 / 255.0) : value, low, high);
         error += nearest.x;
         // Texels down the columns, the first one's index in bits 47..45.
         if (store) put_bits(block, 45u - 3u * ((i & 3u) * 4u + (i >> 2)), uint(nearest.y), 3u);
@@ -456,7 +487,7 @@ uvec2 encode_eac(int channel, bool r11) {
             float multiplier = float(m + step);
             if (multiplier > 15.0) break;
             float base = clamp(round(((lo + hi) * 0.5 - bias) / unit - (low + high) * 0.5 * multiplier), 0.0, 255.0);
-            float error = eac_error(table, base, multiplier, r11, channel, false, unused);
+            float error = eac_error(table, base, multiplier, r11, channel, best_error, false, unused);
             if (error < best_error) {
                 best_error = error;
                 best_table = table;
@@ -469,7 +500,7 @@ uvec2 encode_eac(int channel, bool r11) {
     put_bits(block, 56u, uint(best_base), 8u);
     put_bits(block, 52u, uint(best_multiplier), 4u);
     put_bits(block, 48u, best_table, 4u);
-    eac_error(best_table, best_base, best_multiplier, r11, channel, true, block);
+    eac_error(best_table, best_base, best_multiplier, r11, channel, 1e30, true, block);
     return big_endian(block);
 }
 

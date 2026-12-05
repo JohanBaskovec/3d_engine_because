@@ -591,17 +591,15 @@ void app_show_model(App* app, uint32_t index) {
     app->last_time = window_time();
 }
 
-void app_open_model(App* app, const char* path) {
-    uint32_t index = 0;
-    for (uint32_t i = 0; i < app->path_count && !index; ++i) {
-        if (strcmp(app->paths[i], path) == 0) index = i + 1;
+uint32_t app_add_model_path(App* app, const char* path) {
+    for (uint32_t i = 0; i < app->path_count; ++i) {
+        if (strcmp(app->paths[i], path) == 0) return i + 1;
     }
-    if (!index) {
-        add_path(app, path);
-        index = app->path_count;
-    }
-    app_show_model(app, index);
+    add_path(app, path);
+    return app->path_count;
 }
+
+void app_open_model(App* app, const char* path) { app_show_model(app, app_add_model_path(app, path)); }
 
 void app_init(App* app, Window* window, const AppOptions* options) {
     memset(app, 0, sizeof(*app));
@@ -701,6 +699,10 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     if (app->path_count > 0 || app->opts.model_hint) {
         const char* name = app->current ? file_name(app->paths[app->current - 1]) : "demo scene";
         append(text, sizeof(text), "\n%s (%u of %u)", name, app->current + 1, app->path_count + 1);
+        if (app->pending_model) {
+            uint32_t next = app->pending_model - 1;
+            append(text, sizeof(text), "\nLoading %s...", next ? file_name(app->paths[next - 1]) : "the demo scene");
+        }
         if (app->opts.model_hint) append(text, sizeof(text), "\n  %s", app->opts.model_hint);
     }
     if (app->posed && app->model.animation_count > 0) {
@@ -918,10 +920,22 @@ bool app_frame(App* app, const Controls* controls) {
     app->last_time = now;
     float t = (float)(now - app->start_time);
 
+    /* A switch asked for last frame, which said so on screen. */
+    if (app->pending_model) {
+        uint32_t index = app->pending_model - 1;
+        app->pending_model = 0;
+        app_show_model(app, index);
+        now = app->last_time;
+    }
+    uint32_t requested = 0;
     if (controls->open_path) {
-        app_open_model(app, controls->open_path);
+        requested = 1 + app_add_model_path(app, controls->open_path);
     } else if (controls->next_model && app->path_count > 0) {
-        app_show_model(app, (app->current + 1) % (app->path_count + 1));
+        requested = 1 + (app->current + 1) % (app->path_count + 1);
+    }
+    if (requested) {
+        app->pending_model = requested;
+        if (app->opts.stats) update_overlay(app, app->overlay_fps, app->overlay_has_gpu_ms ? app->overlay_gpu_ms : NULL);
     }
     if (controls->next_quality) apply_quality(app, (Quality)((app->quality + 1) % QUALITY_COUNT));
     if (controls->toggle_fog) {
@@ -1040,6 +1054,9 @@ bool app_frame(App* app, const Controls* controls) {
                  renderer->stats_drawn, renderer->stats_total, renderer->stats_lights, exposure,
                  app->camera.move_speed);
         app->status_changed = true;
+        app->overlay_fps = fps;
+        app->overlay_has_gpu_ms = has_gpu_times;
+        if (has_gpu_times) memcpy(app->overlay_gpu_ms, gpu_ms, sizeof(gpu_ms));
         if (app->opts.stats) update_overlay(app, fps, has_gpu_times ? gpu_ms : NULL);
         app->status_timer = now;
         app->status_frames = 0;

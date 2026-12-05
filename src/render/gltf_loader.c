@@ -944,6 +944,7 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
     LoadContext lc = {.r = r, .path = path, .data = data};
     uint64_t texture_bytes = r->ctx.texture_bytes, texture_bytes_rgba8 = r->ctx.texture_bytes_rgba8;
     double decode_seconds = r->ctx.texture_decode_seconds, create_seconds = r->ctx.texture_create_seconds;
+    double encode_seconds = r->ctx.texture_encode_seconds;
     model_builder_init(&lc.builder);
     lc.builder.keep_geometry = keep_geometry;
     for (int space = 0; space < TEXTURE_USE_COUNT; ++space) {
@@ -986,11 +987,12 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
         if (out->texture_count) {
             const double mib = 1.0 / (1024.0 * 1024.0);
             LOG_INFO("  Textures: %.1f MiB, compression %s (%.1f MiB as RGBA8); %.2f s decoding images, "
-                     "%.2f s making textures",
+                     "%.2f s making textures (%.2f s of it encoding)",
                      (double)(r->ctx.texture_bytes - texture_bytes) * mib,
                      texture_compression_name((TextureCompression)r->ctx.texture_compression),
                      (double)(r->ctx.texture_bytes_rgba8 - texture_bytes_rgba8) * mib,
-                     r->ctx.texture_decode_seconds - decode_seconds, r->ctx.texture_create_seconds - create_seconds);
+                     r->ctx.texture_decode_seconds - decode_seconds, r->ctx.texture_create_seconds - create_seconds,
+                     r->ctx.texture_encode_seconds - encode_seconds);
         }
         if (out->light_count) {
             uint32_t counts[3] = {0};

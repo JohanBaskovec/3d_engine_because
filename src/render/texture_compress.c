@@ -266,6 +266,7 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
     };
     vkUpdateDescriptorSets(ctx->device, ARRAY_COUNT(writes), writes, 0, NULL);
 
+    double start = window_time();
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->handle);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 1, &e->set, 0, NULL);
@@ -284,6 +285,7 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
                       VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     gpu_immediate_submit(ctx, cmd); /* waits, so the RGBA8 copy and the buffer can go */
+    ctx->texture_encode_seconds += window_time() - start;
 
     gpu_buffer_destroy(ctx, &blocks);
     texture_destroy(ctx, &source);

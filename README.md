@@ -542,9 +542,10 @@ The encoder's quality, measured by decoding its blocks (with an independent BC d
 ETC2 with one written from the format's specification), against the source: BC1 37–49 dB on
 DamagedHelmet's maps, BC5 normals 51–53 dB, ETC2 colour 35–39 dB, EAC normals 47 dB. In the
 rendered pictures the difference is hard to see (RMSE under 0.6% on the test scenes). The log
-says what a model's textures take, and what they would as RGBA8. On lavapipe the encoding runs
-on the CPU and Sponza takes 5 s to load instead of 2.5; a GPU encodes it in a fraction of a
-second. `--no-texture-compression` keeps RGBA8, for comparison.
+says what a model's textures take, and what they would as RGBA8, and how long decoding the
+images, making the textures and (of that) encoding them took. On lavapipe Sponza's textures
+take about 1.2 s to make, 0.7 s of it encoding. `--no-texture-compression` keeps RGBA8, for
+comparison.
 
 **Phones are less forgiving.** The first encoder kept each block's texels in a local array and
 its tables in constant arrays, all indexed by loop counters. lavapipe ran it without a
@@ -553,8 +554,24 @@ lost the device (`VK_ERROR_DEVICE_LOST`) while loading the first model, most lik
 encoder. Phone
 shader compilers handle dynamically indexed local arrays badly (they move them to slow
 "scratch" memory, and some drivers have had bugs there), so now the texels live in shared
-memory (64 invocations × 16 texels × 16 bytes, the 16 KiB every device has) and the tables
-are written out as code. The blocks it writes are byte for byte the same.
+memory and the tables are written out as code. The blocks it writes are byte for byte the
+same.
+
+It was also slow there: the Adreno 618 took 6.4 s to encode AlphaBlendModeTest's four
+2048² textures, 5.5 times what lavapipe takes on a desktop CPU. Three changes, none of
+which change a single block, made it 2.8 times faster on lavapipe, and should help a phone's
+GPU more:
+- Each texel is kept in shared memory as four bytes in one `uint` instead of a `vec4`
+  (4 KiB a workgroup instead of 16), so more workgroups fit on the GPU at once and hide
+  each other's memory waits.
+- The ETC2 search looks at the 8 texels of a half instead of skipping half of 16, works
+  out each table's four colours once instead of once per texel, and drops a table as soon
+  as its error passes the best one's (errors only add up, so it can't win).
+- The EAC search works out the eight values a texel can take once per try, and stops a try
+  the same way.
+
+A model switch also says "Loading …" on the overlay first: the switch waits one frame, which
+draws the message, since nothing is drawn while a model loads.
 
 **The guard**, in case a driver still can't run it: a lost device ends the program, and would
 again on every run that loads a model. So a marker file

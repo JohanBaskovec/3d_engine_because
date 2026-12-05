@@ -130,6 +130,9 @@ typedef struct App {
     /* A line for the overlay, such as a model that failed to load. */
     char message[160];
     double message_until;
+    /* The model to show next frame, plus one (0 = none): a switch draws one
+     * frame saying it's loading first, as the load stops everything. */
+    uint32_t pending_model;
 
     /* Animated models get a pose, updated every frame. What plays is a
      * "motion": one of the model's animations, or (numbered animation_count)
@@ -193,6 +196,10 @@ typedef struct App {
     long status_frames;
     char status[224];
     bool status_changed; /* set when status is refreshed; the caller clears it */
+    /* What the stats overlay last showed, to redraw it between refreshes. */
+    double overlay_fps;
+    float overlay_gpu_ms[GPU_TIMER_COUNT];
+    bool overlay_has_gpu_ms;
 } App;
 
 /* Creates the renderer on `window`, then the scene the options ask for. */
@@ -202,6 +209,8 @@ void app_init(App* app, Window* window, const AppOptions* opts);
 void app_show_model(App* app, uint32_t index);
 /* Shows the model at `path`, adding it to the list unless it's there. */
 void app_open_model(App* app, const char* path);
+/* Adds `path` to the list unless it's there; returns its index (from 1). */
+uint32_t app_add_model_path(App* app, const char* path);
 /* A line for the overlay, shown for a few seconds (and logged). */
 #if defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))

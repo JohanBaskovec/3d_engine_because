@@ -18,6 +18,7 @@
 #include "render/fog.h"
 #include "render/probes.h"
 #include "render/ssao.h"
+#include "render/ssr.h"
 #include "render/swapchain.h"
 #include "render/transmission.h"
 #include "render/taa.h"
@@ -169,6 +170,7 @@ typedef enum GpuTimer {
     GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
     GPU_TIMER_OIT,      /* transparency's accumulation: blended primitives and particles (only with OIT) */
     GPU_TIMER_LIGHTING, /* the lit scene and the sky, and transparency's composite (or, without OIT, all of it) */
+    GPU_TIMER_SSR,      /* screen-space reflections (only with them on) */
     GPU_TIMER_TAA,      /* temporal anti-aliasing's resolve */
     GPU_TIMER_EXPOSURE, /* auto exposure: luminance histogram and adaptation */
     GPU_TIMER_BLOOM,
@@ -235,14 +237,14 @@ typedef struct Renderer {
     Pipeline transmission_pipeline; /* transmissive materials, over a copy of the picture (transmission.h) */
     Pipeline skybox_pipeline; /* environment behind everything */
     Pipeline prepass_pipeline; /* depth + normals of opaque surfaces */
-    Pipeline prepass_velocity_pipeline; /* the same plus motion vectors, with TAA (made when first needed) */
+    Pipeline prepass_extra_pipeline; /* the same plus motion vectors and reflectance, with TAA or SSR (made when first needed) */
     /* What those draw into (see render_pass.h). The passes are made with the
      * pipelines, the framebuffers with the screen-sized targets. */
     VkRenderPass prepass_pass;  /* normals and depth, both cleared */
     VkRenderPass lighting_pass; /* HDR colour, plus the prepass's depth (read-only) */
-    VkRenderPass prepass_velocity_pass; /* normals, motion vectors and depth, all cleared (with TAA) */
+    VkRenderPass prepass_extra_pass; /* normals, motion vectors, reflectance and depth, all cleared (with TAA or SSR) */
     VkFramebuffer prepass_framebuffer;
-    VkFramebuffer prepass_velocity_framebuffer; /* only with TAA */
+    VkFramebuffer prepass_extra_framebuffer; /* only with TAA or SSR */
     VkFramebuffer lighting_framebuffer;
 
     /* Screen-sized render targets, recreated with the swapchain and when the
@@ -255,7 +257,9 @@ typedef struct Renderer {
     GpuImage depth;
     GpuImage hdr_target;    /* lit scene in linear HDR, before tone mapping */
     GpuImage normal_target; /* view-space normals from the prepass, for SSAO */
-    GpuImage velocity_target; /* motion vectors from the prepass, for TAA (only with TAA) */
+    GpuImage velocity_target; /* motion vectors from the prepass, for TAA (with TAA or SSR: see prepass_extra) */
+    GpuImage surface_target;  /* reflectance and roughness from the prepass, for SSR (likewise) */
+    GpuImage environment_target; /* the environment's reflection the lighting pass adds, for SSR (likewise) */
     VkSampler nearest_sampler;
     VkSampler environment_sampler; /* trilinear, clamped, no anisotropy (see create_nearest_sampler) */
     Ssao ssao;
@@ -268,6 +272,8 @@ typedef struct Renderer {
     uint32_t environment_version; /* counts environment changes: the probes bake again */
     Taa taa;       /* temporal anti-aliasing (see renderer_set_taa) */
     bool use_taa;
+    Ssr ssr;       /* screen-space reflections (see renderer_set_ssr) */
+    bool use_ssr;
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
@@ -355,10 +361,16 @@ void renderer_set_light_shadow_size(Renderer* r, uint32_t size);
 /* Temporal anti-aliasing (see taa.h), instead of FXAA. Waits for the GPU
  * when it changes (its images are only made while it's on). */
 void renderer_set_taa(Renderer* r, bool on);
+/* Screen-space reflections (see ssr.h). Waits for the GPU when it changes. */
+void renderer_set_ssr(Renderer* r, bool on);
 /* The fog's march at 1/`scale` of the render resolution (2, the default, or
  * 4). Waits for the GPU when it changes. */
 void renderer_set_fog_scale(Renderer* r, uint32_t scale);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
+/* Forgets last frame's draws (kept for motion vectors): model_destroy calls
+ * it, as they hold the model's buffers, and a model loaded next can get the
+ * same address, which is what last frame's draws are matched by. */
+void renderer_forget_previous_draws(Renderer* r);
 
 /* Replace the environment (skybox + image-based lighting). The renderer
  * starts with a procedural sky; these swap in another. Not during a frame. */

@@ -1,0 +1,175 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Screen-space reflections (see ssr.h): for each pixel of a smooth surface,
+// the reflected ray is followed across the picture until it goes behind
+// what the depth buffer holds; the colour there replaces the environment
+// map's reflection, which the lighting pass put in (and prepass_extra.frag
+// wrote down, to take it off here). Writes the whole picture, reflections
+// or not.
+
+#include "scene.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D hdr;            // the lit picture (bilinear)
+layout(set = 1, binding = 1) uniform sampler2D depth_buffer;   // nearest
+layout(set = 1, binding = 2) uniform sampler2D normal_buffer;  // view-space normals, packed into 0..1
+layout(set = 1, binding = 3) uniform sampler2D surface_buffer; // rgb: reflectance, a: roughness
+layout(set = 1, binding = 4) uniform sampler2D environment_buffer; // what the lighting pass reflected
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D result;
+
+const int STEPS = 48;      // along the ray, across the picture
+const int REFINE_STEPS = 5; // halvings of the last step, to find the crossing
+// Rougher than this, a mirror image would be wrong (it should be blurred):
+// the reflections fade out between the two.
+const float ROUGHNESS_FADE_START = 0.2;
+const float ROUGHNESS_FADE_END = 0.45;
+
+// A 4x4 ordered-dither pattern (see fog.comp), to start each pixel's march
+// at a different fraction of a step: banding becomes fine noise.
+float bayer4(ivec2 q) {
+    int x = q.x & 3, y = q.y & 3;
+    int fine = (((x ^ y) & 1) << 1) | (y & 1);
+    int coarse = ((((x ^ y) >> 1) & 1) << 1) | (y >> 1);
+    return float(fine * 4 + coarse);
+}
+
+// View-space depth (negative z) of a depth buffer value (see view_position_from_depth).
+float view_z(float depth) { return -scene.proj[3][2] / (depth + scene.proj[2][2]); }
+
+// A camera-space point's place on the image: uv (0..1).
+vec2 to_image(vec3 p) {
+    vec4 clip = scene.proj * vec4(p, 1.0);
+    return camera_to_image_ndc(clip.xy / clip.w) * 0.5 + 0.5;
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(result);
+    if (any(greaterThanEqual(q, size))) return;
+    vec3 color = texelFetch(hdr, q, 0).rgb;
+    float depth = texelFetch(depth_buffer, q, 0).r;
+    vec4 surface = texelFetch(surface_buffer, q, 0);
+    float roughness = surface.a;
+    // The sky, rough surfaces, and those that hardly reflect: nothing to do.
+    if (depth >= 1.0 || roughness >= ROUGHNESS_FADE_END || max(surface.r, max(surface.g, surface.b)) < 0.01) {
+        imageStore(result, q, vec4(color, 1.0));
+        return;
+    }
+
+    // The ray, in camera space: from this pixel's surface, mirrored about
+    // its normal (the prepass's geometric one: normal maps are left out).
+    vec2 uv = (vec2(q) + 0.5) / vec2(size);
+    vec3 p = view_position_from_depth(uv, depth);
+    vec3 n = normalize(texelFetch(normal_buffer, q, 0).xyz * 2.0 - 1.0);
+    vec3 r = reflect(normalize(p), n);
+
+    // It starts a little off the surface, along the normal: models are made
+    // of flat facets while their normals are smoothed across them, so a ray
+    // leaving at a glancing angle would dip under the next facet and find
+    // the surface it started from.
+    vec3 o = p + n * (0.005 * -p.z);
+
+    // Where it ends: far enough to cross the picture, but in front of the
+    // camera's near plane (a point behind the camera has no place on the
+    // image).
+    float length_ = -o.z * 4.0;
+    float z_limit = -1e-3 * -o.z; // a thousandth of the way to the camera
+    if (r.z > 0.0) length_ = min(length_, (z_limit - o.z) / r.z);
+    vec3 end = o + r * length_;
+
+    // March on the image, interpolating 1 / z (which, unlike z, changes
+    // linearly across the image).
+    vec2 uv0 = to_image(o), uv1 = to_image(end);
+    // Cut the segment where it leaves the picture.
+    vec2 d = uv1 - uv0;
+    float t_out = 1.0;
+    if (d.x > 0.0) t_out = min(t_out, (1.0 - uv0.x) / d.x);
+    if (d.x < 0.0) t_out = min(t_out, -uv0.x / d.x);
+    if (d.y > 0.0) t_out = min(t_out, (1.0 - uv0.y) / d.y);
+    if (d.y < 0.0) t_out = min(t_out, -uv0.y / d.y);
+    float inv_z0 = 1.0 / o.z, inv_z1 = 1.0 / end.z;
+    // (Pushed off the surface, the start can land just off the image.)
+    if (t_out <= 0.0 || any(lessThan(uv0, vec2(0.0))) || any(greaterThan(uv0, vec2(1.0)))) {
+        imageStore(result, q, vec4(color, 1.0));
+        return;
+    }
+
+    // Start two pixels out: closer, the depth buffer still holds this very
+    // surface, and the ray, a hair behind it after rounding, would hit it.
+    float t_start = min(2.0 / max(length(d * vec2(size)), 1e-6), t_out);
+    // Steps grow along the ray (the i-th is at (i / STEPS)^2 of the way):
+    // short near the start, where what's reflected is close and covers many
+    // pixels, and long far away, where a miss matters less.
+    float dither = (bayer4(q) + 0.5) / 16.0;
+    float t_prev = t_start, t_hit = -1.0;
+    for (int i = 0; i < STEPS; ++i) {
+        float f = (float(i) + dither) / float(STEPS);
+        float t = t_start + (t_out - t_start) * f * f;
+        vec2 s = uv0 + d * t;
+        float ray_z = 1.0 / mix(inv_z0, inv_z1, t);
+        float scene_z = view_z(textureLod(depth_buffer, s, 0.0).r);
+        // How far behind a surface the ray may be and still count as hitting
+        // it, rather than passing behind it: twice the depth this step
+        // covered, and never less than 4% of the distance (what is seen is
+        // taken to be about that deep: thinner, a ray that crosses an
+        // object's outline between two steps would be taken to pass behind
+        // it).
+        float ray_z_prev = 1.0 / mix(inv_z0, inv_z1, t_prev);
+        float thickness = max(abs(ray_z - ray_z_prev) * 2.0, 0.04 * -ray_z);
+        if (ray_z < scene_z && scene_z - ray_z < thickness) {
+            t_hit = t;
+            break;
+        }
+        t_prev = t;
+    }
+    if (t_hit < 0.0) {
+        imageStore(result, q, vec4(color, 1.0));
+        return;
+    }
+    // Halve the last step until the crossing is found.
+    float lo = t_prev, hi = t_hit;
+    for (int i = 0; i < REFINE_STEPS; ++i) {
+        float mid = 0.5 * (lo + hi);
+        float ray_z = 1.0 / mix(inv_z0, inv_z1, mid);
+        float scene_z = view_z(textureLod(depth_buffer, uv0 + d * mid, 0.0).r);
+        if (ray_z < scene_z) hi = mid;
+        else lo = mid;
+    }
+    vec2 hit_uv = uv0 + d * hi;
+    float hit_depth = textureLod(depth_buffer, hit_uv, 0.0).r;
+    // Behind the hit there's only sky: the environment map is right there.
+    vec3 hit_n = normalize(textureLod(normal_buffer, hit_uv, 0.0).xyz * 2.0 - 1.0);
+    if (hit_depth >= 1.0 || dot(hit_n, r) > 0.0) { // or it's the back of what was hit, which the picture doesn't show
+        imageStore(result, q, vec4(color, 1.0));
+        return;
+    }
+
+    // How much to trust it: fading out near the picture's edges (just
+    // beyond, the ray would have found nothing), with roughness, for rays
+    // heading back towards the camera (they hit the sides of things, seen at
+    // a glancing angle, if anything), and where the ray meets what it hit at
+    // a glancing angle: that is mostly a false hit, the ray skimming along
+    // the bumps of the very surface it left (which faces the same way, so it
+    // can't be seen in its own reflection).
+    vec2 edge = min(hit_uv, 1.0 - hit_uv);
+    float confidence = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+    confidence *= 1.0 - smoothstep(ROUGHNESS_FADE_START, ROUGHNESS_FADE_END, roughness);
+    confidence *= 1.0 - smoothstep(0.1, 0.5, r.z);
+    confidence *= smoothstep(0.05, 0.25, -dot(hit_n, r));
+    // The ray left along the geometric normal; where the normal map tilts
+    // the surface a lot (more than about 15 degrees), its glints come from
+    // elsewhere, and the environment map, looked up with the tilted normal,
+    // is the better guess.
+    vec4 environment = texelFetch(environment_buffer, q, 0);
+    confidence *= smoothstep(0.94, 0.985, environment.a);
+    vec3 found = textureLod(hdr, hit_uv, 0.0).rgb;
+
+    // Off comes what the lighting pass reflected here (the environment map,
+    // as prepass_extra.frag worked it out), on goes what was found, both
+    // times the surface's reflectance and its ambient occlusion.
+    vec3 reflectance = surface.rgb;
+    if (scene.ao.z != 0.0) reflectance *= pow(texelFetch(ao_map, q, 0).r, scene.ao.y);
+    color += confidence * reflectance * (found - environment.rgb);
+    imageStore(result, q, vec4(max(color, vec3(0.0)), 1.0));
+}

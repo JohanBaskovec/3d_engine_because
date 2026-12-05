@@ -1,8 +1,8 @@
 // Depth prepass: lays down the depth of every opaque surface, so the
 // lighting pass shades each pixel once, and writes view-space normals for
 // screen-space ambient occlusion (ssao.comp). prepass.frag (after mesh.vert)
-// and, with TAA on, prepass_velocity.frag (after mesh_velocity.vert, which
-// also writes motion vectors) both include it.
+// and, with TAA or SSR on, prepass_extra.frag (after mesh_velocity.vert, which
+// also writes motion vectors and what SSR needs) both include it.
 
 #include "scene.glsl"
 #include "surface.glsl"

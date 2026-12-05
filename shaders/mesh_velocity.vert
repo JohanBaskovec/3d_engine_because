@@ -2,9 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
 
-// mesh.vert for the prepass with TAA on: the same outputs, plus where the
+// mesh.vert for the prepass with TAA or SSR on: the same outputs, plus where the
 // vertex is on the image this frame and where it was last frame, for motion
-// vectors (prepass_velocity.frag).
+// vectors (prepass_extra.frag).
 
 layout(push_constant) uniform PushConstants {
     mat4 model;    // this frame's: the vertices' space -> world

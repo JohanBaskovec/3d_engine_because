@@ -168,13 +168,22 @@ works, slowly: the demo runs at about 8 fps.
   without it. The jitter is only in `scene.view_proj` (`scene.proj`, culling and the resolve's
   reprojection don't have it); while it's on, postfx reads `taa.resolved` instead of the HDR
   target, and FXAA is skipped. Its two history images are shared by the frames in flight. With
-  it on, the prepass uses `mesh_velocity.vert`/`prepass_velocity.frag` and also writes motion
-  vectors: its `gl_Position` must stay computed exactly like `mesh.vert`'s, and shading changes
-  to the prepass go in `prepass.glsl`. Last frame's draws are matched by model and order
-  (`match_previous_draw`), and skinned meshes read last frame's posed vertices from the other
-  frame in flight's buffer (guarded in `record_skinning` and `skinning_begin`). Check changes on
-  the demo (moving cubes) and an animated model as well as a still Sponza; to see the vectors,
-  write `abs(motion) * 200` as the colour in `taa.comp` (static things must be black).
+  it (or SSR) on, the prepass uses `mesh_velocity.vert`/`prepass_extra.frag` and also writes
+  motion vectors and SSR's targets: its `gl_Position` must stay computed exactly like
+  `mesh.vert`'s, and shading changes to the prepass go in `prepass.glsl`. Last frame's draws
+  are matched by model and order (`match_previous_draw`; `model_destroy` forgets them, as a new
+  model can get the old one's address), and skinned meshes read last frame's posed vertices from
+  the other frame in flight's buffer (guarded in `record_skinning` and `skinning_begin`). Check
+  changes on the demo (moving cubes) and an animated model as well as a still Sponza; to see the
+  vectors, write `abs(motion) * 200` as the colour in `taa.comp` (static things must be black).
+- **SSR** (`ssr.c`, `ssr.comp`): off unless `--ssr` or R, and no preset turns it on, so pixel
+  checks run without it. It runs after the lighting pass (and transmission) and before TAA;
+  the steps after it read `ssr.result` instead of the HDR target. It replaces the environment
+  reflection the lighting pass added, which `prepass_extra.frag` works out again (with the
+  normal-mapped normal, the probes' specular occlusion, the material's occlusion): a change to
+  how `mesh.glsl` reflects the environment goes there too. Check it on MetalRoughSpheres (the
+  spheres reflect each other) and Sponza (the gold on the banners), and switch models with it
+  on under `--validation`.
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should

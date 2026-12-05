@@ -34,7 +34,7 @@ VkRenderPass render_pass_create(GpuContext* ctx, const AttachmentDesc* color, co
 /* The same with several colour attachments (0 .. color_count-1), which a
  * fragment shader writes at the matching output locations; depth comes after
  * them. */
-#define RENDER_PASS_MAX_COLORS 2
+#define RENDER_PASS_MAX_COLORS 4 /* what every Vulkan device must support */
 VkRenderPass render_pass_create_multi(GpuContext* ctx, const AttachmentDesc* colors, uint32_t color_count,
                                       const AttachmentDesc* depth);
 

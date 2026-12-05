@@ -168,6 +168,9 @@ void window_read_controls(Window* window, Controls* out) {
     bool taa = key(handle, GLFW_KEY_T);
     out->toggle_taa = taa && !in->taa_key_was_down;
     in->taa_key_was_down = taa;
+    bool ssr = key(handle, GLFW_KEY_R);
+    out->toggle_ssr = ssr && !in->ssr_key_was_down;
+    in->ssr_key_was_down = ssr;
     out->quit = key(handle, GLFW_KEY_ESCAPE);
 
     if (window->opened_path[0]) {

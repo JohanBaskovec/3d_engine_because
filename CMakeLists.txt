@@ -80,6 +80,7 @@ set(ENGINE_SOURCES
     src/scene/character.c
     src/scene/collision.c
     src/render/light_clusters.c
+    src/render/ssr.c
     src/render/gpu_context.c
     src/render/gpu_resources.c
     src/render/swapchain.c

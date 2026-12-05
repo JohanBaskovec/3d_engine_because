@@ -119,7 +119,8 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
         .colorWriteMask = blend_attachment.colorWriteMask,
     };
     VkPipelineColorBlendAttachmentState oit_attachments[2] = {oit_attachment, oit_attachment};
-    VkPipelineColorBlendAttachmentState plain_attachments[2] = {blend_attachment, blend_attachment};
+    VkPipelineColorBlendAttachmentState plain_attachments[4] = {blend_attachment, blend_attachment, blend_attachment,
+                                                               blend_attachment};
     if (desc->color_count > ARRAY_COUNT(plain_attachments)) FATAL("pipeline: too many colour attachments");
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,

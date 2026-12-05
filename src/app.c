@@ -618,6 +618,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     app->probes = !opts->no_probes;
     apply_quality(app, opts->quality);
     renderer_set_taa(renderer, opts->taa);
+    renderer_set_ssr(renderer, opts->ssr);
     app->fog = opts->fog;
     if (opts->env_path) {
         app->has_environment = renderer_load_environment(renderer, opts->env_path);
@@ -677,6 +678,7 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     if (renderer->shadows.local_size) append(text, sizeof(text), "lights %u", renderer->shadows.local_size);
     else append(text, sizeof(text), "lights off");
     if (renderer->use_taa) append(text, sizeof(text), ", TAA");
+    if (renderer->use_ssr) append(text, sizeof(text), ", SSR");
     if (app->fog > 0.0f && renderer->fog_steps > 0) append(text, sizeof(text), ", fog %u steps", renderer->fog_steps);
     else if (app->fog > 0.0f) append(text, sizeof(text), ", no fog on %s", app_quality_preset(app->quality)->name);
     if (renderer->probes.has_volume && renderer->probes.batch > 0) {
@@ -923,6 +925,10 @@ bool app_frame(App* app, const Controls* controls) {
     if (controls->toggle_taa) {
         renderer_set_taa(renderer, !renderer->use_taa);
         LOG_INFO("TAA: %s", renderer->use_taa ? "on" : "off");
+    }
+    if (controls->toggle_ssr) {
+        renderer_set_ssr(renderer, !renderer->use_ssr);
+        LOG_INFO("SSR: %s", renderer->use_ssr ? "on" : "off");
     }
     if (controls->toggle_probes) {
         app->probes = !app->probes;

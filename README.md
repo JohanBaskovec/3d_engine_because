@@ -48,6 +48,9 @@ Current state:
   averaged with the previous ones, which also calms shimmering highlights and thin lines;
   motion vectors from the prepass (each object's matrices, a skinned mesh's posed vertices of
   this frame and the last) let moving and animated things keep their history
+- Screen-space reflections (SSR, `--ssr` or R): smooth surfaces reflect what's on screen,
+  found by following each reflected ray across the depth buffer, instead of the environment
+  map's sky
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
   cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and resolution, the
@@ -175,6 +178,7 @@ ctest --test-dir build
 | `--bloom X`       | Glow around bright areas (default 0.04; 0 = off)     |
 | `--no-fxaa`       | Disable anti-aliasing                                |
 | `--taa`           | Temporal anti-aliasing instead of FXAA (T toggles it) |
+| `--ssr`           | Screen-space reflections on smooth surfaces (R toggles them) |
 | `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
 | `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
@@ -222,6 +226,7 @@ the right mouse button turns the camera around it, and the wheel zooms.
 | F                      | Volumetric fog on or off |
 | I                      | Light probes on or off (indirect light) |
 | T                      | Temporal anti-aliasing on or off (instead of FXAA) |
+| R                      | Screen-space reflections on or off |
 | M                      | Next model: the demo scene, then those given on the command line |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
 | Esc                    | Quit                        |
@@ -402,6 +407,7 @@ src/render/
   transmission      The transmission pass: a copy of the picture with mips, and its render pass
   particles         GPU particles: systems, their simulation (compute) and drawing
   taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
+  ssr               Screen-space reflections: the march over the depth buffer (compute)
   light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
@@ -492,8 +498,9 @@ blended primitives go through weighted blended order-independent transparency in
       compute dispatch sums each into the probe grid (`probes.c`). The first batch of a bake
       also draws its own shadow map over the whole scene.
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
-      view-space normals (`prepass.frag`), and with TAA motion vectors too
-      (`mesh_velocity.vert`, `prepass_velocity.frag`).
+      view-space normals (`prepass.frag`), and with TAA or SSR motion vectors and what SSR
+      needs too: each surface's reflectance, roughness and environment reflection
+      (`mesh_velocity.vert`, `prepass_extra.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer, at half resolution then blurred back up to full (`ssao.c`).
    3a. **Particles** (when a system is queued): a compute dispatch per system moves, bounces
@@ -515,9 +522,13 @@ blended primitives go through weighted blended order-independent transparency in
       copied into an image whose mips are made by halving it with blits, then the transmissive
       primitives are drawn over the picture, farthest first, reading that copy for what shows
       through them (`mesh_transmission.frag`, `transmission.c`).
-   5c. **TAA** (with `--taa` or T): a compute dispatch folds the HDR target into the history
-      of the previous frames and writes the result, which the steps below read instead of the
-      HDR target (`taa.comp`, `taa.c`). FXAA is then skipped.
+   5c. **SSR** (with `--ssr` or R): a compute dispatch follows each smooth pixel's reflected
+      ray over the depth buffer and writes the picture with what it found in place of the
+      environment's reflection, which the steps below read instead of the HDR target
+      (`ssr.comp`, `ssr.c`).
+   5d. **TAA** (with `--taa` or T): a compute dispatch folds the picture (the HDR target, or
+      SSR's) into the history of the previous frames and writes the result, which the steps
+      below read instead (`taa.comp`, `taa.c`). FXAA is then skipped.
    6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
    7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
@@ -530,7 +541,7 @@ blended primitives go through weighted blended order-independent transparency in
 
    A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
    SSAO, the particles' simulation, fog, OIT's accumulation (blended primitives and particles), lighting
-   (with transparency's composite, or without OIT all of transparency, and transmission), TAA, auto exposure, bloom, tone mapping and FXAA (with the overlay).
+   (with transparency's composite, or without OIT all of transparency, and transmission), SSR, TAA, auto exposure, bloom, tone mapping and FXAA (with the overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
    output (`pWaitDstStageMask`): shadows, the prepass and compute can start before the
@@ -1357,7 +1368,8 @@ average of them (`taa.c`, `taa.comp`, after the lighting pass, with `--taa` or T
    swing the whole average.
 
 **Motion vectors.** With TAA on, the prepass runs with another pipeline
-(`mesh_velocity.vert`, `prepass_velocity.frag`) that also writes an RG16F target: for each
+(`mesh_velocity.vert`, `prepass_extra.frag`, shared with screen-space reflections, whose
+targets it writes too) that also writes an RG16F target: for each
 pixel, where its surface is on the image now minus where it was last frame, in fractions of the
 image. Each vertex goes through this frame's matrices, as always, and through last frame's:
 the draw's world matrix then, times last frame's `view_proj`. The fragment shader divides both
@@ -1368,7 +1380,8 @@ dividing per pixel is exact; dividing per vertex and interpolating wouldn't be.
   at the end of a frame, so nothing is copied) and finds each draw again: the queued draw of the
   same model that came as many times after that model's first one (the demo draws its cube model
   over and over, each copy moving its own way), then the same draw of that model, checked by its
-  primitive. A draw that wasn't there last frame stood still.
+  primitive. A draw that wasn't there last frame stood still. Destroying a model forgets last
+  frame's draws: the next model loaded can get the same address.
 - *Skinned and morphed meshes* move inside their matrix: the compute pass poses their vertices
   every frame. Last frame's posed vertices are still in the other frame in flight's buffer, so
   the pipeline reads a second vertex buffer, last frame's positions, at their own place in it
@@ -1404,9 +1417,71 @@ uses this frame's colour alone.
 
 What it costs: a softer picture than FXAA's in motion (the clipping lets some blur through),
 a compute pass over the picture with about fifteen reads per pixel, and a prepass about a
-tenth slower (the second vertex buffer, the matrix work and the motion vector target). It's off by default,
+tenth slower (the second vertex buffer, the matrix work and the motion vector target; the
+prepass also writes screen-space reflections' targets, even with TAA alone). It's off by default,
 so pixel checks run without it, and no preset turns it on: phones would want it with
 upscaling, where it pays for itself.
+
+## How screen-space reflections work
+
+The lighting pass reflects the environment map: a cube of the sky, the same wherever the
+surface stands. A polished floor in a courtyard then mirrors the open sky, not the pillars
+around it, and the light probes can only dim that reflection where they saw the sky hidden.
+The picture just drawn does show the pillars, and the depth buffer says where each of its
+pixels is: screen-space reflections (`ssr.c`, `ssr.comp`, with `--ssr` or R) look for the
+reflection there. After the lighting pass, a compute shader does this for each pixel:
+
+1. **Is it worth it?** The sky, surfaces that hardly reflect, and rough ones are left as they
+   are. A rough surface's reflection should be blurred, which a single ray can't give, so the
+   effect fades out between roughness 0.2 and 0.45, and the environment map's blurred
+   reflection takes over.
+2. **The ray.** The pixel's position comes back from its depth, and its view direction is
+   mirrored about the prepass's normal (the geometric one). The ray starts a little off the
+   surface, along the normal: models are flat facets with normals smoothed across them, and a
+   ray leaving at a glancing angle would otherwise dip under the next facet.
+3. **The march.** The ray's two ends are projected onto the image, and the segment between them
+   is walked in 48 steps, short near the start (the i-th step is at (i/48)² of the way), where
+   what's reflected is close and covers many pixels, and longer further on. The ray's depth is
+   interpolated as 1/z, which unlike z changes linearly across the image. Each step compares
+   it with the depth buffer: the first time the ray is behind what the picture shows, but not
+   by more than a thickness (twice the depth the step covered, and at least 4% of the
+   distance), it has hit something. Further behind, it probably passed behind the object. That
+   thickness is a guess, since the depth buffer only holds each object's front: too thin and a
+   ray that crosses an object's outline between two steps is taken to pass behind it, too thick
+   and rays that do pass behind things hit them. A 4×4 dither shifts each pixel's steps by a
+   fraction, so that the steps' pattern becomes fine noise rather than bands.
+4. **Refining.** Five halvings of the last step find where the ray crosses the surface.
+5. **How much to trust it.** The found colour counts less near the image's edges (just
+   beyond, the ray would have found nothing, and a hard cut would show), on rougher surfaces,
+   for rays heading back towards the camera (what they'd hit faces away from it, so the
+   picture doesn't show it), where the ray meets what it hit at a glancing angle (mostly a
+   false hit: the ray skimming the bumps of the surface it left), and where a normal map tilts
+   the surface a lot, since its glints come from other directions than the geometric normal's.
+   A hit on the back of something, or on the sky, doesn't count at all.
+6. **Swapping the reflection.** The lighting pass already added the environment's reflection:
+   it has to come off before the found one goes on. The prepass works it out again for SSR
+   (`prepass_extra.frag`): the environment map in the direction the normal-mapped normal
+   reflects, dimmed by the light probes' specular occlusion, written to an RGBA16F target,
+   with each surface's reflectance (F0 times the BRDF table's scale, plus its bias, times the
+   material's occlusion) and roughness in another. The pixel's new colour is then
+
+   ```
+   colour + confidence × reflectance × ambient occlusion × (found − environment)
+   ```
+
+   which, where the ray found nothing, is the lighting pass's colour unchanged.
+
+What it can't do: reflect what's off the screen or hidden behind something (the environment
+map stays there), reflect blended surfaces and particles in front of the reflector correctly
+(they're in the picture but not in the depth buffer, so the ray goes through them), or show
+the clear coat's or sheen's own reflections, which are left as the lighting pass drew them.
+With fog the result is only roughly right: the found colour carries the fog between the camera
+and what was hit, not between the reflector and it, and what's added isn't dimmed by the fog in
+front of the reflector.
+
+What it costs: the prepass writes two more RGBA16F targets and does the environment lookups,
+and the compute pass reads the depth buffer about fifty times per pixel of a smooth surface.
+It's off by default, so pixel checks run without it, and no preset turns it on.
 
 ## How shader variants work
 
@@ -1735,6 +1810,10 @@ vertex.
   projected rectangle), building them in a compute shader, and clustering the light probes and
   decals too
 - A scene/entity system
+- SSR: blurred reflections for rough surfaces (marching a lower mip of the picture, or
+  several rays averaged over frames with TAA), a hierarchical depth buffer (a mip chain of the
+  farthest depths) so rays skip empty space in big steps, and normal maps' detail in the ray's
+  direction
 - TAA: a sharpening pass after it; reusing its history to denoise SSAO
   or take fewer fog steps; and upscaling with it (rendering smaller and resolving to the
   screen's size, like FSR 2), which would make it worth having on phones

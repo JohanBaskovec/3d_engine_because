@@ -26,6 +26,7 @@ typedef struct Controls {
     bool toggle_fog;                         /* pressed this frame: volumetric fog on or off */
     bool toggle_probes;                      /* pressed this frame: light probes on or off */
     bool toggle_taa;                         /* pressed this frame: temporal anti-aliasing on or off */
+    bool toggle_ssr;                         /* pressed this frame: screen-space reflections on or off */
     /* A file the user chose this frame (dropped on the window, or picked
      * with Android's file picker), or NULL. Valid until the next
      * window_read_controls. */
@@ -70,6 +71,7 @@ typedef struct PlatformInput {
     bool fog_key_was_down;     /* and for F */
     bool probes_key_was_down;  /* and for I */
     bool taa_key_was_down;     /* and for T */
+    bool ssr_key_was_down;     /* and for R */
 } PlatformInput;
 #endif
 

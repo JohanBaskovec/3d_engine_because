@@ -106,7 +106,7 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 const char* renderer_gpu_timer_name(GpuTimer timer) {
     static const char* const names[GPU_TIMER_COUNT] = {
         "shadows", "probes", "prepass", "ssao",    "particles", "fog",  "oit",
-        "lighting", "taa",   "exposure", "bloom",  "tonemap",   "fxaa"};
+        "lighting", "ssr",   "taa",      "exposure", "bloom",  "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
 
@@ -180,6 +180,15 @@ _Static_assert(SCENE_SAMPLER_COUNT + MATERIAL_TEXTURE_COUNT <= MATERIAL_SAMPLER_
  * half floats keep fine (to about 1/2000 of a pixel at 1920 wide). A colour
  * attachment format every device supports. */
 #define VELOCITY_FORMAT VK_FORMAT_R16G16_SFLOAT
+/* Reflectance and roughness, for SSR: half floats, as a dielectric's few
+ * percent of reflectance would lose too much in 8 bits. The environment's
+ * reflection is a colour in HDR: half floats too. */
+#define SURFACE_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+#define ENVIRONMENT_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
+
+/* The prepass writes motion vectors and reflectance too (prepass_extra.frag)
+ * when TAA or SSR needs them. Both together: one pipeline more, not three. */
+static bool prepass_extra(const Renderer* r) { return r->use_taa || r->use_ssr; }
 
 #define CASCADE_BLEND_BAND 0.1f /* fraction of each cascade that fades into the next */
 
@@ -425,16 +434,28 @@ static void create_targets(Renderer* r) {
     particles_resize(ctx, &r->particles, r->depth.view, r->normal_target.view, r->nearest_sampler);
     transmission_resize(ctx, &r->transmission, extent, r->hdr_target.view, r->depth.view);
     /* With TAA, post-processing reads its result instead of the HDR target. */
+    if (prepass_extra(r)) {
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        gpu_image_create(ctx, extent, 1, VELOCITY_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &r->velocity_target);
+        gpu_image_create(ctx, extent, 1, SURFACE_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT, &r->surface_target);
+        gpu_image_create(ctx, extent, 1, ENVIRONMENT_FORMAT, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                         &r->environment_target);
+        VkImageView views[5] = {r->normal_target.view, r->velocity_target.view, r->surface_target.view,
+                                r->environment_target.view, r->depth.view};
+        r->prepass_extra_framebuffer =
+            framebuffer_create_multi(ctx, r->prepass_extra_pass, views, (uint32_t)ARRAY_COUNT(views), extent);
+    }
+    /* With SSR, the steps after it read its picture instead of the HDR
+     * target; with TAA, its result (from SSR's picture, or the HDR target). */
     VkImageView post_input = r->hdr_target.view;
+    if (r->use_ssr) {
+        ssr_resize(ctx, &r->ssr, extent, r->hdr_target.view, r->depth.view, r->normal_target.view,
+                   r->surface_target.view, r->environment_target.view, r->nearest_sampler, r->environment_sampler);
+        post_input = r->ssr.result.view;
+    }
     if (r->use_taa) {
-        gpu_image_create(ctx, extent, 1, VELOCITY_FORMAT,
-                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                         &r->velocity_target);
-        VkImageView views[3] = {r->normal_target.view, r->velocity_target.view, r->depth.view};
-        r->prepass_velocity_framebuffer =
-            framebuffer_create_multi(ctx, r->prepass_velocity_pass, views, (uint32_t)ARRAY_COUNT(views), extent);
-        taa_resize(ctx, &r->taa, extent, r->hdr_target.view, r->depth.view, r->velocity_target.view,
-                   r->nearest_sampler, r->environment_sampler);
+        taa_resize(ctx, &r->taa, extent, post_input, r->depth.view, r->velocity_target.view, r->nearest_sampler,
+                   r->environment_sampler);
         post_input = r->taa.resolved.view;
     }
 
@@ -451,11 +472,14 @@ static void create_targets(Renderer* r) {
 static void destroy_targets(Renderer* r) {
     vkDestroyFramebuffer(r->ctx.device, r->prepass_framebuffer, NULL);
     vkDestroyFramebuffer(r->ctx.device, r->lighting_framebuffer, NULL);
-    if (r->prepass_velocity_framebuffer) {
-        vkDestroyFramebuffer(r->ctx.device, r->prepass_velocity_framebuffer, NULL);
-        r->prepass_velocity_framebuffer = VK_NULL_HANDLE;
+    if (r->prepass_extra_framebuffer) {
+        vkDestroyFramebuffer(r->ctx.device, r->prepass_extra_framebuffer, NULL);
+        r->prepass_extra_framebuffer = VK_NULL_HANDLE;
     }
     if (r->velocity_target.handle) gpu_image_destroy(&r->ctx, &r->velocity_target);
+    if (r->surface_target.handle) gpu_image_destroy(&r->ctx, &r->surface_target);
+    if (r->environment_target.handle) gpu_image_destroy(&r->ctx, &r->environment_target);
+    ssr_destroy_targets(&r->ctx, &r->ssr);
     oit_destroy_targets(&r->ctx, &r->oit);
     transmission_destroy_targets(&r->ctx, &r->transmission);
     taa_destroy_targets(&r->ctx, &r->taa);
@@ -486,6 +510,17 @@ void renderer_set_fog_scale(Renderer* r, uint32_t scale) {
     destroy_targets(r);
     create_targets(r);
 }
+
+void renderer_set_ssr(Renderer* r, bool on) {
+    if (on == r->use_ssr) return;
+    r->use_ssr = on;
+    if (!r->hdr_target.handle || !r->swapchain.handle) return;
+    vkDeviceWaitIdle(r->ctx.device);
+    destroy_targets(r);
+    create_targets(r);
+}
+
+void renderer_forget_previous_draws(Renderer* r) { r->previous_queue_count = r->previous_draw_count = 0; }
 
 void renderer_set_taa(Renderer* r, bool on) {
     if (on == r->use_taa) return;
@@ -568,12 +603,12 @@ static const Pipeline* mesh_pipeline(Renderer* r, DrawPass pass, uint32_t varian
 /* Render passes and the pipelines built against them. They depend on the
  * attachment formats only, so they survive resizes. */
 /* The prepass's pipeline with TAA on: mesh_velocity.vert and
- * prepass_velocity.frag, which also write motion vectors. Made the first
+ * prepass_extra.frag, which also write motion vectors. Made the first
  * time TAA is on (it's off by default, and phones are slow to compile). It
  * reads a second vertex buffer, binding 1: last frame's position of each
  * vertex (FrameDraw.previous_vertex_buffer). */
-static const Pipeline* prepass_velocity_pipeline(Renderer* r) {
-    Pipeline* pipeline = &r->prepass_velocity_pipeline;
+static const Pipeline* prepass_extra_pipeline(Renderer* r) {
+    Pipeline* pipeline = &r->prepass_extra_pipeline;
     if (pipeline->layout) return pipeline;
     VkVertexInputBindingDescription bindings[2] = {
         k_vertex_binding,
@@ -598,7 +633,7 @@ static const Pipeline* prepass_velocity_pipeline(Renderer* r) {
     VkDescriptorSetLayout set_layouts[2] = {r->scene_set_layout, r->material_set_layout};
     PipelineDesc desc = {
         .vertex_shader_path = SHADER_DIR "/mesh_velocity.vert.spv",
-        .fragment_shader_path = SHADER_DIR "/prepass_velocity.frag.spv",
+        .fragment_shader_path = SHADER_DIR "/prepass_extra.frag.spv",
         .vertex_bindings = bindings,
         .vertex_binding_count = (uint32_t)ARRAY_COUNT(bindings),
         .vertex_attributes = attributes,
@@ -607,9 +642,9 @@ static const Pipeline* prepass_velocity_pipeline(Renderer* r) {
         .set_layout_count = (uint32_t)ARRAY_COUNT(set_layouts),
         .push_constant_ranges = &push_range,
         .push_constant_range_count = 1,
-        .render_pass = r->prepass_velocity_pass,
+        .render_pass = r->prepass_extra_pass,
         .has_color = true,
-        .color_count = 2,
+        .color_count = 4,
         .face_variants = true,
         .depth_test = true,
         .depth_write = true,
@@ -628,14 +663,18 @@ static void create_pipelines(Renderer* r) {
     AttachmentDesc prepass_depth = {depth_format, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
                                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     r->prepass_pass = render_pass_create(&r->ctx, &normal, &prepass_depth);
-    /* The same with motion vectors, for TAA. */
-    AttachmentDesc velocity_colors[2] = {
+    /* The same with motion vectors and reflections, for TAA and SSR. */
+    AttachmentDesc extra_colors[4] = {
         normal,
         {VELOCITY_FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {SURFACE_FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {ENVIRONMENT_FORMAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
     };
-    r->prepass_velocity_pass =
-        render_pass_create_multi(&r->ctx, velocity_colors, (uint32_t)ARRAY_COUNT(velocity_colors), &prepass_depth);
+    r->prepass_extra_pass =
+        render_pass_create_multi(&r->ctx, extra_colors, (uint32_t)ARRAY_COUNT(extra_colors), &prepass_depth);
     /* Lighting: the sky covers every pixel, so the HDR target's old contents
      * don't matter. Depth is the prepass's, tested but not written. It is
      * still stored: Vulkan 1.1 has no "leave it as it is" store op (1.3's
@@ -728,12 +767,12 @@ static void destroy_pipelines(Renderer* r) {
     particles_destroy_pipelines(&r->ctx, &r->particles);
     pipeline_destroy(&r->ctx, &r->skybox_pipeline);
     pipeline_destroy(&r->ctx, &r->prepass_pipeline);
-    if (r->prepass_velocity_pipeline.layout) pipeline_destroy(&r->ctx, &r->prepass_velocity_pipeline);
+    if (r->prepass_extra_pipeline.layout) pipeline_destroy(&r->ctx, &r->prepass_extra_pipeline);
     overlay_destroy_pipeline(&r->ctx, &r->overlay);
     postfx_destroy_pipelines(&r->ctx, &r->postfx);
     shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
     vkDestroyRenderPass(r->ctx.device, r->prepass_pass, NULL);
-    vkDestroyRenderPass(r->ctx.device, r->prepass_velocity_pass, NULL);
+    vkDestroyRenderPass(r->ctx.device, r->prepass_extra_pass, NULL);
     vkDestroyRenderPass(r->ctx.device, r->lighting_pass, NULL);
 }
 
@@ -814,6 +853,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
                   mesh_layouts, &r->probes);
     write_probe_descriptors(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
+    ssr_create(&r->ctx, r->scene_set_layout, &r->ssr);
     oit_create(&r->ctx, r->depth_format, &r->oit);
     transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
@@ -861,6 +901,7 @@ void renderer_shutdown(Renderer* r) {
     destroy_targets(r);
     destroy_pipelines(r);
     ssao_destroy(ctx, &r->ssao);
+    ssr_destroy(ctx, &r->ssr);
     oit_destroy(ctx, &r->oit);
     transmission_destroy(ctx, &r->transmission);
     fog_destroy(ctx, &r->fog);
@@ -1281,7 +1322,7 @@ static void resolve_draws(Renderer* r) {
         const ModelPose* pose = queued->pose;
         bool deforming = pose && model->skin_set && posed_total > 0;
         uint32_t joint_base = joint_cursor, weight_base = weight_cursor;
-        int32_t previous = r->use_taa ? match_previous_queued(r, q) : -1;
+        int32_t previous = prepass_extra(r) ? match_previous_queued(r, q) : -1;
         if (deforming) {
             memcpy(joints + joint_cursor, pose->joint_matrices, sizeof(Mat4) * model->joint_count);
             memcpy(weights + weight_cursor, pose->weights, sizeof(float) * model->weight_count);
@@ -1334,7 +1375,7 @@ static void resolve_draws(Renderer* r) {
             }
             fd->mirrored = mat4_determinant3(fd->world) < 0.0f;
             aabb_transform(fd->world, fd->local_min, fd->local_max, &fd->world_min, &fd->world_max);
-            if (r->use_taa) match_previous_draw(r, fd, model, previous, i, d.skinned || d.weight_count);
+            if (prepass_extra(r)) match_previous_draw(r, fd, model, previous, i, d.skinned || d.weight_count);
         }
     }
 }
@@ -1344,7 +1385,7 @@ static void resolve_draws(Renderer* r) {
  * of each queued draw). Without, forgets them: turning TAA on starts from
  * no history. */
 static void keep_previous_draws(Renderer* r) {
-    if (!r->use_taa) {
+    if (!prepass_extra(r)) {
         r->previous_queue_count = r->previous_draw_count = 0;
         return;
     }
@@ -1512,7 +1553,7 @@ static void record_skinning(Renderer* r, VkCommandBuffer cmd) {
     /* With TAA, last frame's prepass read this frame's posed vertices buffer
      * (as its frame before: see match_previous_draw), and may still be
      * running: wait for it before overwriting them. */
-    if (r->use_taa) {
+    if (prepass_extra(r)) {
         gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
     }
     for (uint32_t i = 0; i < r->skin_job_count; ++i) {
@@ -1545,8 +1586,8 @@ static int compare_back_to_front(const void* a, const void* b) {
 static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
     /* The prepass and transmission have one pipeline; the others pick the
      * mesh shader variant per draw (below). */
-    bool velocity = pass == DRAW_PREPASS && r->use_taa;
-    const Pipeline* fixed = velocity                    ? prepass_velocity_pipeline(r)
+    bool velocity = pass == DRAW_PREPASS && prepass_extra(r);
+    const Pipeline* fixed = velocity                    ? prepass_extra_pipeline(r)
                             : pass == DRAW_PREPASS      ? &r->prepass_pipeline
                             : pass == DRAW_TRANSMISSION ? &r->transmission_pipeline
                                                         : NULL;
@@ -1651,21 +1692,24 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-    /* With TAA, motion vectors too (shared like the others; TAA's resolve
-     * read them last frame). */
-    bool velocity = r->use_taa;
-    if (velocity) {
-        image_barrier(cmd, r->velocity_target.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    /* With TAA or SSR, motion vectors and reflectance too (shared like the
+     * others; TAA's resolve and SSR read them last frame). */
+    bool extra = prepass_extra(r);
+    GpuImage* extra_targets[3] = {&r->velocity_target, &r->surface_target, &r->environment_target};
+    for (uint32_t i = 0; extra && i < ARRAY_COUNT(extra_targets); ++i) {
+        image_barrier(cmd, extra_targets[i]->handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     }
 
     VkClearValue normal_clear = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}; /* a normal facing the camera */
     VkClearValue depth_clear = {.depthStencil = {1.0f, 0}};
-    if (velocity) {
-        VkClearValue clears[3] = {normal_clear, {.color = {{0.0f, 0.0f, 0.0f, 0.0f}}}, depth_clear};
-        render_pass_begin(cmd, r->prepass_velocity_pass, r->prepass_velocity_framebuffer, r->render_extent, clears,
-                          3);
+    if (extra) {
+        /* No motion, no reflectance (the sky). */
+        VkClearValue zero = {.color = {{0.0f, 0.0f, 0.0f, 0.0f}}};
+        VkClearValue clears[5] = {normal_clear, zero, zero, zero, depth_clear};
+        render_pass_begin(cmd, r->prepass_extra_pass, r->prepass_extra_framebuffer, r->render_extent, clears,
+                          (uint32_t)ARRAY_COUNT(clears));
     } else {
         VkClearValue clears[2] = {normal_clear, depth_clear};
         render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->render_extent, clears, 2);
@@ -1689,8 +1733,8 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (velocity) {
-        image_barrier(cmd, r->velocity_target.handle, VK_IMAGE_ASPECT_COLOR_BIT,
+    for (uint32_t i = 0; extra && i < ARRAY_COUNT(extra_targets); ++i) {
+        image_barrier(cmd, extra_targets[i]->handle, VK_IMAGE_ASPECT_COLOR_BIT,
                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1853,6 +1897,9 @@ void renderer_end_frame(Renderer* r) {
     /* TAA: everything drawn this frame lands a fraction of a pixel off;
      * the resolve needs the matrix without that. */
     Mat4 unjittered_view_proj = scene.view_proj;
+    /* Without TAA, the motion vectors (written with SSR) go unused: any
+     * matrix will do. */
+    r->velocity_previous_view_proj = scene.view_proj;
     if (r->use_taa) {
         scene.view_proj = taa_jitter(&r->taa, scene.view_proj, r->render_extent);
         r->velocity_previous_view_proj = taa_previous_view_proj(&r->taa, unjittered_view_proj);
@@ -1931,6 +1978,8 @@ void renderer_end_frame(Renderer* r) {
     if (pass_in_view(r, DRAW_TRANSMISSION)) record_transmission_pass(r, f->cmd);
     finish_lighting(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_LIGHTING);
+    if (r->use_ssr) ssr_record(&r->ssr, f->cmd, f->scene_set);
+    write_timestamp(r, f, GPU_TIMER_SSR);
     if (r->use_taa) taa_record(&r->taa, f->cmd, unjittered_view_proj);
     write_timestamp(r, f, GPU_TIMER_TAA);
     PostFxSettings post = {

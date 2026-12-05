@@ -65,6 +65,7 @@ typedef struct AppOptions {
     bool no_fxaa;
     bool no_oit;            /* sort blended surfaces instead of weighted blended OIT */
     bool taa;               /* temporal anti-aliasing instead of FXAA */
+    bool ssr;               /* screen-space reflections */
     bool no_light_shadows;  /* no shadows from spot and point lights */
     float fog;              /* volumetric fog to start with: about how many times light dims by e over the
                                shadow distance (0 = off; F or a two-finger tap turns it on at 1) */

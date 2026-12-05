@@ -88,6 +88,11 @@ works, slowly: the demo runs at about 8 fps.
   surfaces skip goes behind one of these (or a new one), and with it off the shader must give
   exactly what it gives with the feature unused: test a change on a plain model and on an
   extensions model (ClearCoatTest, SheenChair, TextureTransformMultiTest).
+- **Pipelines** (`pipeline.c`): every pipeline is made there, through the pipeline cache, with a
+  recipe kept for hot reload, which swaps a `Pipeline`'s handles in place: a `Pipeline` must not
+  be copied or moved once made, and nothing may keep a `VkPipeline` across frames. Test shader
+  hot reload by editing a shader while the engine runs and rebuilding: the log says "Shaders
+  reloaded", and undoing the edit must give the first picture back exactly.
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`
   in `renderer.c`, `postfx_create`, the model's material pool). Desktop drivers and the
   validation layers don't enforce pool sizes, but phone drivers do

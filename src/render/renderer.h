@@ -274,6 +274,9 @@ typedef struct Renderer {
     bool use_taa;
     Ssr ssr;       /* screen-space reflections (see renderer_set_ssr) */
     bool use_ssr;
+    double shader_check_time;         /* when renderer_watch_shaders last looked */
+    uint32_t cache_saved_built;          /* ctx.pipelines_built when the pipeline cache was last saved */
+    uint32_t frames_since_new_pipelines; /* see PIPELINE_CACHE_SAVE_FRAMES */
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];
@@ -347,6 +350,10 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation);
 void renderer_release_surface(Renderer* r);
 void renderer_attach_surface(Renderer* r);
 void renderer_shutdown(Renderer* r);
+/* Desktop: shader hot reload. Called every frame, it looks at the SPIR-V
+ * files twice a second and makes the pipelines whose files changed again
+ * (see pipeline_reload_changed). */
+void renderer_watch_shaders(Renderer* r);
 
 float renderer_aspect_ratio(const Renderer* r);
 /* Draws the scene at `scale` (0.25 to 1) times the screen's resolution in

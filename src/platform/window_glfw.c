@@ -1,10 +1,18 @@
 /* The platform layer on desktops, through GLFW. */
+#define _POSIX_C_SOURCE 200809L /* mkdir */
 #include "platform/window.h"
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <errno.h>
+#endif
 
 #include "core/log.h"
 
@@ -44,6 +52,37 @@ static void drop_callback(GLFWwindow* handle, int count, const char** paths) {
     if (count > 0) window_file_opened(glfwGetWindowUserPointer(handle), paths[0]);
 }
 
+static bool make_folder(const char* path) {
+#ifdef _WIN32
+    return _mkdir(path) == 0 || errno == EEXIST;
+#else
+    struct stat st;
+    return mkdir(path, 0755) == 0 || (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+#endif
+}
+
+/* Where the XDG convention puts caches ($XDG_CACHE_HOME, else ~/.cache), or
+ * %LOCALAPPDATA% on Windows, plus a folder of ours: "" if there's none. */
+static void find_cache_dir(char* out, size_t size) {
+    out[0] = '\0';
+    char base[WINDOW_PATH_MAX];
+#ifdef _WIN32
+    const char* local = getenv("LOCALAPPDATA");
+    if (!local || !local[0]) return;
+    snprintf(base, sizeof(base), "%s", local);
+#else
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    if (xdg && xdg[0]) snprintf(base, sizeof(base), "%s", xdg);
+    else if (home && home[0]) snprintf(base, sizeof(base), "%s/.cache", home);
+    else return;
+#endif
+    char dir[WINDOW_PATH_MAX + 16];
+    snprintf(dir, sizeof(dir), "%s/engine", base);
+    if (strlen(dir) >= size || !make_folder(base) || !make_folder(dir)) return;
+    snprintf(out, size, "%s", dir);
+}
+
 void window_init(Window* window, const char* title, int width, int height) {
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit()) FATAL("glfwInit failed");
@@ -54,6 +93,7 @@ void window_init(Window* window, const char* title, int width, int height) {
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
     *window = (Window){0};
+    find_cache_dir(window->cache_dir, sizeof(window->cache_dir));
     GLFWwindow* handle = glfwCreateWindow(width, height, title, NULL, NULL);
     if (!handle) FATAL("glfwCreateWindow failed");
     window->native = handle;

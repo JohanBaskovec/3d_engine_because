@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 
 #include "app.h"
@@ -288,6 +289,12 @@ static void describe_device(char* out, size_t size) {
 void android_main(struct android_app* android) {
     AndroidState state = {0};
     android->userData = &state;
+    /* The app's own storage keeps the pipeline cache (it may not exist yet). */
+    const char* data_dir = android->activity->internalDataPath;
+    if (data_dir) {
+        mkdir(data_dir, 0700);
+        snprintf(state.window.cache_dir, sizeof(state.window.cache_dir), "%s", data_dir);
+    }
     android->onAppCmd = handle_command;
     android->onInputEvent = handle_input;
     file_set_asset_manager(android->activity->assetManager);

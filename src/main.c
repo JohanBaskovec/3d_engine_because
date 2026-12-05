@@ -234,6 +234,8 @@ int main(int argc, char** argv) {
         Controls controls;
         window_read_controls(&window, &controls);
         if (controls.quit) break;
+        /* Shaders rebuilt with `cmake --build` take effect without a restart. */
+        renderer_watch_shaders(&app->renderer);
 
         if (!app_frame(app, &controls)) {
             window_wait_events(); /* minimised: sleep until something happens */

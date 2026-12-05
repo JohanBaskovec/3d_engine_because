@@ -27,6 +27,17 @@ typedef struct GpuContext {
 
     bool validation_enabled;
     float max_anisotropy; /* 0 if anisotropic filtering is unsupported */
+
+    /* Pipelines (see pipeline.h): the cache every one is made through, the
+     * file it's kept in ("" = none) and how big it was when last read or
+     * written; every live pipeline's recipe, for hot reload; and how many
+     * were made, in how long (seconds of CPU time spent compiling). */
+    VkPipelineCache pipeline_cache;
+    char pipeline_cache_path[WINDOW_PATH_MAX + 32];
+    size_t pipeline_cache_saved_size;
+    struct PipelineRecipe* pipelines;
+    uint32_t pipelines_built;
+    double pipeline_seconds;
 } GpuContext;
 
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);

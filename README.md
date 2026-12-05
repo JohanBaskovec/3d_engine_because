@@ -57,6 +57,10 @@ Current state:
   light probes' baking speed and how many particles are drawn. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
+- Shader hot reload on desktop: rebuild the shaders (`cmake --build build`) while the engine
+  runs, and the pipelines that use them are made again in place
+- A pipeline cache kept on disk (`VkPipelineCache`), so that what the driver compiled on one
+  run (on a phone, most of the start-up time) is reused by the next
 - Shader variants: the mesh shader is specialized per draw (Vulkan specialization constants),
   so surfaces that don't use the material extensions, light probes or light shadows run a
   smaller shader, which phone GPUs shade faster
@@ -141,6 +145,10 @@ and clip planes are scaled to its size.
 
 The default build type is `Debug`, which turns on Vulkan validation layers. For an optimized
 build use `-DCMAKE_BUILD_TYPE=Release`.
+
+While it runs, `cmake --build build` after editing a shader is enough: the engine notices the
+new SPIR-V files and makes the pipelines that use them again (see "How shader hot reload and
+the pipeline cache work").
 
 Without a display (CI, a remote machine), `tools/headless_run.sh OUT.png SECONDS [options]` runs
 the engine on a virtual X server (Xvfb) and saves a screenshot; Mesa's software Vulkan driver
@@ -395,7 +403,7 @@ src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
   swapchain         Swapchain images, recreated on resize
-  pipeline          Graphics pipeline builder, with cull mode / front face variants
+  pipeline          Pipeline builder (cull mode / front face variants), hot reload, the pipeline cache
   render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
   environment       HDR panorama loading, compute-shader baking of the lighting maps
@@ -1517,6 +1525,41 @@ variants' layouts are identical, so switching keeps the bound descriptor sets. W
 constant off, the shader computes exactly what it did with the feature unused, so the picture
 doesn't change.
 
+## How shader hot reload and the pipeline cache work
+
+Every pipeline is made through `pipeline.c`, which keeps, next to each one, a *recipe*: the
+paths of its SPIR-V files, when they were written, and a copy of the description it was made
+from (the vertex layout, the specialization constants, the render pass, the blending and depth
+settings). All the recipes are in a list in the `GpuContext`.
+
+**Hot reload** (desktop). Twice a second, `renderer_watch_shaders` asks for the times of every
+recipe's files (a `stat` each: a few dozen, nothing to notice). When some changed since their
+pipeline was made, and none changed since the last look (the build writes them one by one, and
+a file being written mustn't be read), the GPU is waited for, each of those pipelines is made
+again from its recipe with the layout it already has, and its handles are swapped in place.
+Nothing else needs to know: the renderer looks the handles up in the `Pipeline` structs each
+time it records a frame. That's why a `Pipeline` must stay where it was made, and nobody keeps
+a `VkPipeline` from one frame to the next. A file that isn't valid SPIR-V is logged and its
+pipeline left as it was. What a reload can't follow: a new descriptor binding or vertex input
+(the layout and the vertex description are the program's, not the shader's) and what a shader
+computed once (the environment's maps, the BRDF table), until it's computed again.
+
+**The pipeline cache.** Making a pipeline is when the driver compiles its shaders for the GPU:
+SPIR-V is only an intermediate form. On a phone that's tens of milliseconds per pipeline, and
+there are about fifty at start-up, more as shader variants are first needed. A `VkPipelineCache`
+remembers what was compiled, keyed by the shaders and the state, and its contents can be
+saved: the next run hands them back to the driver, which then skips the work. Every pipeline
+is made through the one cache. It's read at start-up from `pipeline_cache.bin` in the
+platform's cache folder (`~/.cache/engine` on Linux, the app's own storage on Android), and
+written back (to a temporary file, then renamed over the old one, so a crash can't leave half
+a file) about sixty frames after new pipelines were made, when the window goes away (Android
+may stop the app any time after) and at the end. Its header names the GPU vendor, the device
+and a UUID of the driver's build: data from another device or driver is left out, rather than
+trusting every driver to check (some have crashed on it). The log says how many pipelines were
+made at start-up and how long it took, which shows what the cache saves. Mesa's software
+driver, lavapipe, keeps nothing in it (it has its own cache on disk), so only a real GPU shows
+the difference.
+
 ## How quality presets and GPU timing work
 
 A phone's GPU has a small fraction of a desktop's power, but its screen has as many pixels
@@ -1818,9 +1861,11 @@ vertex.
   or take fewer fog steps; and upscaling with it (rendering smaller and resolving to the
   screen's size, like FSR 2), which would make it worth having on phones
 - Lens effects on top of bloom: lens dirt, flares
-- Hot-reloading of shaders
-- A pipeline cache saved to disk (`VkPipelineCache`), so a phone compiles each shader variant
-  once per install rather than on each run's first use
+- Hot reload of what's computed once from a shader: the environment's maps and the BRDF
+  table (their pipelines live only while they're baked); and of descriptor layouts and vertex
+  inputs, which now need a restart
+- Making pipelines on other threads while the frames go on (the pipeline cache is
+  thread-safe), so a shader variant's first use doesn't stall a frame
 - Adaptive resolution: lower the render scale when frames take too long, raise it when there's
   headroom
 - Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1):

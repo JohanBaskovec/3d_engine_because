@@ -83,6 +83,10 @@ typedef struct Window {
     PlatformInput input;
     char opened_path[WINDOW_PATH_MAX]; /* a file chosen since the last window_read_controls ("" = none) */
     char open_path[WINDOW_PATH_MAX];   /* the one handed out in Controls.open_path */
+    /* A folder for files worth keeping between runs, but safe to lose (the
+     * pipeline cache): ~/.cache/engine on Linux, the app's own storage on
+     * Android ("" = none). */
+    char cache_dir[WINDOW_PATH_MAX];
 } Window;
 
 /* Records a file the user chose, for the next window_read_controls. */

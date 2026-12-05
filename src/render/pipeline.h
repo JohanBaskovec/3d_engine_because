@@ -15,12 +15,18 @@
 #define PIPELINE_FACE_MIRRORED 2u
 #define PIPELINE_FACE_VARIANTS 4
 
+/* A pipeline is made once and then lives where it was made (in its
+ * module's struct): hot reload (pipeline_reload_changed) swaps its handles in
+ * place, so it must not be copied or moved, and nobody keeps a VkPipeline
+ * from it longer than the recording of one frame. */
 typedef struct Pipeline {
     /* The pipeline; with face variants, the single-sided, unmirrored one. */
     VkPipeline handle;
     /* With face variants: all four, indexed by PIPELINE_FACE_* bits. */
     VkPipeline faces[PIPELINE_FACE_VARIANTS];
     VkPipelineLayout layout;
+    /* How it was made, to make it again (owned by pipeline.c). */
+    struct PipelineRecipe* recipe;
 } Pipeline;
 
 typedef struct PipelineDesc {
@@ -80,5 +86,24 @@ void pipeline_create_compute_specialized(GpuContext* ctx, const char* shader_pat
                                          uint32_t push_constant_size, const VkSpecializationInfo* specialization,
                                          Pipeline* out);
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline);
+
+/* Hot reload, for working on shaders on a desktop: makes again, in place,
+ * every pipeline whose SPIR-V files changed since it was made (as `cmake
+ * --build` writes them), keeping its layout. The files have to stay
+ * unchanged between two calls before they're read (the build is done).
+ * Waits for the GPU first if anything is to be rebuilt; a shader that can't
+ * be read leaves its pipeline as it was. Returns how many were made again. */
+uint32_t pipeline_reload_changed(GpuContext* ctx);
+
+/* The pipeline cache (VkPipelineCache): what the driver compiled, kept in a
+ * file in `dir` ("" or NULL: kept for this run only), so that the next run
+ * skips the compiling. Data written by another device or driver is left
+ * out. Every pipeline is made through it. */
+void pipeline_cache_open(GpuContext* ctx, const char* dir);
+/* Writes the cache to its file (with `only_if_grown`, only if it holds more
+ * than when it was last read or written). */
+void pipeline_cache_save(GpuContext* ctx, bool only_if_grown);
+/* Saves it and destroys it, before the device. */
+void pipeline_cache_close(GpuContext* ctx);
 
 #endif

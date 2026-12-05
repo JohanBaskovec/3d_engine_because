@@ -190,6 +190,9 @@ _Static_assert(SCENE_SAMPLER_COUNT + MATERIAL_TEXTURE_COUNT <= MATERIAL_SAMPLER_
  * when TAA or SSR needs them. Both together: one pipeline more, not three. */
 static bool prepass_extra(const Renderer* r) { return r->use_taa || r->use_ssr; }
 
+#define SHADER_CHECK_INTERVAL 0.5      /* seconds between hot reload's looks at the shader files */
+#define PIPELINE_CACHE_SAVE_FRAMES 60 /* frames after new pipelines before the cache is saved */
+
 #define CASCADE_BLEND_BAND 0.1f /* fraction of each cascade that fades into the next */
 
 /* Points one image binding of every frame's set 0 at `view`: its scene set
@@ -841,6 +844,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     memset(r, 0, sizeof(*r));
     r->window = window;
     gpu_context_init(&r->ctx, window, enable_validation);
+    pipeline_cache_open(&r->ctx, window->cache_dir);
     swapchain_create(&r->swapchain, &r->ctx, window, VK_NULL_HANDLE);
     r->depth_format = choose_depth_format(&r->ctx);
     r->render_scale = 1.0f;
@@ -877,6 +881,16 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     r->probes.batch = PROBE_DEFAULT_BATCH;
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
+    /* Most of a cold start on a phone; with the pipeline cache, a fraction. */
+    LOG_INFO("Pipelines: %u made in %.2f s", r->ctx.pipelines_built, r->ctx.pipeline_seconds);
+}
+
+void renderer_watch_shaders(Renderer* r) {
+    double now = window_time();
+    if (now - r->shader_check_time < SHADER_CHECK_INTERVAL) return;
+    r->shader_check_time = now;
+    uint32_t rebuilt = pipeline_reload_changed(&r->ctx);
+    if (rebuilt) LOG_INFO("Shaders reloaded: %u pipeline%s made again", rebuilt, rebuilt == 1 ? "" : "s");
 }
 
 void renderer_release_surface(Renderer* r) {
@@ -885,6 +899,9 @@ void renderer_release_surface(Renderer* r) {
      * only what refers to the window has to go now. */
     swapchain_destroy(&r->swapchain, &r->ctx);
     gpu_context_destroy_surface(&r->ctx);
+    /* On Android the app may now be stopped without being told: keep what
+     * was compiled. */
+    pipeline_cache_save(&r->ctx, true);
     LOG_INFO("Surface released");
 }
 
@@ -945,6 +962,7 @@ void renderer_shutdown(Renderer* r) {
         vkDestroyCommandPool(ctx->device, f->command_pool, NULL);
     }
     swapchain_destroy(&r->swapchain, ctx);
+    pipeline_cache_close(ctx);
     gpu_context_shutdown(ctx);
 }
 
@@ -2024,6 +2042,16 @@ void renderer_end_frame(Renderer* r) {
     VK_CHECK(vkQueueSubmit(ctx->graphics_queue, 1, &submit, f->in_flight));
     probes_end_frame(&r->probes, probe_batch);
     keep_previous_draws(r);
+    /* Pipelines are made at the start, and later too (shader variants on
+     * their first use, a quality preset's): a little after some were made,
+     * once things have settled, the cache is saved if it grew. (The program
+     * isn't always shut down properly: Android may stop the app at any time
+     * in the background.) */
+    if (ctx->pipelines_built != r->cache_saved_built && ++r->frames_since_new_pipelines >= PIPELINE_CACHE_SAVE_FRAMES) {
+        r->frames_since_new_pipelines = 0;
+        r->cache_saved_built = ctx->pipelines_built;
+        pipeline_cache_save(ctx, true);
+    }
 
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,

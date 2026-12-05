@@ -1,5 +1,6 @@
 #include "render/renderer.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,13 +12,8 @@ _Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per 
 _Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
 _Static_assert(OVERLAY_FRAMES == FRAMES_IN_FLIGHT, "the overlay keeps a vertex buffer per frame in flight");
 
-typedef struct MeshPushConstants {
-    Mat4 model;
-    /* Upper 3x3: transforms normals. Element [3][3] holds the sign of the
-     * model matrix's determinant, which the shader needs to keep tangent
-     * frames right-handed under mirroring transforms. */
-    Mat4 normal_matrix;
-} MeshPushConstants;
+_Static_assert(ARRAY_COUNT(((LightProbes*)0)->faces_sets) == FRAMES_IN_FLIGHT,
+               "light probes keep a batch per frame in flight");
 
 static VkImageAspectFlags depth_aspect(VkFormat format) {
     bool has_stencil = format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -107,7 +103,7 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 }
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
-    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "prepass", "ssao", "fog", "lighting",
+    static const char* const names[GPU_TIMER_COUNT] = {"shadows", "probes", "prepass", "ssao", "fog", "lighting",
                                                        "exposure", "bloom",  "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
@@ -156,6 +152,9 @@ static void create_frames(Renderer* r) {
         gpu_buffer_create(ctx, sizeof(GpuLight) * MAX_LIGHTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           &f->light_buffer);
+        gpu_buffer_create(ctx, sizeof(SceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &f->probe_scene_buffer);
     }
 }
 
@@ -164,30 +163,43 @@ static void create_frames(Renderer* r) {
 #define SCENE_AO_BINDING 6
 #define SCENE_LIGHT_BINDING 7
 #define SCENE_LOCAL_SHADOW_BINDING 8
-#define SCENE_BINDING_COUNT 9
+#define SCENE_PROBE_BINDING 9
+#define SCENE_BINDING_COUNT 10
 #define HDR_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
 #define NORMAL_FORMAT VK_FORMAT_A2B10G10R10_UNORM_PACK32
 
 #define CASCADE_BLEND_BAND 0.1f /* fraction of each cascade that fades into the next */
 
+/* Points one image binding of every frame's set 0 at `view`: its scene set
+ * and, with `bake_too`, its light probe bake set. Only while those frames
+ * aren't in flight. */
+static void write_scene_image(Renderer* r, uint32_t binding, VkSampler sampler, VkImageView view, VkImageLayout layout,
+                              bool bake_too) {
+    VkDescriptorImageInfo info = {.sampler = sampler, .imageView = view, .imageLayout = layout};
+    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
+        for (uint32_t bake = 0; bake <= (bake_too ? 1u : 0u); ++bake) {
+            VkWriteDescriptorSet write = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = bake ? r->frames[f].probe_set : r->frames[f].scene_set,
+                .dstBinding = binding,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &info,
+            };
+            vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+        }
+    }
+}
+
 /* Points every frame's set 0 at the current environment maps. Only call
  * while no frame is in flight. */
 static void write_environment_descriptors(Renderer* r) {
-    VkSampler sampler = r->environment_sampler;
     const GpuImage* images[SCENE_ENVIRONMENT_BINDINGS] = {
         &r->environment.irradiance,
         &r->environment.prefiltered,
         &r->brdf_lut,
         &r->environment.skybox,
     };
-    VkDescriptorImageInfo infos[SCENE_ENVIRONMENT_BINDINGS];
-    for (uint32_t i = 0; i < SCENE_ENVIRONMENT_BINDINGS; ++i) {
-        infos[i] = (VkDescriptorImageInfo){
-            .sampler = sampler,
-            .imageView = images[i]->view,
-            .imageLayout = VK_IMAGE_LAYOUT_GENERAL, /* baked maps stay in GENERAL (see environment.c) */
-        };
-    }
     /* One write per binding. Vulkan lets a single write with descriptorCount 4
      * spill over into bindings 2, 3 and 4 ("consecutive binding updates"),
      * but on one phone (Adreno 618) only the first map was found: the sky,
@@ -195,19 +207,9 @@ static void write_environment_descriptors(Renderer* r) {
      * light worked, though a compute shader read all four maps back fine.
      * Spelling each binding out is just as cheap, and leaves a driver
      * nothing to get wrong. */
-    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
-        VkWriteDescriptorSet writes[SCENE_ENVIRONMENT_BINDINGS];
-        for (uint32_t i = 0; i < SCENE_ENVIRONMENT_BINDINGS; ++i) {
-            writes[i] = (VkWriteDescriptorSet){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = r->frames[f].scene_set,
-                .dstBinding = 1 + i,
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .pImageInfo = &infos[i],
-            };
-        }
-        vkUpdateDescriptorSets(r->ctx.device, ARRAY_COUNT(writes), writes, 0, NULL);
+    for (uint32_t i = 0; i < SCENE_ENVIRONMENT_BINDINGS; ++i) {
+        /* Baked maps stay in GENERAL (see environment.c). */
+        write_scene_image(r, 1 + i, r->environment_sampler, images[i]->view, VK_IMAGE_LAYOUT_GENERAL, true);
     }
 }
 
@@ -236,8 +238,8 @@ static void create_descriptors(Renderer* r) {
     /* Set 0: per-frame scene data (binding 0), the environment maps
      * (bindings 1..4), the sun's shadow map (binding 5), the ambient
      * occlusion (binding 6), the lights (binding 7) and their shadow maps
-     * (binding 8); see scene.glsl. The SSAO
-     * compute shaders use it too. */
+     * (binding 8), and the light probes (binding 9); see scene.glsl. The
+     * SSAO and fog compute shaders use it too. */
     VkDescriptorSetLayoutBinding bindings[SCENE_BINDING_COUNT];
     for (uint32_t i = 0; i < SCENE_BINDING_COUNT; ++i) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
@@ -256,15 +258,17 @@ static void create_descriptors(Renderer* r) {
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &r->scene_set_layout));
 
+    /* Two sets per frame in flight (the scene set and the probe bake set),
+     * each with one uniform buffer, one storage buffer and the rest images. */
+    const uint32_t sets = 2 * FRAMES_IN_FLIGHT;
     VkDescriptorPoolSize pool_sizes[3] = {
-        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .descriptorCount = FRAMES_IN_FLIGHT * (SCENE_BINDING_COUNT - 2)},
-        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = FRAMES_IN_FLIGHT},
+        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = sets},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = sets * (SCENE_BINDING_COUNT - 2)},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = sets},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = FRAMES_IN_FLIGHT,
+        .maxSets = sets,
         .poolSizeCount = (uint32_t)ARRAY_COUNT(pool_sizes),
         .pPoolSizes = pool_sizes,
     };
@@ -279,6 +283,7 @@ static void create_descriptors(Renderer* r) {
             .pSetLayouts = &r->scene_set_layout,
         };
         VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &f->scene_set));
+        VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &f->probe_set));
 
         VkDescriptorBufferInfo buffer_info = {
             .buffer = f->scene_buffer.handle,
@@ -310,6 +315,15 @@ static void create_descriptors(Renderer* r) {
              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &local_shadow_info},
         };
         vkUpdateDescriptorSets(ctx->device, (uint32_t)ARRAY_COUNT(writes), writes, 0, NULL);
+
+        /* The bake set: its own scene data, the same lights and local
+         * shadows (bound, though the bake doesn't read them). Its shadow map
+         * and probes are written once the probes exist. */
+        VkDescriptorBufferInfo probe_buffer_info = {.buffer = f->probe_scene_buffer.handle, .range = sizeof(SceneData)};
+        writes[0].dstSet = writes[2].dstSet = writes[3].dstSet = f->probe_set;
+        writes[0].pBufferInfo = &probe_buffer_info;
+        VkWriteDescriptorSet bake_writes[3] = {writes[0], writes[2], writes[3]};
+        vkUpdateDescriptorSets(ctx->device, (uint32_t)ARRAY_COUNT(bake_writes), bake_writes, 0, NULL);
     }
 }
 
@@ -339,6 +353,25 @@ static void create_nearest_sampler(Renderer* r) {
 
 /* Screen-sized targets and everything that points at them. Only call while
  * no frame is in flight. */
+/* The probe bake set's own shadow map, and both sets' probe grid binding
+ * (any grid image until one is finished; see probe_grid_views). */
+static void write_probe_descriptors(Renderer* r) {
+    LightProbes* p = &r->probes;
+    VkDescriptorImageInfo shadow = {.sampler = r->shadows.sampler, .imageView = p->shadow_array_view,
+                                    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = r->frames[f].probe_set,
+                                      .dstBinding = SCENE_SHADOW_BINDING,
+                                      .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      .pImageInfo = &shadow};
+        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+        r->frames[f].scene_grid_view = r->frames[f].probe_grid_view = p->grids[0].view;
+    }
+    write_scene_image(r, SCENE_PROBE_BINDING, r->nearest_sampler, p->grids[0].view, VK_IMAGE_LAYOUT_GENERAL, true);
+}
+
 static VkFormat choose_depth_format(GpuContext* ctx) {
     const VkFormat candidates[] = {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT};
     for (size_t i = 0; i < ARRAY_COUNT(candidates); ++i) {
@@ -378,20 +411,8 @@ static void create_targets(Renderer* r) {
     postfx_resize(ctx, &r->postfx, extent, r->swapchain.extent, r->hdr_target.view, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
-    VkDescriptorImageInfo ao_info = {.sampler = r->nearest_sampler, .imageView = r->ssao.result.view,
-                                     .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet writes[FRAMES_IN_FLIGHT];
-    for (uint32_t f = 0; f < FRAMES_IN_FLIGHT; ++f) {
-        writes[f] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = r->frames[f].scene_set,
-            .dstBinding = SCENE_AO_BINDING,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &ao_info,
-        };
-    }
-    vkUpdateDescriptorSets(ctx->device, FRAMES_IN_FLIGHT, writes, 0, NULL);
+    write_scene_image(r, SCENE_AO_BINDING, r->nearest_sampler, r->ssao.result.view,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
 }
 
 static void destroy_targets(Renderer* r) {
@@ -530,40 +551,17 @@ void renderer_set_shadow_quality(Renderer* r, uint32_t cascades, uint32_t size) 
     /* A new size is a new image, and the frames in flight may be using the old one. */
     vkDeviceWaitIdle(r->ctx.device);
     if (!shadow_map_set_quality(&r->ctx, &r->shadows, cascades, size)) return;
-    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
-        VkDescriptorImageInfo info = {
-            .sampler = r->shadows.sampler,
-            .imageView = r->shadows.image.view,
-            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                      .dstSet = r->frames[i].scene_set,
-                                      .dstBinding = SCENE_SHADOW_BINDING,
-                                      .descriptorCount = 1,
-                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                      .pImageInfo = &info};
-        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
-    }
+    /* The bake set keeps its own shadow map. */
+    write_scene_image(r, SCENE_SHADOW_BINDING, r->shadows.sampler, r->shadows.image.view,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
 }
 
 void renderer_set_light_shadow_size(Renderer* r, uint32_t size) {
     if (size == r->shadows.local_size) return;
     vkDeviceWaitIdle(r->ctx.device); /* as above: a new image */
     if (!shadow_map_set_local_size(&r->ctx, &r->shadows, size)) return;
-    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
-        VkDescriptorImageInfo info = {
-            .sampler = r->shadows.sampler,
-            .imageView = r->shadows.local_image.view,
-            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                      .dstSet = r->frames[i].scene_set,
-                                      .dstBinding = SCENE_LOCAL_SHADOW_BINDING,
-                                      .descriptorCount = 1,
-                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                      .pImageInfo = &info};
-        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
-    }
+    write_scene_image(r, SCENE_LOCAL_SHADOW_BINDING, r->shadows.sampler, r->shadows.local_image.view,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
 }
 
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v) {
@@ -620,6 +618,10 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     shadow_map_create(&r->ctx, &r->shadows);
     create_descriptors(r);
     create_nearest_sampler(r);
+    VkDescriptorSetLayout mesh_layouts[2] = {r->scene_set_layout, r->material_set_layout};
+    probes_create(&r->ctx, r->depth_format, r->shadows.format, r->shadows.render_pass, r->nearest_sampler,
+                  mesh_layouts, &r->probes);
+    write_probe_descriptors(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     oit_create(&r->ctx, r->depth_format, &r->oit);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
@@ -635,6 +637,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     r->fxaa = true;
     r->use_oit = true;
     r->fog_steps = FOG_DEFAULT_STEPS;
+    r->probes.batch = PROBE_DEFAULT_BATCH;
     LOG_INFO("Swapchain: %ux%u, %u images", r->swapchain.extent.width, r->swapchain.extent.height,
              r->swapchain.image_count);
 }
@@ -663,6 +666,7 @@ void renderer_shutdown(Renderer* r) {
     ssao_destroy(ctx, &r->ssao);
     oit_destroy(ctx, &r->oit);
     fog_destroy(ctx, &r->fog);
+    probes_destroy(ctx, &r->probes);
     postfx_destroy(ctx, &r->postfx);
     skinning_destroy(ctx, &r->skinning);
     overlay_destroy(ctx, &r->overlay);
@@ -690,6 +694,7 @@ void renderer_shutdown(Renderer* r) {
         FrameData* f = &r->frames[i];
         gpu_buffer_destroy(ctx, &f->scene_buffer);
         gpu_buffer_destroy(ctx, &f->light_buffer);
+        gpu_buffer_destroy(ctx, &f->probe_scene_buffer);
         if (f->timestamps) vkDestroyQueryPool(ctx->device, f->timestamps, NULL);
         vkDestroyFence(ctx->device, f->in_flight, NULL);
         vkDestroySemaphore(ctx->device, f->image_available, NULL);
@@ -704,6 +709,7 @@ static void replace_environment(Renderer* r, const Environment* env) {
     environment_destroy(&r->ctx, &r->environment);
     r->environment = *env;
     write_environment_descriptors(r);
+    ++r->environment_version; /* the light probes saw the old one */
 }
 
 void renderer_set_sky_environment(Renderer* r, Vec3 sun_direction) {
@@ -754,6 +760,62 @@ static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags
                           new_layout);
 }
 
+/* Where the shading finds the probe grid; `on` says whether to use it. */
+static void set_probe_data(SceneData* s, const LightProbes* p, bool on) {
+    s->probe_origin = vec4_from_vec3(p->origin, on ? 1.0f : 0.0f);
+    s->probe_cell = vec4_from_vec3(p->cell, 0.0f);
+    s->probe_dims = vec4((float)p->dims[0], (float)p->dims[1], (float)p->dims[2], (float)PROBE_GRID_MAX);
+}
+
+/* Set 0's data for baking probes: the frame's sun and environment, the
+ * bake's own shadow map as the only cascade, and no lights or SSAO (the bake
+ * shaders don't read them). */
+static SceneData build_probe_scene_data(const SceneData* frame, const LightProbes* p) {
+    SceneData s;
+    memset(&s, 0, sizeof(s));
+    s.view = mat4_identity(); /* picks the cascade: there's one, reaching everywhere */
+    s.proj = frame->proj;
+    s.view_proj = frame->view_proj;
+    s.camera_position = frame->camera_position;
+    s.sun_direction = frame->sun_direction;
+    s.sun_color = frame->sun_color;
+    s.environment = frame->environment;
+    for (int i = 0; i < SHADOW_CASCADE_COUNT; ++i) s.cascade_view_proj[i] = p->shadow_view_proj;
+    s.cascade_splits = vec4(INFINITY, INFINITY, INFINITY, INFINITY);
+    s.cascade_texel_size = vec4(p->shadow_texel, p->shadow_texel, p->shadow_texel, p->shadow_texel);
+    bool sun = frame->sun_color.x + frame->sun_color.y + frame->sun_color.z > 0.0f;
+    s.shadow = vec4(sun ? 1.0f : 0.0f, 1.0f / (float)PROBE_SHADOW_SIZE, CASCADE_BLEND_BAND, 0.0f);
+    s.pre_rotation = vec4(1.0f, 0.0f, 0.0f, 0.0f);
+    set_probe_data(&s, p, p->reading >= 0);
+    return s;
+}
+
+/* Points binding 9 of this frame's sets at the right grid images: the
+ * finished grid for the shading, the previous round's for the bake. The
+ * frame's last submission has finished, so its sets can be updated. */
+static void bind_probe_grids(Renderer* r, FrameData* f) {
+    const LightProbes* p = &r->probes;
+    VkImageView shown = p->grids[p->shown >= 0 ? p->shown : 0].view;
+    VkImageView read = p->grids[p->reading >= 0 ? p->reading : 0].view;
+    VkDescriptorImageInfo infos[2] = {
+        {.sampler = r->nearest_sampler, .imageView = shown, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.sampler = r->nearest_sampler, .imageView = read, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkDescriptorSet sets[2] = {f->scene_set, f->probe_set};
+    VkImageView* bound[2] = {&f->scene_grid_view, &f->probe_grid_view};
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (*bound[i] == infos[i].imageView) continue;
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = sets[i],
+                                      .dstBinding = SCENE_PROBE_BINDING,
+                                      .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      .pImageInfo = &infos[i]};
+        vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
+        *bound[i] = infos[i].imageView;
+    }
+}
+
 static SceneData build_scene_data(const Renderer* r, const Camera* camera, const Lighting* lighting, float aspect,
                                   const ShadowCascades* cascades, bool shadows_on) {
     SceneData s;
@@ -796,6 +858,7 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
                                                             : camera->far_z;
     s.fog = vec4(lighting->fog_density, fmaxf(-0.95f, fminf(0.95f, lighting->fog_anisotropy)), fog_distance,
                  (float)r->fog_steps);
+    set_probe_data(&s, &r->probes, probes_in_use(&r->probes));
     return s;
 }
 
@@ -1377,6 +1440,17 @@ void renderer_end_frame(Renderer* r) {
     r->stats_lights = upload_lights(r, f, &local);
     scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
+
+    /* Light probes: this frame's share of a bake, if one is under way. */
+    uint32_t probe_batch =
+        probes_begin_frame(&r->probes, lighting->sun_direction, vec3(scene.sun_color.x, scene.sun_color.y,
+                                                                     scene.sun_color.z),
+                           lighting->environment_intensity, r->environment_version, has_bounds, scene_min, scene_max);
+    bind_probe_grids(r, f);
+    if (probe_batch > 0) {
+        SceneData bake = build_probe_scene_data(&scene, &r->probes);
+        memcpy(f->probe_scene_buffer.mapped, &bake, sizeof(bake));
+    }
     r->stats_drawn = r->stats_total = 0;
 
     VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
@@ -1387,10 +1461,13 @@ void renderer_end_frame(Renderer* r) {
     VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
 
     write_timestamp(r, f, -1);
+    probes_prepare(&r->probes, f->cmd);
     record_skinning(r, f->cmd);
     shadow_record(r, f->cmd, &cascades, shadows_on);
     shadow_record_local(r, f->cmd, &local);
     write_timestamp(r, f, GPU_TIMER_SHADOWS);
+    if (probe_batch > 0) probes_record(r, &r->probes, f->cmd, r->frame_index, f->probe_set, probe_batch);
+    write_timestamp(r, f, GPU_TIMER_PROBES);
     record_prepass(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_PREPASS);
     ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
@@ -1447,6 +1524,7 @@ void renderer_end_frame(Renderer* r) {
         .pSignalSemaphores = &render_finished,
     };
     VK_CHECK(vkQueueSubmit(ctx->graphics_queue, 1, &submit, f->in_flight));
+    probes_end_frame(&r->probes, probe_batch);
 
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,

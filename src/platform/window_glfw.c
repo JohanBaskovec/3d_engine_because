@@ -127,6 +127,7 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   P                       : next quality preset
  *   M                       : next model (of those given on the command line)
  *   F                       : volumetric fog on or off
+ *   I                       : light probes on or off
  *   Esc                     : quit
  */
 void window_read_controls(Window* window, Controls* out) {
@@ -160,6 +161,9 @@ void window_read_controls(Window* window, Controls* out) {
     bool fog = key(handle, GLFW_KEY_F);
     out->toggle_fog = fog && !in->fog_key_was_down;
     in->fog_key_was_down = fog;
+    bool probes = key(handle, GLFW_KEY_I);
+    out->toggle_probes = probes && !in->probes_key_was_down;
+    in->probes_key_was_down = probes;
     out->quit = key(handle, GLFW_KEY_ESCAPE);
 
     if (window->opened_path[0]) {

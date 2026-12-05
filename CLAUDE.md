@@ -112,10 +112,20 @@ works, slowly: the demo runs at about 8 fps.
   comparable. It marches the depth buffer at half resolution and composites at the end of the
   lighting pass, so anything that changes the depth buffer or the lighting pass's last draws
   should also be checked with `--fog 1.5` on Sponza (shafts with `--sun 1,0.7,0.1`).
+- **Light probes** (`probes.c`): on for loaded models on medium and high. They bake over a
+  few dozen frames after a model loads, and the shading only switches to them once the bake
+  is complete, so a screenshot taken before the log says "Light probes: N baked" shows the
+  environment's lighting: give Sponza about 110 s on lavapipe, small models 45 s. The bake is
+  deterministic (freeze animations with `--anim-speed 0`), so pixel checks work with probes.
+  Each frame has two set 0s, the scene set and the probe bake set (its own `SceneData` and
+  shadow map): a new set 0 binding goes in both (`write_scene_image`), and the pool counts
+  both. The bake draws with `probe.frag` = `mesh.glsl` with `PROBE` defined: shading changes
+  that read screen-space or per-frame data (SSAO, the lights) must stay out of that path.
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should
-  read about 0 EV in the title (Sponza: +1.5). Recheck after changing how bright things are.
+  read about 0 EV in the title (Sponza: about +5 with light probes, +1.5 with `--no-probes`).
+  Recheck after changing how bright things are.
 - **Matrices**: column-major. Use `MAT4_AT(m, row, col)`. The projection flips Y, and front faces
   are counter-clockwise.
 

@@ -14,6 +14,7 @@
 #include "render/postfx.h"
 #include "render/oit.h"
 #include "render/fog.h"
+#include "render/probes.h"
 #include "render/ssao.h"
 #include "render/swapchain.h"
 #include "render/texture.h"
@@ -41,7 +42,19 @@ typedef struct SceneData {
     Vec4 local_shadow;       /* x: 1 / layer size */
     Vec4 oit;                /* x: 1 / how far the scene reaches from the camera (OIT weights) */
     Vec4 fog;                /* x: density (per unit of distance), y: anisotropy, z: march distance, w: steps */
+    Vec4 probe_origin;       /* xyz: the first light probe; w: 1 = shade with the probes (see probes.h) */
+    Vec4 probe_cell;         /* xyz: spacing between probes */
+    Vec4 probe_dims;         /* xyz: probes along each axis; w: rows per z slice of the grid image */
 } SceneData;
+
+/* Per-draw push constants of the mesh shaders (mesh.vert, probe.vert). */
+typedef struct MeshPushConstants {
+    Mat4 model;
+    /* Upper 3x3: transforms normals. Element [3][3] holds the sign of the
+     * model matrix's determinant, which the shader needs to keep tangent
+     * frames right-handed under mirroring transforms. */
+    Mat4 normal_matrix;
+} MeshPushConstants;
 
 /* Matches `Light` in scene.glsl (std430). */
 typedef struct GpuLight {
@@ -126,6 +139,7 @@ typedef struct FrameSkinJob {
 /* Parts of a frame the GPU's time is measured for (see renderer_take_gpu_times). */
 typedef enum GpuTimer {
     GPU_TIMER_SHADOWS,  /* skinning and the shadow cascades */
+    GPU_TIMER_PROBES,   /* baking light probes (only while they bake) */
     GPU_TIMER_PREPASS,  /* depth and normals */
     GPU_TIMER_SSAO,     /* ambient occlusion */
     GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
@@ -146,6 +160,12 @@ typedef struct FrameData {
     GpuBuffer light_buffer; /* persistently mapped, MAX_LIGHTS GpuLights */
     bool measured_exposure; /* its post-processing ran auto exposure */
     VkDescriptorSet scene_set;
+    /* Set 0 for baking light probes: its own SceneData (the bake's shadow
+     * map, no lights or SSAO), the bake's shadow map, and the previous
+     * round's probes. */
+    GpuBuffer probe_scene_buffer;
+    VkDescriptorSet probe_set;
+    VkImageView scene_grid_view, probe_grid_view; /* the probe grid image each set points at */
     /* GPU timestamps: one at the start, then one after each GpuTimer part. */
     VkQueryPool timestamps; /* VK_NULL_HANDLE if the GPU can't time graphics work */
     bool timestamps_written; /* its last submission wrote them */
@@ -196,6 +216,8 @@ typedef struct Renderer {
     Ssao ssao;
     Oit oit;       /* weighted blended order-independent transparency */
     Fog fog;       /* volumetric fog */
+    LightProbes probes; /* indirect light (set probes.batch to 0 to turn off) */
+    uint32_t environment_version; /* counts environment changes: the probes bake again */
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];

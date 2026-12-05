@@ -53,12 +53,15 @@ static void print_usage(const char* exe) {
            "  --fog AMOUNT      volumetric fog, about how many times light dims by e over\n"
            "                    the shadow distance (1: haze, 3: thick); F toggles it\n"
            "  --fog-anisotropy G  how much it scatters forwards, -1..1 (default 0.6)\n"
+           "  --no-probes       no light probes: indirect light from the environment map\n"
+           "                    only (I toggles them)\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
            "                    run cycles; N reaches it after the blend)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
-           "          P for the next quality preset, M for the next model (the demo scene,\n"
+           "          P for the next quality preset, F for fog, I for light probes,\n"
+           "          M for the next model (the demo scene,\n"
            "          then the models given), Esc to quit. Drop a model file on the window\n"
            "          to open it.\n",
            exe);
@@ -127,6 +130,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.play = true;
         } else if (strcmp(argv[i], "--no-fxaa") == 0) {
             opts.no_fxaa = true;
+        } else if (strcmp(argv[i], "--no-probes") == 0) {
+            opts.no_probes = true;
         } else if (strcmp(argv[i], "--no-oit") == 0) {
             opts.no_oit = true;
         } else if (strcmp(argv[i], "--no-light-shadows") == 0) {

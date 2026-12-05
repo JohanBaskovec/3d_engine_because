@@ -469,6 +469,22 @@ void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* casca
 /* A caster in a local light's layer: inside the layer's view, and not
  * around the light itself. Lamps put a bulb (or the demo a glowing marker)
  * where the light is; it would hide everything around it. */
+static bool any_caster(const FrameDraw* fd, const void* user, uint32_t layer) {
+    (void)fd;
+    (void)user;
+    (void)layer;
+    return true;
+}
+
+void shadow_record_view(Renderer* r, VkCommandBuffer cmd, VkImage image, VkFramebuffer framebuffer, uint32_t size,
+                        Mat4 view_proj) {
+    barrier_to_draw(cmd, image, 1);
+    begin_layer(cmd, &r->shadows, framebuffer, size);
+    record_casters(r, cmd, view_proj, any_caster, NULL, 0);
+    vkCmdEndRenderPass(cmd);
+    barrier_to_sample(cmd, image, 1);
+}
+
 static bool local_caster(const FrameDraw* fd, const void* user, uint32_t layer) {
     const LocalShadows* local = user;
     Vec3 p = local->light_position[layer];

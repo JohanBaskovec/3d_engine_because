@@ -35,12 +35,17 @@ Current state:
 - Bloom (a soft glow around bright light) and FXAA anti-aliasing
 - Frustum culling: primitives outside the camera's view aren't drawn
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
-  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT and the fog's steps. The picture can be rendered at a fraction of
+  cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and the
+  light probes' baking speed. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
 - Order-independent transparency (weighted blended OIT): transparent surfaces that cross or
   interleave blend without being sorted (or, with `--no-oit` and on the low preset, sorted
   back to front)
+- Indirect light from light probes, baked on the GPU: a grid of probes records the sky each
+  point can see and the sunlight the scene bounces, so covered places get less skylight and
+  the undersides of things get bounced light (on medium and high; I or `--no-probes` to
+  compare)
 - Volumetric fog: the air scatters light from the sun, the lights and the sky towards the
   camera, and the shadow maps leave the air behind objects dark, which draws light shafts
   (`--fog`, or F, or a two-finger tap on a phone)
@@ -147,6 +152,7 @@ ctest --test-dir build
 | `--no-fxaa`       | Disable anti-aliasing                                |
 | `--no-oit`        | Sort transparent primitives back to front instead of order-independent transparency |
 | `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
+| `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
@@ -185,6 +191,7 @@ In play mode, W / A / S / D walk the model, relative to where the camera looks, 
 the right mouse button turns the camera around it, and the wheel zooms.
 | P                      | Next quality preset (low, medium, high) |
 | F                      | Volumetric fog on or off |
+| I                      | Light probes on or off (indirect light) |
 | M                      | Next model: the demo scene, then those given on the command line |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
 | Esc                    | Quit                        |
@@ -359,6 +366,7 @@ src/render/
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
   fog               Volumetric fog: the march, its upsample and its composite
+  probes            Light probes: the grid, the bake (cube faces, then sums) and its shadow map
   oit               Weighted blended order-independent transparency: targets, composite
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
@@ -432,13 +440,19 @@ blended primitives go through weighted blended order-independent transparency in
    its world matrix, bounding box and vertex buffer, which every pass then shares. Copy the
    posed models' joint matrices to the GPU. Fit the shadow cascades to the view and the drawn
    primitives, pick the point and spot lights that get shadow maps, and write per-frame
-   `SceneData` (camera, lights, cascades, light shadow matrices, AO settings) into a
-   persistently mapped uniform buffer, and the lights in view into a storage buffer.
+   `SceneData` (camera, lights, cascades, light shadow matrices, AO settings, the probe grid)
+   into a persistently mapped uniform buffer, and the lights in view into a storage buffer.
+   If the light probes are baking, pick this frame's batch and write the bake's own
+   `SceneData`.
 5. Record the passes, each with the barriers that hand its outputs to the next:
    0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
       vertices (`skin.comp`).
    1. **Shadows**: one depth-only render per cascade, then one per light shadow layer (a spot
       light's map, or a point light's cube face) (`shadows.c`).
+   1b. **Light probes** (only while they bake, a few frames after a model loads or the sun
+      moves): a batch of probes, each drawn six times into small tiles of an atlas, then a
+      compute dispatch sums each into the probe grid (`probes.c`). The first batch of a bake
+      also draws its own shadow map over the whole scene.
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
@@ -463,7 +477,7 @@ blended primitives go through weighted blended order-independent transparency in
       (`fxaa.frag`), scaling the picture up to it if it was rendered smaller.
    10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
-   A timestamp is written at the start and after the shadows (with deformation), the prepass,
+   A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
    SSAO, fog, lighting (with transparency), auto exposure, bloom, tone mapping and FXAA (with the
    overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
@@ -615,7 +629,9 @@ the finger lands, and the right half turns the camera by the distance dragged
   the surface normal. Reflections are looked up in the prefiltered map along the reflected
   view direction, at a blurrier mip level for rougher surfaces, then scaled by the BRDF lookup
   table (the "split sum" approximation). The material's occlusion map and the screen-space
-  ambient occlusion darken only this part, since the sun has real shadows.
+  ambient occlusion darken only this part, since the sun has real shadows. With light probes,
+  the diffuse part comes from them instead, and they dim the reflections where they see less
+  light than the open sky (see "How light probes work").
 - **Emission** is added on top, and the result is written to the HDR target in linear light.
   Transparent surfaces end up there too, before tone mapping (see "How transparency works").
 - **Tone mapping** (`tonemap.frag`) mixes in the bloom, multiplies by the exposure (see auto
@@ -629,9 +645,9 @@ intensity; exposure and auto exposure; shadow distance; AO radius and power; blo
 
 Known approximations: generated tangents aren't exactly MikkTSpace, and only `TEXCOORD_0` is
 used. Only the sun and the few lights that get shadow maps are blocked, and screen-space AO only sees what's on screen within its
-radius. The light that leaks into Sponza's colonnades comes from openings several metres away,
-so it needs a real global illumination technique (light probes, baked or ray-traced
-occlusion).
+radius. Without light probes, Sponza's colonnades get as much skylight as the open courtyard:
+the light that really reaches them comes through openings several metres away, which only the
+probes see. They see it a cell at a time, though, so small or thin things still leak.
 
 ## How transparency works
 
@@ -754,6 +770,85 @@ energy, so extracting the sun from them wouldn't give a usable light.
 
 The procedural sky has no sun disk in it. The skybox shader draws the disk where the
 directional light comes from, so the sun's light isn't counted twice.
+
+## How light probes work
+
+The environment map lights every surface as if it stood in the open: the floor of a covered
+colonnade gets as much skylight as the roof above it. SSAO darkens creases a few centimetres
+deep, but it can't know that a whole arcade is roofed over. And nothing lights the underside of
+a balcony with the sunlight that the floor next to it bounces up. Both are *indirect* light,
+light that has bounced or been blocked on its way, and working it out for every pixel every
+frame is what ray tracing is for. Light probes work it out ahead of time at a few points, and
+blend between them.
+
+**What a probe records**: the light arriving at one point from every direction. To bake one,
+the scene is drawn six times from the probe's position, once per face of a cube (90° views, so
+together they see everything), into 16×16 tiles. What it sees is shaded by the usual mesh
+shader (`mesh.glsl` with `PROBE` defined, in `probe.frag`): lit by the sun, with shadows, and
+by the light the previous round of probes recorded. Where nothing was drawn, the probe sees the
+sky. A surface's back is drawn black and flagged, for the validity test below.
+
+**Summing it up** (`probe_sh.comp`): a surface only needs its *irradiance*, the light from
+every direction weighted by how squarely it arrives (the cosine of its angle to the normal),
+and that's smooth: it changes slowly with the normal. First-order spherical harmonics (L1 SH)
+are enough for it: a constant plus a term that grows like a cosine towards one direction. For
+each colour channel, four numbers. Weighting by the cosine has a closed form (Ramamoorthi and
+Hanrahan, 2001), and a surface facing `n` receives
+
+    E(n) / π = a + dot(b, n),   a = Σ L dω / 4π,   b = Σ L ω dω / 2π
+
+summing over the probe's cube texels: their light `L`, their direction `ω` and their share of
+the sphere `dω` (smaller towards a face's corners). Divided by π, it's exactly what the
+irradiance map holds, so the shading can use either. One workgroup per probe sums its 1536
+texels in shared memory and writes four texels into the grid image: `a` and the validity, then
+`b` for red, green and blue.
+
+**The grid** fills the model's bounding box with up to 512 probes, at the centres of cells as
+close to cubes as the budget allows (Sponza: 12×5×8, 2.5 m apart). Probes on the box's faces
+would often sit inside the floor or a wall.
+
+**Bouncing**: the first round sees surfaces lit by the sun only (and the sky directly). The
+second sees them lit by the sun and by the first round's probes, so sunlight has bounced twice
+and skylight once by the time a surface reads the probes. More rounds change little: each
+bounce keeps only the surfaces' albedo, about half, of what's left, and spreads it out.
+
+**Shading with them** (`probe_irradiance` in `mesh.glsl`): a point reads the eight probes
+around it and blends them by distance, as trilinear filtering would, with two more weights:
+
+- **Behind the surface**: a probe behind the surface, maybe on the other side of a wall, saw
+  different light. Each probe is weighted by `((1 + cos)/2)²` of the angle between the
+  surface's normal and the direction to the probe (as DDGI does), and the lookup point is
+  moved a quarter of a cell off the surface.
+- **Validity**: a probe inside a wall or a column sees the backs of its faces. If more than
+  about 20% of its view is back faces, it's left out (its weight fades from 10% to 30%).
+
+That's 32 texel reads per pixel, written out rather than filtered by the hardware so the
+weights can be applied. The probes replace the irradiance map's diffuse light; reflections
+still come from the environment map, which can't know the sky is hidden, so they are dimmed
+by how much less light the probes saw than the open environment would give ("specular
+occlusion").
+
+**When they bake**: when a model loads, and again when the sun or the environment changes.
+Baking spreads over frames, 16 probes a frame on high and 4 on medium (each is 6 renders of
+the scene); with Sponza's 480 probes and two rounds that's 60 frames on high. The grid in use
+only switches when the new one is complete, so nothing flickers. While baking, the scene is
+lit as before (the previous grid, or the environment map). The bake draws with its own shadow
+map over the whole box, as the cascades follow the camera and wouldn't cover what a probe
+sees behind it. Point and spot lights aren't baked: they move and switch, and the bake would
+start over each time. The demo scene has no probes: it's out in the open, where the
+environment map is right.
+
+**What it looks like**: in Sponza, the colonnades lose most of the skylight they had, and are
+lit by the light the courtyard bounces into them, warmer, while the courtyard's shade is blue
+from the sky. The scene is darker overall, so auto exposure opens up (Sponza's correction goes
+from about +1.5 EV to about +5) and the sunlit floor looks brighter beside the shade, as in a
+photograph. Compare with I, or `--no-probes`.
+
+**What it can't do**: the grid is coarse. A thin wall between two probes lets light through
+(the "behind the surface" weight helps, a per-probe depth map as in DDGI would fix it), and
+small things (a statue, a character) neither cast indirect shadows nor get them. Light from
+probes is also smooth: L1 can't hold a sharp change of direction, such as light from one narrow
+window.
 
 ## How shadows work
 
@@ -990,11 +1085,11 @@ stay in LDR texels, so it still finds the edges of the small image.
 
 **Presets** (`app.c`) trade other costs too:
 
-| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog steps |
-|--------|--------------|-----------------|---------------|------|-------|------|-----|-----------|
-| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog |
-| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 |
-| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 |
+| Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog steps | Probes baked per frame |
+|--------|--------------|-----------------|---------------|------|-------|------|-----|-----------|------------------------|
+| low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog | no probes |
+| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 | 4 |
+| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 | 16 |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
@@ -1150,7 +1245,10 @@ vertex, and feet that adapt to uneven ground (inverse kinematics).
 
 ## Ideas for next steps
 
-- Light probes for indirect light that SSAO can't see
+- Light probes: a visibility term per probe (the depth it sees in each direction, as in
+  DDGI) would stop light leaking through thin walls; second-order harmonics would keep sharper
+  changes of direction; point and spot lights could be baked too, and probes could be placed
+  where the scene is rather than on a regular grid
 - Fog that varies: denser near the ground (height fog), or a 3D noise that drifts; and a
   froxel grid (fog stored in cells of the view frustum), which transparent surfaces could read
   too

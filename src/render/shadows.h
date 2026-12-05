@@ -118,5 +118,11 @@ void shadow_local_layers(const ShadowMap* sm, LocalShadows* out, uint32_t light_
 void shadow_record(struct Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters);
 /* The same for the local lights' layers. */
 void shadow_record_local(struct Renderer* r, VkCommandBuffer cmd, const LocalShadows* local);
+/* Draws every caster queued this frame into a one-layer depth image of the
+ * same format (`framebuffer`, made with sm->render_pass), seen through
+ * `view_proj`, and leaves it ready for sampling. The light probes' bake
+ * uses it for a shadow map over the whole scene. */
+void shadow_record_view(struct Renderer* r, VkCommandBuffer cmd, VkImage image, VkFramebuffer framebuffer,
+                        uint32_t size, Mat4 view_proj);
 
 #endif

@@ -7,12 +7,20 @@
 // Schlick-Fresnel specular lobe, lit by an optional directional "sun" (with
 // shadows), by any number of point, spot and directional lights (glTF
 // KHR_lights_punctual, no shadows) and by image-based lighting from the
-// environment (with ambient occlusion). Writes linear HDR colour;
-// tonemap.frag maps it for display.
+// environment (with ambient occlusion) or by light probes. Writes linear HDR
+// colour; tonemap.frag maps it for display.
+//
+// probe.frag defines PROBE: it draws what a light probe sees while baking
+// (see probes.h), lit by the sun and the previous round of probes only.
 
 #include "scene.glsl"
 
 #include "surface.glsl"
+
+#ifdef PROBE
+#include "probe_faces.glsl"
+layout(location = 5) flat in uint v_probe_face; // see probe.vert
+#endif
 
 const float PI = 3.14159265359;
 
@@ -164,6 +172,58 @@ vec3 punctual_light(SurfacePoint s, uint i, vec3 world_pos, vec3 ng) {
     return lit * light.color.rgb * (window / d2 * cone * cone) * local_shadow(light, world_pos, ng);
 }
 
+// --- Light probes --------------------------------------------------------------
+
+// Light arriving at `world_pos` on a surface facing `n`, from the probe grid
+// (see probes.h): the same quantity as the irradiance map holds, the
+// cosine-weighted average of the light from every direction. `ng` is the
+// geometric normal.
+//
+// Each probe stores four texels in probe_grid: (a, validity), then per colour
+// channel a vector b, so that a surface facing n gets a + dot(b, n) (see
+// probe_sh.comp). The eight probes around the point are blended, weighted
+// by how close each is (as hardware trilinear filtering would), and also:
+// - by whether the probe is in front of the surface: one behind it, maybe
+//   on the far side of a wall, saw different light;
+// - by its validity: a probe inside a wall or a column saw its inside, so
+//   it is left out.
+vec3 probe_irradiance(vec3 world_pos, vec3 n, vec3 ng) {
+    vec3 cell = scene.probe_cell.xyz;
+    ivec3 dims = ivec3(scene.probe_dims.xyz);
+    int rows = int(scene.probe_dims.w);
+    // Looked up a little off the surface, on its side: points on a floor
+    // then blend the probes above it more than those level with it.
+    vec3 p = world_pos + ng * (0.25 * min(cell.x, min(cell.y, cell.z)));
+    vec3 g = (p - scene.probe_origin.xyz) / cell;
+    ivec3 base = clamp(ivec3(floor(g)), ivec3(0), dims - 2);
+    vec3 f = clamp(g - vec3(base), 0.0, 1.0);
+    vec3 sum = vec3(0.0), sum_any = vec3(0.0);
+    float total = 0.0, total_any = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        ivec3 corner = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        ivec3 c = base + corner;
+        vec3 t = mix(1.0 - f, f, vec3(corner));
+        float w = t.x * t.y * t.z;
+        vec3 to_probe = scene.probe_origin.xyz + vec3(c) * cell - world_pos;
+        float facing = 0.5 * (dot(to_probe, ng) * inversesqrt(max(dot(to_probe, to_probe), 1e-8)) + 1.0);
+        w *= facing * facing + 0.05; // never quite 0: some probe must count
+
+        ivec2 texel = ivec2(c.x * 4, c.y + c.z * rows);
+        vec4 a = texelFetch(probe_grid, texel, 0);
+        vec3 r = texelFetch(probe_grid, texel + ivec2(1, 0), 0).xyz;
+        vec3 gr = texelFetch(probe_grid, texel + ivec2(2, 0), 0).xyz;
+        vec3 b = texelFetch(probe_grid, texel + ivec2(3, 0), 0).xyz;
+        // First-order harmonics can dip below zero opposite a bright spot.
+        vec3 e = max(a.rgb + vec3(dot(r, n), dot(gr, n), dot(b, n)), 0.0);
+        sum += e * (w * a.a);
+        total += w * a.a;
+        sum_any += e * w;
+        total_any += w;
+    }
+    // If every probe around is inside something, they're all there is.
+    return total > 1e-4 ? sum / total : sum_any / total_any;
+}
+
 #ifdef OIT
 // --- Weighted blended OIT -----------------------------------------------------
 
@@ -190,6 +250,14 @@ void write_oit(vec3 color, float alpha) {
 void main() {
     vec4 base = texture(base_color_texture, v_uv) * material.base_color_factor * v_color;
     if (base.a < material.alpha_cutoff) discard;
+#ifdef PROBE
+    // The back of a one-sided surface: the probe is inside something. Alpha 0
+    // tells probe_sh.comp so.
+    if ((v_probe_face & 1u) != 0u && !gl_FrontFacing) {
+        out_color = vec4(0.0);
+        return;
+    }
+#endif
 
     vec3 n = shading_normal();
     // Light the back of double-sided surfaces as if it were the front.
@@ -207,7 +275,12 @@ void main() {
     vec3 diffuse_color = base.rgb * (1.0 - metallic);
     vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
 
-    vec3 v = normalize(scene.camera_position.xyz - v_world_position);
+#ifdef PROBE
+    vec3 eye = faces.eye[(v_probe_face >> 1) / 6u].xyz;
+#else
+    vec3 eye = scene.camera_position.xyz;
+#endif
+    vec3 v = normalize(eye - v_world_position);
     float n_dot_v = clamp(abs(dot(n, v)), 1e-4, 1.0);
     SurfacePoint s = SurfacePoint(n, v, n_dot_v, diffuse_color, f0, alpha2);
 
@@ -219,10 +292,18 @@ void main() {
     float shadow = n_dot_l > 0.0 ? sun_shadow(v_world_position, ng, cascade) : 1.0;
     vec3 color = direct_light(s, l) * scene.sun_color.rgb * shadow;
 
+#ifndef PROBE
     // --- Other lights ------------------------------------------------------
     uint light_count = uint(scene.light_info.x);
     for (uint i = 0u; i < light_count; ++i) color += punctual_light(s, i, v_world_position, ng);
+#endif
 
+    float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, v_uv).r - 1.0);
+#ifdef PROBE
+    // --- Light from the previous round of probes (none in the first) -------
+    // Only diffuse: reflections hardly change what reaches a probe.
+    if (scene.probe_origin.w != 0.0) color += diffuse_color * probe_irradiance(v_world_position, n, ng) * occlusion;
+#else
     // --- Image-based lighting from the environment ------------------------
     // Diffuse: the irradiance map holds, per normal direction, the cosine-
     // weighted average of all incoming light.
@@ -235,12 +316,28 @@ void main() {
     vec3 ambient = diffuse_color * irradiance + prefiltered * (f0 * brdf.x + brdf.y);
     // Occlusion only darkens environment light (the sun has real shadows):
     // the material's baked occlusion map times screen-space ambient occlusion.
-    float occlusion = 1.0 + material.pbr.w * (texture(occlusion_texture, v_uv).r - 1.0);
     // Blended surfaces aren't in the depth prepass the SSAO was computed from.
     if (scene.ao.z != 0.0 && (material.flags & MATERIAL_FLAG_BLEND) == 0u) {
         occlusion *= pow(texelFetch(ao_map, ivec2(gl_FragCoord.xy), 0).r, scene.ao.y);
     }
-    color += ambient * occlusion * scene.environment.x;
+    if (scene.probe_origin.w != 0.0) {
+        // With light probes, they give the diffuse light instead: the sky they
+        // could see, and light bounced off the scene. Their light already
+        // includes the environment's intensity.
+        vec3 probe = probe_irradiance(v_world_position, n, ng);
+        // Reflections still come from the environment map, which can't know
+        // what hides the sky. Where the probes saw less light than the open
+        // environment would give, the sky is probably hidden: dim them as
+        // much ("specular occlusion").
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        float open = dot(irradiance, luma) * scene.environment.x;
+        float specular_occlusion = clamp(dot(probe, luma) / max(open, 1e-6), 0.0, 1.0);
+        vec3 specular = prefiltered * (f0 * brdf.x + brdf.y) * scene.environment.x * specular_occlusion;
+        color += (diffuse_color * probe + specular) * occlusion;
+    } else {
+        color += ambient * occlusion * scene.environment.x;
+    }
+#endif
 
     // --- Emission ----------------------------------------------------------
     color += texture(emissive_texture, v_uv).rgb * material.emissive_factor.rgb;
@@ -253,7 +350,9 @@ void main() {
         color *= vec3(cascade == 0 || cascade == 3 ? 1.0 : 0.4, cascade == 1 || cascade == 3 ? 1.0 : 0.4,
                       cascade == 2 ? 1.0 : 0.4);
     }
-#ifdef OIT
+#if defined(PROBE)
+    out_color = vec4(color, 1.0); // alpha 1: a surface's front (probe_sh.comp)
+#elif defined(OIT)
     write_oit(color, base.a);
 #else
     out_color = vec4(color, base.a);

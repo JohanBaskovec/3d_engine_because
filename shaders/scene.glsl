@@ -21,6 +21,10 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 local_shadow;               // x: 1 / layer size
     vec4 oit;                        // x: 1 / how far the scene reaches from the camera (see mesh.glsl's write_oit)
     vec4 fog;                        // x: density (per unit of distance), y: anisotropy, z: march distance, w: steps (fog.comp)
+    // Light probes (see probes.h and mesh.glsl's probe_irradiance).
+    vec4 probe_origin;               // xyz: the first probe's position; w: 1 = shade with the probes
+    vec4 probe_cell;                 // xyz: spacing between probes
+    vec4 probe_dims;                 // xyz: probes along each axis; w: rows per z slice of probe_grid
 } scene;
 
 // Image-based lighting, baked from the environment (see environment.c).
@@ -31,6 +35,7 @@ layout(set = 0, binding = 4) uniform samplerCube skybox_map;      // the environ
 layout(set = 0, binding = 5) uniform sampler2DArrayShadow shadow_map; // one layer per cascade, depth compare
 layout(set = 0, binding = 6) uniform sampler2D ao_map;               // screen-space ambient occlusion (1 = open)
 layout(set = 0, binding = 8) uniform sampler2DArrayShadow local_shadow_map; // spot and point light shadows, depth compare
+layout(set = 0, binding = 9) uniform sampler2D probe_grid; // light probes: 4 texels per probe (texelFetch only)
 
 // Lights besides the sun (see light.h), visible this frame.
 const uint LIGHT_DIRECTIONAL = 0u, LIGHT_POINT = 1u, LIGHT_SPOT = 2u;

@@ -31,6 +31,7 @@ typedef struct QualityPreset {
     bool fxaa;
     bool oit;   /* order-independent transparency, else blended surfaces are sorted */
     uint32_t fog_steps; /* volumetric fog's steps per ray (see renderer.fog_steps); 0 = no fog */
+    uint32_t probe_batch; /* light probes baked per frame (see probes.h); 0 = no probes */
 } QualityPreset;
 
 const QualityPreset* app_quality_preset(Quality quality);
@@ -64,6 +65,7 @@ typedef struct AppOptions {
     float fog;              /* volumetric fog to start with: about how many times light dims by e over the
                                shadow distance (0 = off; F or a two-finger tap turns it on at 1) */
     float fog_anisotropy;   /* how much the fog scatters forwards, -1..1 */
+    bool no_probes;         /* light the scene from the environment map only, without light probes */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
     bool stats;             /* frame rate and GPU times over the picture */
@@ -144,6 +146,7 @@ typedef struct App {
 
     Quality quality;
     float fog;     /* the amount shown (see AppOptions.fog); 0 = off */
+    bool probes;   /* light probes on (I toggles; the low preset has none) */
 
     double start_time, last_time;
     long frame_count;

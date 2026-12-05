@@ -1,0 +1,110 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Sums what each light probe of the batch saw (its six faces in the atlas)
+// into the four texels it keeps in the grid (see probes.h). One workgroup
+// per probe.
+//
+// What a surface facing n receives there is its irradiance: the light from
+// every direction w, weighted by cos = dot(w, n) where that's positive.
+// Storing it for every n would take a whole cube map per probe. Instead the
+// light is approximated by first-order spherical harmonics: a constant plus
+// a term that varies like a cosine around one direction,
+//
+//   L(w) ~ c0 * Y0 + dot(c1, w) * Y1,   Y0 = 0.282095, Y1 = 0.488603,
+//
+// with c0 and c1 found by summing L times each basis function over the
+// sphere. Weighting by the cosine lobe has a closed form for these
+// (Ramamoorthi and Hanrahan, 2001): divided by pi, to match the irradiance
+// map, a surface facing n receives
+//
+//   a + dot(b, n)   with   a = (1 / 4pi) * sum(L dw),   b = (1 / 2pi) * sum(L w dw)
+//
+// per colour channel: an average, and a pull towards where the light comes
+// from. (Uniform light L = 1 gives a = 1, b = 0: the surface gets it all.)
+
+#include "scene.glsl"
+#include "probe_faces.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 1, binding = 0) uniform sampler2D atlas; // a row of six faces per probe
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D grid;
+
+// Per thread, then summed: (L, back-facing), (L.r * w, solid angle), L.g * w, L.b * w.
+shared vec4 s_sum[4][64];
+
+void main() {
+    uint probe = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationIndex;
+    const uint texels_per_face = PROBE_FACE_SIZE * PROBE_FACE_SIZE;
+
+    vec3 l0 = vec3(0.0), lr = vec3(0.0), lg = vec3(0.0), lb = vec3(0.0);
+    float back = 0.0, total = 0.0;
+    for (uint k = t; k < 6u * texels_per_face; k += 64u) {
+        uint face = k / texels_per_face;
+        uint x = k % PROBE_FACE_SIZE;
+        uint y = (k / PROBE_FACE_SIZE) % PROBE_FACE_SIZE;
+        // The texel's direction, through its centre (see probe_faces.glsl).
+        vec2 ndc = (vec2(x, y) + 0.5) / float(PROBE_FACE_SIZE) * 2.0 - 1.0;
+        vec3 dir = faces.face_forward[face].xyz + faces.face_right[face].xyz * ndc.x - faces.face_up[face].xyz * ndc.y;
+        // A cube texel's share of the sphere: its area at distance |dir|,
+        // turned to face the probe. Texels near a face's corners count less.
+        float len2 = dot(dir, dir);
+        float dw = 1.0 / (len2 * sqrt(len2));
+        dir *= inversesqrt(len2);
+
+        vec4 texel = texelFetch(atlas, ivec2(face * PROBE_FACE_SIZE + x, probe * PROBE_FACE_SIZE + y), 0);
+        vec3 light;
+        if (texel.a > 1.5) {
+            // Nothing drawn here: the probe sees the sky (but not the sun's
+            // disk: direct sunlight is the sun's shadows' business).
+            light = textureLod(skybox_map, dir, 0.0).rgb * scene.environment.x;
+        } else {
+            light = texel.rgb;
+            if (texel.a < 0.5) back += dw; // the back of a one-sided surface
+        }
+        l0 += light * dw;
+        lr += light.r * dir * dw;
+        lg += light.g * dir * dw;
+        lb += light.b * dir * dw;
+        total += dw;
+    }
+
+    // Sum over the workgroup: halve the active threads each step.
+    s_sum[0][t] = vec4(l0, back);
+    s_sum[1][t] = vec4(lr, total);
+    s_sum[2][t] = vec4(lg, 0.0);
+    s_sum[3][t] = vec4(lb, 0.0);
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1) {
+        if (t < stride) {
+            s_sum[0][t] += s_sum[0][t + stride];
+            s_sum[1][t] += s_sum[1][t + stride];
+            s_sum[2][t] += s_sum[2][t + stride];
+            s_sum[3][t] += s_sum[3][t + stride];
+        }
+        barrier();
+    }
+    if (t != 0u) return;
+
+    // The texel weights sum to `total` over the sphere, which is 4pi: so
+    // sum(L dw) / 4pi = sum(L weight) / total.
+    total = s_sum[1][0].w;
+    vec3 a = s_sum[0][0].rgb / total;
+    vec3 br = 2.0 * s_sum[1][0].xyz / total;
+    vec3 bg = 2.0 * s_sum[2][0].xyz / total;
+    vec3 bb = 2.0 * s_sum[3][0].xyz / total;
+    // Seeing many back faces means being inside a wall or a column: such a
+    // probe is left out when shading (see mesh.glsl's probe_irradiance).
+    float validity = 1.0 - smoothstep(0.1, 0.3, s_sum[0][0].a / total);
+
+    uint index = uint(faces.eye[probe].w);
+    uvec3 dims = uvec3(scene.probe_dims.xyz);
+    uint gx = index % dims.x, gy = (index / dims.x) % dims.y, gz = index / (dims.x * dims.y);
+    ivec2 texel = ivec2(gx * 4u, gy + gz * uint(scene.probe_dims.w));
+    imageStore(grid, texel, vec4(a, validity));
+    imageStore(grid, texel + ivec2(1, 0), vec4(br, 0.0));
+    imageStore(grid, texel + ivec2(2, 0), vec4(bg, 0.0));
+    imageStore(grid, texel + ivec2(3, 0), vec4(bb, 0.0));
+}

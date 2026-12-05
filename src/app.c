@@ -37,10 +37,11 @@ AppOptions app_default_options(void) {
  * none of the screen-space extras, light shadows or OIT's extra targets.
  * High is everything at full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0},
-    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2},
+    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0, 0},
+    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2,
+                        PROBE_DEFAULT_BATCH / 4},
     [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true,
-                      FOG_DEFAULT_STEPS},
+                      FOG_DEFAULT_STEPS, PROBE_DEFAULT_BATCH},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -66,6 +67,7 @@ static void apply_quality(App* app, Quality quality) {
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
     renderer->use_oit = preset->oit && !app->opts.no_oit;
     renderer->fog_steps = preset->fog_steps;
+    renderer->probes.batch = app->probes ? preset->probe_batch : 0;
 }
 
 static float bounds_radius(Vec3 lo, Vec3 hi) {
@@ -306,6 +308,10 @@ static void scene_load(App* app, uint32_t index, bool first) {
         model_pose_free(&first_frame);
     }
     float radius = bounds_radius(bounds_min, bounds_max);
+    /* Light probes fill the model's box (the demo scene is out in the open,
+     * where the environment map is right). */
+    if (app->has_model) probes_set_volume(&renderer->probes, bounds_min, bounds_max);
+    else probes_clear_volume(&renderer->probes);
     app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
     if (app->has_model) frame_model(&app->camera, bounds_min, bounds_max);
 
@@ -425,6 +431,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
 
     renderer->show_cascades = opts->show_cascades;
     renderer->show_ao = opts->show_ao;
+    app->probes = !opts->no_probes;
     apply_quality(app, opts->quality);
     app->fog = opts->fog;
     if (opts->env_path) {
@@ -485,6 +492,14 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     else append(text, sizeof(text), "lights off");
     if (app->fog > 0.0f && renderer->fog_steps > 0) append(text, sizeof(text), ", fog %u steps", renderer->fog_steps);
     else if (app->fog > 0.0f) append(text, sizeof(text), ", no fog on %s", app_quality_preset(app->quality)->name);
+    if (renderer->probes.has_volume && renderer->probes.batch > 0) {
+        if (renderer->probes.baking) {
+            append(text, sizeof(text), ", baking probes %u/%u", renderer->probes.bounce * renderer->probes.count +
+                   renderer->probes.next_probe, PROBE_BOUNCES * renderer->probes.count);
+        } else {
+            append(text, sizeof(text), ", %u probes", renderer->probes.count);
+        }
+    }
     append(text, sizeof(text), "\n");
     append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
            renderer->stats_lights);
@@ -593,6 +608,11 @@ bool app_frame(App* app, const Controls* controls) {
     if (controls->toggle_fog) {
         app->fog = app->fog > 0.0f ? 0.0f : app->opts.fog > 0.0f ? app->opts.fog : 1.0f;
         LOG_INFO("Fog: %s", app->fog > 0.0f ? "on" : "off");
+    }
+    if (controls->toggle_probes) {
+        app->probes = !app->probes;
+        renderer->probes.batch = app->probes ? app_quality_preset(app->quality)->probe_batch : 0;
+        LOG_INFO("Light probes: %s", app->probes ? "on" : "off");
     }
     if (app->posed && controls->next_animation && model->animation_count > 0) {
         /* Cross-fade from the current motion (which keeps playing

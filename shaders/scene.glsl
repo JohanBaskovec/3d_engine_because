@@ -38,7 +38,7 @@ layout(set = 0, binding = 4) uniform samplerCube skybox_map;      // the environ
 layout(set = 0, binding = 5) uniform sampler2DArrayShadow shadow_map; // one layer per cascade, depth compare
 layout(set = 0, binding = 6) uniform sampler2D ao_map;               // screen-space ambient occlusion (1 = open)
 layout(set = 0, binding = 8) uniform sampler2DArrayShadow local_shadow_map; // spot and point light shadows, depth compare
-layout(set = 0, binding = 9) uniform sampler2D probe_grid; // light probes: 4 texels per probe (texelFetch only)
+layout(set = 0, binding = 9) uniform sampler2D probe_grid; // light probes: irradiance texels, then visibility (probe_grid.glsl), bilinear
 layout(set = 0, binding = 10) uniform sampler2D transmission_map; // the picture behind transmissive surfaces, with mips
 
 // Lights besides the sun (see light.h), visible this frame.

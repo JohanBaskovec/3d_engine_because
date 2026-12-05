@@ -394,7 +394,9 @@ static void write_probe_descriptors(Renderer* r) {
         vkUpdateDescriptorSets(r->ctx.device, 1, &write, 0, NULL);
         r->frames[f].scene_grid_view = r->frames[f].probe_grid_view = p->grids[0].view;
     }
-    write_scene_image(r, SCENE_PROBE_BINDING, r->nearest_sampler, p->grids[0].view, VK_IMAGE_LAYOUT_GENERAL, true);
+    /* Bilinear: the visibility maps are filtered (the irradiance texels are
+     * read with texelFetch, which ignores the sampler). */
+    write_scene_image(r, SCENE_PROBE_BINDING, r->environment_sampler, p->grids[0].view, VK_IMAGE_LAYOUT_GENERAL, true);
 }
 
 static VkFormat choose_depth_format(GpuContext* ctx) {
@@ -1072,8 +1074,8 @@ static void bind_probe_grids(Renderer* r, FrameData* f) {
     VkImageView shown = p->grids[p->shown >= 0 ? p->shown : 0].view;
     VkImageView read = p->grids[p->reading >= 0 ? p->reading : 0].view;
     VkDescriptorImageInfo infos[2] = {
-        {.sampler = r->nearest_sampler, .imageView = shown, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
-        {.sampler = r->nearest_sampler, .imageView = read, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.sampler = r->environment_sampler, .imageView = shown, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+        {.sampler = r->environment_sampler, .imageView = read, .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
     };
     VkDescriptorSet sets[2] = {f->scene_set, f->probe_set};
     VkImageView* bound[2] = {&f->scene_grid_view, &f->probe_grid_view};

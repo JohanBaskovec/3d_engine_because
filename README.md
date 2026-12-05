@@ -74,8 +74,8 @@ Current state:
   back to front)
 - Indirect light from light probes, baked on the GPU: a grid of probes records the sky each
   point can see and the sunlight the scene bounces, so covered places get less skylight and
-  the undersides of things get bounced light (on medium and high; I or `--no-probes` to
-  compare)
+  the undersides of things get bounced light, and each probe knows how far it can see, so
+  light doesn't leak through walls (on medium and high; I or `--no-probes` to compare)
 - Volumetric fog: the air scatters light from the sun, the lights and the sky towards the
   camera, and the shadow maps leave the air behind objects dark, which draws light shafts
   (`--fog`, or F, or a two-finger tap on a phone)
@@ -508,8 +508,9 @@ blended primitives go through weighted blended order-independent transparency in
       light's map, or a point light's cube face) (`shadows.c`).
    1b. **Light probes** (only while they bake, a few frames after a model loads or the sun
       moves): a batch of probes, each drawn six times into small tiles of an atlas, then a
-      compute dispatch sums each into the probe grid (`probes.c`). The first batch of a bake
-      also draws its own shadow map over the whole scene.
+      compute dispatch sums each into the probe grid, with a map of how far it can see
+      (`probes.c`). The first batch of a bake also draws its own shadow map over the whole
+      scene.
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`), and with TAA or SSR motion vectors and what SSR
       needs too: each surface's reflectance, roughness and environment reflection
@@ -729,7 +730,8 @@ Known approximations: generated tangents aren't exactly MikkTSpace, and only `TE
 used: textures laid out on another set are left out. Only the sun and the few lights that get shadow maps are blocked, and screen-space AO only sees what's on screen within its
 radius. Without light probes, Sponza's colonnades get as much skylight as the open courtyard:
 the light that really reaches them comes through openings several metres away, which only the
-probes see. They see it a cell at a time, though, so small or thin things still leak.
+probes see. They see it a cell at a time, though, so small things (a statue, a character)
+neither cast indirect shadows nor get them.
 
 ## How transparency works
 
@@ -998,6 +1000,18 @@ irradiance map holds, so the shading can use either. One workgroup per probe sum
 texels in shared memory and writes four texels into the grid image: `a` and the validity, then
 `b` for red, green and blue.
 
+**What each probe can see**: the bake also writes each fragment's distance from the probe into
+the atlas's alpha (in units of the grid's spacing; negative for the back of a one-sided
+surface, and the clear value, 10⁴, for the sky). The same dispatch turns that into a small
+distance map per probe, as DDGI does (Majercik et al., 2019): 16×16 texels covering the whole
+sphere through the *octahedral mapping* (fold the sphere onto an octahedron, |x| + |y| + |z| = 1,
+and unfold its lower half over the corners of the square). Each texel keeps the mean distance
+to the nearest surface over its small cone of directions (3×3 lookups into the cube faces) and
+the mean of its square, capped at 4 cells. A one-texel border copies the opposite side of the
+edge it touches (an edge of the octahedral square meets itself mirrored), so bilinear filtering
+wraps across the edges. These 18×18 blocks sit under the irradiance texels, in the same grid
+image (288×832 RGBA16F, 1.8 MiB, three of them).
+
 **The grid** fills the model's bounding box with up to 512 probes, at the centres of cells as
 close to cubes as the budget allows (Sponza: 12×5×8, 2.5 m apart). Probes on the box's faces
 would often sit inside the floor or a wall.
@@ -1007,8 +1021,8 @@ second sees them lit by the sun and by the first round's probes, so sunlight has
 and skylight once by the time a surface reads the probes. More rounds change little: each
 bounce keeps only the surfaces' albedo, about half, of what's left, and spreads it out.
 
-**Shading with them** (`probe_irradiance` in `mesh.glsl`): a point reads the eight probes
-around it and blends them by distance, as trilinear filtering would, with two more weights:
+**Shading with them** (`probe_irradiance` in `probe_grid.glsl`): a point reads the eight probes
+around it and blends them by distance, as trilinear filtering would, with three more weights:
 
 - **Behind the surface**: a probe behind the surface, maybe on the other side of a wall, saw
   different light. Each probe is weighted by `((1 + cos)/2)²` of the angle between the
@@ -1016,9 +1030,18 @@ around it and blends them by distance, as trilinear filtering would, with two mo
   moved a quarter of a cell off the surface.
 - **Validity**: a probe inside a wall or a column sees the backs of its faces. If more than
   about 20% of its view is back faces, it's left out (its weight fades from 10% to 30%).
+- **Visibility**: the probe's distance map, read (bilinearly) in the direction of the point,
+  gives the mean distance `m₁` it saw that way and the mean square `m₂`. A point nearer than
+  `m₁` is in view. One further away is probably behind something, and Chebyshev's inequality
+  bounds how likely it is to be in view all the same by `σ² / (σ² + (r − m₁)²)`, with the
+  variance `σ² = m₂ − m₁²`, as in variance shadow maps: steep behind a flat wall (small
+  variance), gentle at a column's silhouette, where the cone saw both near and far. Cubed,
+  and with a small floor on the variance, as 16-bit moments are coarse. This is what stops a
+  probe on the far side of a thin wall from lighting it: such a probe can be close enough to the
+  wall to get a fair "behind the surface" weight, yet it sees the wall nearer than the point.
 
 That's 32 texel reads per pixel, written out rather than filtered by the hardware so the
-weights can be applied. The probes replace the irradiance map's diffuse light; reflections
+weights can be applied, plus a filtered read of each probe's distance map. The probes replace the irradiance map's diffuse light; reflections
 still come from the environment map, which can't know the sky is hidden, so they are dimmed
 by how much less light the probes saw than the open environment would give ("specular
 occlusion").
@@ -1039,9 +1062,12 @@ from the sky. The scene is darker overall, so auto exposure opens up (Sponza's c
 from about +1.5 EV to about +5) and the sunlit floor looks brighter beside the shade, as in a
 photograph. Compare with I, or `--no-probes`.
 
-**What it can't do**: the grid is coarse. A thin wall between two probes lets light through
-(the "behind the surface" weight helps, a per-probe depth map as in DDGI would fix it), and
-small things (a statue, a character) neither cast indirect shadows nor get them. Light from
+**What it can't do**: the grid is coarse. Small things (a statue, a character) neither cast
+indirect shadows nor get them. Visibility is only as sharp as a distance map texel (about 22°):
+where a wall ends close to a probe, a little light can still get round its edge. To see what it
+does, the leak test is a closed room (a thin wall, a roof, no door) beside a sunlit yard: without
+visibility its wall glows with the yard's light (mean 5.9 out of 255), with it the room is black
+(0.005). Light from
 probes is also smooth: L1 can't hold a sharp change of direction, such as light from one narrow
 window.
 
@@ -1908,8 +1934,7 @@ vertex.
 
 ## Ideas for next steps
 
-- Light probes: a visibility term per probe (the depth it sees in each direction, as in
-  DDGI) would stop light leaking through thin walls; second-order harmonics would keep sharper
+- Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed
   where the scene is rather than on a regular grid
 - Fog that varies: denser near the ground (height fog), or a 3D noise that drifts; and a

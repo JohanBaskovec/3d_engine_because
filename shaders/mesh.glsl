@@ -312,10 +312,13 @@ void main() {
     vec4 base = material_texture(base_color_texture, SLOT_BASE_COLOR) * material.base_color_factor * v_color;
     if (base.a < material.alpha_cutoff) discard;
 #ifdef PROBE
-    // The back of a one-sided surface: the probe is inside something. Alpha 0
-    // tells probe_sh.comp so.
+    // Alpha keeps the distance from the probe, in units of the grid's spacing,
+    // for the visibility test (probe_sh.comp): positive for a front face,
+    // -1 - it for the back of a one-sided surface, which means the probe is
+    // inside something.
+    float probe_distance = distance(v_world_position, faces.eye[(v_probe_face >> 1) / 6u].xyz) / probe_distance_unit();
     if ((v_probe_face & 1u) != 0u && !gl_FrontFacing) {
-        out_color = vec4(0.0);
+        out_color = vec4(0.0, 0.0, 0.0, -1.0 - min(probe_distance, 100.0));
         return;
     }
 #endif
@@ -489,7 +492,7 @@ void main() {
                       cascade == 2 ? 1.0 : 0.4);
     }
 #if defined(PROBE)
-    out_color = vec4(color, 1.0); // alpha 1: a surface's front (probe_sh.comp)
+    out_color = vec4(color, min(probe_distance, 100.0)); // a surface's front (see above)
 #elif defined(OIT)
     write_oit(color, base.a);
 #elif defined(TRANSMISSION)

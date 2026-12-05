@@ -27,7 +27,9 @@ struct Renderer;
  * numbers per colour channel (first-order spherical harmonics, "L1 SH"): an
  * average and a direction in which the light is stronger. That's enough to
  * work out the light a surface facing any direction receives there (its
- * irradiance), which is all diffuse lighting needs.
+ * irradiance), which is all diffuse lighting needs. It also keeps how far
+ * the probe can see in each direction, so that shading can leave out the
+ * probes a wall hides from it.
  *
  * Shading a surface then reads the eight probes around it and blends them
  * (see mesh.glsl's probe_irradiance), instead of reading the environment's
@@ -47,6 +49,14 @@ struct Renderer;
 #define PROBE_COUNT_MAX 512     /* probes in the grid, at most */
 #define PROBE_BOUNCES 2         /* rounds of baking */
 #define PROBE_TEXELS 4          /* texels per probe in the grid image */
+/* What each probe can see, below the irradiance texels of the grid image:
+ * per probe, the distance to the nearest surface in each direction of an
+ * octahedral map, PROBE_VIS_SIZE texels square plus a one-texel border
+ * (see probe_grid.glsl, which repeats these). */
+#define PROBE_VIS_SIZE 16
+#define PROBE_VIS_BLOCK (PROBE_VIS_SIZE + 2)
+#define PROBE_VIS_PER_ROW 16
+#define PROBE_VIS_TOP (PROBE_GRID_MAX * PROBE_GRID_MAX)
 #define PROBE_SHADOW_SIZE 2048  /* the bake's own sun shadow map */
 #define PROBE_DEFAULT_BATCH 16  /* probes per frame on the high preset */
 #define PROBE_ATLAS_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
@@ -91,7 +101,7 @@ typedef struct LightProbes {
     uint32_t environment_version;
     uint32_t bake_frames;
 
-    GpuImage grids[PROBE_GRID_IMAGES]; /* (PROBE_TEXELS * GRID_MAX) x (GRID_MAX * GRID_MAX), GENERAL */
+    GpuImage grids[PROBE_GRID_IMAGES]; /* irradiance, then visibility (see probes_create), GENERAL */
     bool grids_ready;                  /* moved to GENERAL */
     GpuImage atlas, atlas_depth;       /* 6 faces wide, PROBE_BATCH_MAX probes tall */
     VkRenderPass pass;

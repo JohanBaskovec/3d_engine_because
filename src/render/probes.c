@@ -97,9 +97,15 @@ void probes_create(GpuContext* ctx, VkFormat depth_format, VkFormat shadow_forma
     out->nearest_sampler = nearest_sampler;
 
     /* The grid images are allocated once, at the largest grid: four texels
-     * per probe in a row, rows for y, and z stacked below (see texel_of in
-     * mesh.glsl). 64 x 256 texels, 128 KiB each. */
-    VkExtent2D grid_extent = {PROBE_TEXELS * PROBE_GRID_MAX, PROBE_GRID_MAX * PROBE_GRID_MAX};
+     * per probe in a row, rows for y, and z stacked below (see
+     * probe_irradiance in probe_grid.glsl). Under those, from row
+     * PROBE_VIS_TOP, each probe's visibility block, PROBE_VIS_PER_ROW to a
+     * row. 288 x 832 texels, 1.8 MiB each. */
+    _Static_assert(PROBE_COUNT_MAX % PROBE_VIS_PER_ROW == 0, "whole rows of visibility blocks");
+    uint32_t grid_width = PROBE_TEXELS * PROBE_GRID_MAX;
+    if (grid_width < PROBE_VIS_BLOCK * PROBE_VIS_PER_ROW) grid_width = PROBE_VIS_BLOCK * PROBE_VIS_PER_ROW;
+    VkExtent2D grid_extent = {grid_width,
+                              PROBE_VIS_TOP + PROBE_VIS_BLOCK * (PROBE_COUNT_MAX / PROBE_VIS_PER_ROW)};
     for (uint32_t i = 0; i < PROBE_GRID_IMAGES; ++i) {
         gpu_image_create(ctx, grid_extent, 1, PROBE_GRID_FORMAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, &out->grids[i]);
@@ -437,8 +443,9 @@ void probes_record(Renderer* r, LightProbes* p, VkCommandBuffer cmd, uint32_t fr
                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-    /* Alpha 2 marks texels nothing was drawn on: the sky (probe_sh.comp). */
-    VkClearValue clears[2] = {{.color = {{0.0f, 0.0f, 0.0f, 2.0f}}}, {.depthStencil = {1.0f, 0}}};
+    /* Alpha 1e4 marks texels nothing was drawn on: the sky, far away
+     * (probe_sh.comp). Drawn texels hold their distance there. */
+    VkClearValue clears[2] = {{.color = {{0.0f, 0.0f, 0.0f, 1e4f}}}, {.depthStencil = {1.0f, 0}}};
     render_pass_begin(cmd, p->pass, p->framebuffer, p->atlas.extent, clears, 2);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->bake_pipeline.layout, 0, 1, &bake_set, 0, NULL);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->bake_pipeline.layout, 2, 1, &p->faces_sets[frame],

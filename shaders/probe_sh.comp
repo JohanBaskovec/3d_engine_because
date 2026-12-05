@@ -22,9 +22,15 @@
 //
 // per colour channel: an average, and a pull towards where the light comes
 // from. (Uniform light L = 1 gives a = 1, b = 0: the surface gets it all.)
+//
+// It also keeps what the probe can see, for the shading's visibility test
+// (see probe_grid.glsl): per direction of an octahedral map, the mean
+// distance to the nearest surface and its square. The faces' alpha holds the
+// distance (see mesh.glsl's PROBE output).
 
 #include "scene.glsl"
 #include "probe_faces.glsl"
+#include "probe_grid.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -33,6 +39,66 @@ layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D grid;
 
 // Per thread, then summed: (L, back-facing), (L.r * w, solid angle), L.g * w, L.b * w.
 shared vec4 s_sum[4][64];
+// The visibility texels: the mean distance and its square.
+shared vec2 s_moments[PROBE_VIS_SIZE * PROBE_VIS_SIZE];
+
+// Distances are kept in units of the grid's spacing (probe_distance_unit)
+// and capped: the shading only asks about points within a cell or so of a
+// probe, and the cap keeps the squares precise in 16 bits. The sky is as
+// far as the cap.
+const float MAX_DISTANCE = 4.0;
+
+// What a texel of the atlas says about distance: its alpha is the distance
+// to a front face, -1 - the distance to a back face, or (cleared) 1e4 for
+// the sky.
+float atlas_distance(float a) {
+    return min(a > 1000.0 ? MAX_DISTANCE : a < -0.5 ? -1.0 - a : a, MAX_DISTANCE);
+}
+
+// The mean distance (and its square) the probe sees over the small cone of
+// visibility texel (x, y): 3 x 3 directions through it (a face texel is
+// about the size of a visibility texel), each read from the cube face it
+// points at.
+vec2 visibility_moments(uint probe, uvec2 xy) {
+    vec2 sum = vec2(0.0);
+    for (uint k = 0u; k < 9u; ++k) {
+        vec2 sub = (vec2(k % 3u, k / 3u) + 0.5) / 3.0;
+        vec3 dir = octahedral_decode((vec2(xy) + sub) / float(PROBE_VIS_SIZE) * 2.0 - 1.0);
+        // The face it points through is the one it is most aligned with.
+        uint face = 0u;
+        float along = -2.0;
+        for (uint f = 0u; f < 6u; ++f) {
+            float d = dot(dir, faces.face_forward[f].xyz);
+            if (d > along) {
+                along = d;
+                face = f;
+            }
+        }
+        // Back from a direction to the face's texel (inverting the
+        // direction-of-a-texel formula in main).
+        vec2 ndc = vec2(dot(dir, faces.face_right[face].xyz), -dot(dir, faces.face_up[face].xyz)) / along;
+        ivec2 xy_face = clamp(ivec2((ndc * 0.5 + 0.5) * float(PROBE_FACE_SIZE)), ivec2(0), ivec2(PROBE_FACE_SIZE - 1u));
+        float a = texelFetch(atlas, ivec2(face * PROBE_FACE_SIZE + uint(xy_face.x), probe * PROBE_FACE_SIZE + uint(xy_face.y)), 0).a;
+        float d = atlas_distance(a);
+        sum += vec2(d, d * d);
+    }
+    return sum / 9.0;
+}
+
+// Which inside texel a border texel of a visibility block copies, so that
+// bilinear filtering across the border gives what it would across the edge
+// of the octahedron: an edge of the square meets itself mirrored, and the
+// four corners all meet at the same direction. `b` is in -1..N, N =
+// PROBE_VIS_SIZE.
+uvec2 border_source(ivec2 b) {
+    const int n = PROBE_VIS_SIZE;
+    ivec2 m = n - 1 - b; // mirrored
+    if ((b.x < 0 || b.x >= n) && (b.y < 0 || b.y >= n)) return uvec2(clamp(m, 0, n - 1)); // the opposite corner
+    if (b.y < 0) return uvec2(m.x, 0);
+    if (b.y >= n) return uvec2(m.x, n - 1);
+    if (b.x < 0) return uvec2(0, m.y);
+    return uvec2(n - 1, m.y);
+}
 
 void main() {
     uint probe = gl_WorkGroupID.x;
@@ -56,13 +122,13 @@ void main() {
 
         vec4 texel = texelFetch(atlas, ivec2(face * PROBE_FACE_SIZE + x, probe * PROBE_FACE_SIZE + y), 0);
         vec3 light;
-        if (texel.a > 1.5) {
+        if (texel.a > 1000.0) {
             // Nothing drawn here: the probe sees the sky (but not the sun's
             // disk: direct sunlight is the sun's shadows' business).
             light = textureLod(skybox_map, dir, 0.0).rgb * scene.environment.x;
         } else {
             light = texel.rgb;
-            if (texel.a < 0.5) back += dw; // the back of a one-sided surface
+            if (texel.a < -0.5) back += dw; // the back of a one-sided surface
         }
         l0 += light * dw;
         lr += light.r * dir * dw;
@@ -86,6 +152,26 @@ void main() {
         }
         barrier();
     }
+
+    uint index = uint(faces.eye[probe].w);
+    ivec2 block = probe_vis_block(int(index));
+    // Visibility: the inside texels, shared out between the threads, then
+    // the border, which copies them.
+    const uint inside_texels = uint(PROBE_VIS_SIZE * PROBE_VIS_SIZE);
+    for (uint k = t; k < inside_texels; k += 64u) {
+        uvec2 inside = uvec2(k % uint(PROBE_VIS_SIZE), k / uint(PROBE_VIS_SIZE));
+        s_moments[k] = visibility_moments(probe, inside);
+        imageStore(grid, block + 1 + ivec2(inside), vec4(s_moments[k], 0.0, 0.0));
+    }
+    barrier();
+    const uint block_texels = uint(PROBE_VIS_BLOCK * PROBE_VIS_BLOCK);
+    for (uint k = t; k < block_texels; k += 64u) {
+        ivec2 b = ivec2(k % uint(PROBE_VIS_BLOCK), k / uint(PROBE_VIS_BLOCK)) - 1;
+        if (all(greaterThanEqual(b, ivec2(0))) && all(lessThan(b, ivec2(PROBE_VIS_SIZE)))) continue;
+        uvec2 src = border_source(b);
+        imageStore(grid, block + 1 + b, vec4(s_moments[src.x + src.y * uint(PROBE_VIS_SIZE)], 0.0, 0.0));
+    }
+
     if (t != 0u) return;
 
     // The texel weights sum to `total` over the sphere, which is 4pi: so
@@ -99,7 +185,6 @@ void main() {
     // probe is left out when shading (see mesh.glsl's probe_irradiance).
     float validity = 1.0 - smoothstep(0.1, 0.3, s_sum[0][0].a / total);
 
-    uint index = uint(faces.eye[probe].w);
     uvec3 dims = uvec3(scene.probe_dims.xyz);
     uint gx = index % dims.x, gy = (index / dims.x) % dims.y, gz = index / (dims.x * dims.y);
     ivec2 texel = ivec2(gx * 4u, gy + gz * uint(scene.probe_dims.w));

@@ -160,6 +160,10 @@ works, slowly: the demo runs at about 8 fps.
   shadow map): a new set 0 binding goes in both (`write_scene_image`), and the pool counts
   both. The bake draws with `probe.frag` = `mesh.glsl` with `PROBE` defined: shading changes
   that read screen-space or per-frame data (SSAO, the lights) must stay out of that path.
+  The bake's alpha is the fragment's distance from the probe (sky and back faces are coded in
+  it, see `probe_sh.comp`), which feeds each probe's distance map for the visibility weight:
+  test leaks with a closed room (thin wall, roof, no door) beside a sunlit yard, which must
+  come out black; the `PROBE_VIS_*` layout exists in both `probes.h` and `probe_grid.glsl`.
 - **Transmission** (`transmission.c`): transmissive materials (`Material.transmissive`) stay
   out of the prepass, shadows, probes and OIT (`material_is_solid`), and are drawn after the
   lighting pass over a copy of its picture, only when one is in view. Pixel checks of scenes

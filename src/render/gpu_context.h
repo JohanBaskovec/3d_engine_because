@@ -43,10 +43,13 @@ typedef struct GpuContext {
     /* Material textures (see texture_compress.h): the compressed format family
      * in use (a TextureCompression; NONE keeps them RGBA8), the encoder
      * (NULL until needed), and what the textures made so far take, against
-     * what they would as RGBA8. */
+     * what they would as RGBA8. Also the time spent so far decoding their
+     * images (PNG, JPEG) on the CPU, and making them on the GPU (upload, mip
+     * chain, compression), for the loader's log. */
     uint32_t texture_compression;
     struct TextureEncoder* texture_encoder;
     uint64_t texture_bytes, texture_bytes_rgba8;
+    double texture_decode_seconds, texture_create_seconds;
     /* The marker file kept while compressed textures are unproven on this
      * device ("" = none), its contents, and how many more frames must finish
      * before it goes (0 = it isn't there). See texture_compression_guard_open. */

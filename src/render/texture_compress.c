@@ -7,6 +7,7 @@
 #include "core/array.h"
 #include "core/file.h"
 #include "core/log.h"
+#include "platform/window.h"
 #include "render/gpu_resources.h"
 #include "render/pipeline.h"
 
@@ -304,15 +305,20 @@ bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t wid
                             Texture* out) {
     bool srgb = use == TEXTURE_USE_COLOR;
     TextureCompression c = (TextureCompression)ctx->texture_compression;
+    double start = window_time();
     ctx->texture_bytes_rgba8 += rgba8_bytes(width, height);
+    bool compressed = false;
     if (c != TEXTURE_COMPRESSION_NONE) {
         TextureBlockFormat format = choose_format(c, use, use != TEXTURE_USE_NORMAL && has_alpha(pixels, width * height));
         if (format_usable(ctx, block_vk_format(format, srgb))) {
             encode(ctx, pixels, width, height, format, srgb, out);
-            return true;
+            compressed = true;
         }
     }
-    texture_create_rgba8(ctx, pixels, width, height, srgb, out);
-    ctx->texture_bytes += out->image.mip_levels > 1 ? rgba8_bytes(width, height) : (uint64_t)width * height * 4;
-    return false;
+    if (!compressed) {
+        texture_create_rgba8(ctx, pixels, width, height, srgb, out);
+        ctx->texture_bytes += out->image.mip_levels > 1 ? rgba8_bytes(width, height) : (uint64_t)width * height * 4;
+    }
+    ctx->texture_create_seconds += window_time() - start;
+    return compressed;
 }

@@ -6,6 +6,7 @@
 #include "core/file.h"
 #include "core/log.h"
 #include "math/vmath.h"
+#include "platform/window.h"
 #include "render/texture_compress.h"
 #include "stb/stb_image.h"
 
@@ -109,7 +110,9 @@ void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, u
 
 bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, TextureUse use, Texture* out) {
     int w = 0, h = 0, channels = 0;
+    double start = window_time();
     stbi_uc* pixels = stbi_load_from_memory(data, (int)size, &w, &h, &channels, STBI_rgb_alpha);
+    ctx->texture_decode_seconds += window_time() - start;
     if (!pixels) {
         LOG_WARN("Could not decode image: %s", stbi_failure_reason());
         return false;

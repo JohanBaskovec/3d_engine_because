@@ -583,8 +583,10 @@ static void scene_unload(App* app) {
 }
 
 void app_show_model(App* app, uint32_t index) {
+    double start = window_time();
     scene_unload(app);
     scene_load(app, index, false);
+    LOG_INFO("Model switch: %.2f s", window_time() - start);
     /* The load took a while: don't count it as one long frame. */
     app->last_time = window_time();
 }

@@ -73,6 +73,16 @@ typedef struct PipelineDesc {
 /* Viewport and scissor are dynamic state, set while recording, so pipelines
  * survive window resizes. Front faces are counter-clockwise on screen. */
 void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out);
+/* The same, made on a worker thread (see pipeline.c) while the frames go
+ * on: the layout is there at once, the handles only once pipeline_poll has
+ * found it built (`handle` stays VK_NULL_HANDLE until then; draw with
+ * something else meanwhile). For pipelines whose first use can wait. */
+void pipeline_create_async(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out);
+/* Hands the pipelines the worker has finished to their Pipelines. Called once
+ * a frame, before recording; returns how many. */
+uint32_t pipeline_poll(GpuContext* ctx);
+/* Whether the worker has pipelines queued or being built. */
+bool pipeline_busy(GpuContext* ctx);
 /* The face variant of a pipeline built with face_variants. */
 static inline VkPipeline pipeline_face_variant(const Pipeline* pipeline, bool double_sided, bool mirrored) {
     return pipeline->faces[(double_sided ? PIPELINE_FACE_DOUBLE_SIDED : 0u) | (mirrored ? PIPELINE_FACE_MIRRORED : 0u)];
@@ -85,6 +95,7 @@ void pipeline_create_compute_specialized(GpuContext* ctx, const char* shader_pat
                                          const VkDescriptorSetLayout* set_layouts, uint32_t set_layout_count,
                                          uint32_t push_constant_size, const VkSpecializationInfo* specialization,
                                          Pipeline* out);
+/* Also takes it from the worker (waiting if it's being built). */
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline);
 
 /* Hot reload, for working on shaders on a desktop: makes again, in place,
@@ -103,7 +114,8 @@ void pipeline_cache_open(GpuContext* ctx, const char* dir);
 /* Writes the cache to its file (with `only_if_grown`, only if it holds more
  * than when it was last read or written). */
 void pipeline_cache_save(GpuContext* ctx, bool only_if_grown);
-/* Saves it and destroys it, before the device. */
+/* Stops the worker thread, then saves the cache and destroys it, before the
+ * device (once every pipeline is destroyed). */
 void pipeline_cache_close(GpuContext* ctx);
 
 #endif

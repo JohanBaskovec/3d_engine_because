@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L /* stat's nanoseconds */
 #include "render/pipeline.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,23 @@
 #include "core/array.h"
 #include "core/file.h"
 #include "core/log.h"
+
+/* The handles a build makes: one pipeline, or four face variants; how many
+ * pipelines that was and how long it took (counted into the GpuContext by
+ * the main thread); and if it failed, which shader and why. */
+typedef struct PipelineHandles {
+    VkPipeline handle;
+    VkPipeline faces[PIPELINE_FACE_VARIANTS];
+    uint32_t built;
+    double seconds;
+    const char* failed_path;
+    const char* problem;
+} PipelineHandles;
+
+/* Where a pipeline made in the background is (see pipeline_create_async):
+ * waiting in the queue, being built, built (its handles in `result`, until
+ * the main thread hands them to the Pipeline), or none of these. */
+typedef enum JobState { JOB_NONE, JOB_QUEUED, JOB_BUILDING, JOB_DONE } JobState;
 
 /* What it takes to make a pipeline again, for hot reload: the shaders' files
  * and when they were written, and the description it was made from, with
@@ -30,7 +48,27 @@ typedef struct PipelineRecipe {
     VkVertexInputAttributeDescription* attributes;
     VkSpecializationInfo specialization; /* the fragment or compute shader's */
     bool specialized;
+    /* Made in the background: the worker's mutex guards these three. The
+     * worker reads the fields above, which don't change while it builds. */
+    JobState job;
+    struct PipelineRecipe* job_next; /* in the queue, or in the list of those built */
+    PipelineHandles result;
 } PipelineRecipe;
+
+/* The thread that makes pipelines in the background, and its two lists:
+ * recipes waiting to be built, oldest first, and those built, waiting for
+ * the main thread (pipeline_poll). `changed` wakes the worker when a job
+ * comes (or it's told to stop), and whoever waits for one to finish. */
+typedef struct PipelineWorker {
+    GpuContext* ctx;
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    PipelineRecipe* queue_first;
+    PipelineRecipe* queue_last;
+    PipelineRecipe* built;
+    bool stop;
+} PipelineWorker;
 
 /* When a file was last written (nanoseconds; 0 if it can't be found, as
  * on Android, where the shaders are inside the APK). */
@@ -99,10 +137,11 @@ static void recipe_free(GpuContext* ctx, PipelineRecipe* recipe) {
     free(recipe);
 }
 
-/* Loads a SPIR-V file. Fatal when a pipeline is first made (the program
- * can't go on without it); on a reload, a file that can't be read or isn't
- * SPIR-V gives VK_NULL_HANDLE, and the old pipeline stays. */
-static VkShaderModule load_shader_module(GpuContext* ctx, const char* path, bool fatal) {
+/* Loads a SPIR-V file. A file that can't be read or isn't SPIR-V gives
+ * VK_NULL_HANDLE and says why in `out` (it's up to the caller what that
+ * means: fatal when a pipeline is first made, the old pipeline staying on a
+ * reload). Logs nothing: the worker thread calls it too. */
+static VkShaderModule load_shader_module(GpuContext* ctx, const char* path, PipelineHandles* out) {
     size_t size = 0;
     uint32_t* code = file_read_all(path, &size);
     const uint32_t spirv_magic = 0x07230203u;
@@ -111,8 +150,8 @@ static VkShaderModule load_shader_module(GpuContext* ctx, const char* path, bool
                                                                                  : NULL;
     if (problem) {
         free(code);
-        if (fatal) FATAL("Shader '%s' %s", path, problem);
-        LOG_ERROR("Shader '%s' %s: its pipeline stays as it was", path, problem);
+        out->failed_path = path;
+        out->problem = problem;
         return VK_NULL_HANDLE;
     }
     VkShaderModuleCreateInfo info = {
@@ -126,12 +165,6 @@ static VkShaderModule load_shader_module(GpuContext* ctx, const char* path, bool
     return module;
 }
 
-/* The handles a build makes: one pipeline, or four face variants. */
-typedef struct PipelineHandles {
-    VkPipeline handle;
-    VkPipeline faces[PIPELINE_FACE_VARIANTS];
-} PipelineHandles;
-
 static void destroy_handles(GpuContext* ctx, const PipelineHandles* h) {
     if (h->faces[0]) {
         for (uint32_t v = 0; v < PIPELINE_FACE_VARIANTS; ++v) vkDestroyPipeline(ctx->device, h->faces[v], NULL);
@@ -141,13 +174,17 @@ static void destroy_handles(GpuContext* ctx, const PipelineHandles* h) {
 }
 
 /* Makes a graphics pipeline from its recipe, with `layout`. False (and
- * nothing made) if a shader couldn't be loaded and `fatal` is off. */
-static bool build_graphics(GpuContext* ctx, const PipelineRecipe* recipe, VkPipelineLayout layout, bool fatal,
+ * nothing made) if a shader couldn't be loaded: `out` says which and why.
+ * Touches nothing but `out` and Vulkan, which allows making pipelines on
+ * several threads at once (the pipeline cache too), so the worker thread
+ * runs it as well. */
+static bool build_graphics(GpuContext* ctx, const PipelineRecipe* recipe, VkPipelineLayout layout,
                            PipelineHandles* out) {
     const PipelineDesc* desc = &recipe->desc;
     double start = window_time();
-    VkShaderModule vert = load_shader_module(ctx, recipe->shader_paths[0], fatal);
-    VkShaderModule frag = recipe->shader_count > 1 ? load_shader_module(ctx, recipe->shader_paths[1], fatal)
+    memset(out, 0, sizeof(*out));
+    VkShaderModule vert = load_shader_module(ctx, recipe->shader_paths[0], out);
+    VkShaderModule frag = recipe->shader_count > 1 ? load_shader_module(ctx, recipe->shader_paths[1], out)
                                                    : VK_NULL_HANDLE;
     if (!vert || (recipe->shader_count > 1 && !frag)) {
         if (vert) vkDestroyShaderModule(ctx->device, vert, NULL);
@@ -268,7 +305,6 @@ static bool build_graphics(GpuContext* ctx, const PipelineRecipe* recipe, VkPipe
         .renderPass = desc->render_pass,
         .subpass = 0,
     };
-    memset(out, 0, sizeof(*out));
     if (!desc->face_variants) {
         VK_CHECK(vkCreateGraphicsPipelines(ctx->device, ctx->pipeline_cache, 1, &info, NULL, &out->handle));
     } else {
@@ -292,17 +328,27 @@ static bool build_graphics(GpuContext* ctx, const PipelineRecipe* recipe, VkPipe
     /* Modules are only needed while the pipeline is being built. */
     vkDestroyShaderModule(ctx->device, vert, NULL);
     if (frag) vkDestroyShaderModule(ctx->device, frag, NULL);
-    ctx->pipelines_built += desc->face_variants ? PIPELINE_FACE_VARIANTS : 1u;
-    ctx->pipeline_seconds += window_time() - start;
+    out->built = desc->face_variants ? PIPELINE_FACE_VARIANTS : 1u;
+    out->seconds = window_time() - start;
     return true;
 }
 
-static void set_handles(Pipeline* pipeline, const PipelineHandles* h) {
+/* Hands a build's handles to its Pipeline, on the main thread, and counts
+ * them. */
+static void set_handles(GpuContext* ctx, Pipeline* pipeline, const PipelineHandles* h) {
     pipeline->handle = h->handle;
     memcpy(pipeline->faces, h->faces, sizeof(pipeline->faces));
+    ctx->pipelines_built += h->built;
+    ctx->pipeline_seconds += h->seconds;
 }
 
-void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
+/* The program can't go on without a pipeline it asked for. */
+static void check_first_build(bool ok, const PipelineHandles* h) {
+    if (!ok) FATAL("Shader '%s' %s", h->failed_path, h->problem);
+}
+
+/* The layout and the recipe of a graphics pipeline, not built yet. */
+static PipelineRecipe* graphics_recipe(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     memset(out, 0, sizeof(*out));
 
     VkPipelineLayoutCreateInfo layout_info = {
@@ -328,10 +374,162 @@ void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
     recipe->desc.push_constant_ranges = NULL;
     recipe->desc.vertex_shader_path = recipe->desc.fragment_shader_path = NULL;
     recipe->desc.fragment_specialization = NULL;
+    return recipe;
+}
 
+void pipeline_create(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
+    PipelineRecipe* recipe = graphics_recipe(ctx, desc, out);
     PipelineHandles handles;
-    build_graphics(ctx, recipe, out->layout, true, &handles);
-    set_handles(out, &handles);
+    check_first_build(build_graphics(ctx, recipe, out->layout, &handles), &handles);
+    set_handles(ctx, out, &handles);
+}
+
+/* ---------------------------------------------------------------------------
+ * The worker thread
+ *
+ * Making a pipeline compiles its shaders for the GPU: tens of milliseconds on
+ * a desktop, more on a phone, and longer than a frame either way. Vulkan lets
+ * any thread make pipelines, at the same time as others record and submit
+ * work, so pipelines that can wait (a shader variant: there's a fallback
+ * meanwhile) are made on a thread of their own while the frames go on.
+ *
+ * Only the main thread writes a Pipeline: the worker builds into the
+ * recipe's `result`, and pipeline_poll, called once a frame, hands it over.
+ * A frame never sees a half-written Pipeline, and hot reload, which swaps
+ * handles in place, works on those too.
+ * ------------------------------------------------------------------------- */
+
+static void* worker_main(void* data) {
+    PipelineWorker* w = data;
+    pthread_mutex_lock(&w->mutex);
+    for (;;) {
+        while (!w->stop && !w->queue_first) pthread_cond_wait(&w->changed, &w->mutex);
+        if (w->stop) break;
+        PipelineRecipe* r = w->queue_first;
+        w->queue_first = r->job_next;
+        if (!w->queue_first) w->queue_last = NULL;
+        r->job = JOB_BUILDING;
+        /* Built without the lock: the main thread can queue more, or ask
+         * about others, in the meantime. While it's BUILDING, nobody frees
+         * the recipe (pipeline_destroy waits for it). */
+        pthread_mutex_unlock(&w->mutex);
+        PipelineHandles h;
+        build_graphics(w->ctx, r, r->owner->layout, &h);
+        pthread_mutex_lock(&w->mutex);
+        r->result = h;
+        r->job = JOB_DONE;
+        r->job_next = w->built;
+        w->built = r;
+        pthread_cond_broadcast(&w->changed);
+    }
+    pthread_mutex_unlock(&w->mutex);
+    return NULL;
+}
+
+static PipelineWorker* worker_start(GpuContext* ctx) {
+    PipelineWorker* w = calloc(1, sizeof(*w));
+    if (!w) FATAL("Out of memory");
+    w->ctx = ctx;
+    if (pthread_mutex_init(&w->mutex, NULL) != 0 || pthread_cond_init(&w->changed, NULL) != 0 ||
+        pthread_create(&w->thread, NULL, worker_main, w) != 0) {
+        FATAL("Could not start the pipeline thread");
+    }
+    return w;
+}
+
+void pipeline_create_async(GpuContext* ctx, const PipelineDesc* desc, Pipeline* out) {
+    PipelineRecipe* recipe = graphics_recipe(ctx, desc, out);
+    if (!ctx->pipeline_worker) ctx->pipeline_worker = worker_start(ctx);
+    PipelineWorker* w = ctx->pipeline_worker;
+    pthread_mutex_lock(&w->mutex);
+    recipe->job = JOB_QUEUED;
+    recipe->job_next = NULL;
+    if (w->queue_last) w->queue_last->job_next = recipe;
+    else w->queue_first = recipe;
+    w->queue_last = recipe;
+    pthread_cond_broadcast(&w->changed);
+    pthread_mutex_unlock(&w->mutex);
+}
+
+/* Takes a built recipe's handles into its Pipeline (the lock held). */
+static void adopt(GpuContext* ctx, PipelineRecipe* r) {
+    r->job = JOB_NONE;
+    check_first_build(r->result.handle != VK_NULL_HANDLE, &r->result);
+    set_handles(ctx, r->owner, &r->result);
+}
+
+uint32_t pipeline_poll(GpuContext* ctx) {
+    PipelineWorker* w = ctx->pipeline_worker;
+    if (!w) return 0;
+    uint32_t count = 0;
+    pthread_mutex_lock(&w->mutex);
+    for (PipelineRecipe* r = w->built; r; r = r->job_next, ++count) adopt(ctx, r);
+    w->built = NULL;
+    pthread_mutex_unlock(&w->mutex);
+    return count;
+}
+
+bool pipeline_busy(GpuContext* ctx) {
+    PipelineWorker* w = ctx->pipeline_worker;
+    if (!w) return false;
+    pthread_mutex_lock(&w->mutex);
+    bool busy = w->queue_first != NULL;
+    for (PipelineRecipe* r = ctx->pipelines; r && !busy; r = r->next) busy = r->job == JOB_BUILDING;
+    pthread_mutex_unlock(&w->mutex);
+    return busy;
+}
+
+/* Waits for whatever is queued or being built, and hands it all over. */
+static void worker_finish(GpuContext* ctx) {
+    PipelineWorker* w = ctx->pipeline_worker;
+    if (!w) return;
+    pthread_mutex_lock(&w->mutex);
+    for (;;) {
+        bool building = false;
+        for (PipelineRecipe* r = ctx->pipelines; r; r = r->next) building |= r->job == JOB_BUILDING;
+        if (!building && !w->queue_first) break;
+        pthread_cond_wait(&w->changed, &w->mutex);
+    }
+    pthread_mutex_unlock(&w->mutex);
+    pipeline_poll(ctx);
+}
+
+/* Takes a recipe out of the worker's hands before it's freed: out of the
+ * queue if it's waiting, after it's done if it's being built (its handles
+ * then go to the Pipeline, to be destroyed with it). */
+static void worker_forget(GpuContext* ctx, PipelineRecipe* recipe) {
+    PipelineWorker* w = ctx->pipeline_worker;
+    if (!w) return;
+    pthread_mutex_lock(&w->mutex);
+    while (recipe->job == JOB_BUILDING) pthread_cond_wait(&w->changed, &w->mutex);
+    PipelineRecipe** list = recipe->job == JOB_QUEUED ? &w->queue_first : &w->built;
+    if (recipe->job != JOB_NONE) {
+        PipelineRecipe* previous = NULL;
+        for (PipelineRecipe** link = list; *link; previous = *link, link = &(*link)->job_next) {
+            if (*link != recipe) continue;
+            *link = recipe->job_next;
+            if (recipe->job == JOB_QUEUED && w->queue_last == recipe) w->queue_last = previous;
+            break;
+        }
+        if (recipe->job == JOB_DONE && recipe->result.handle) set_handles(ctx, recipe->owner, &recipe->result);
+        recipe->job = JOB_NONE;
+    }
+    pthread_mutex_unlock(&w->mutex);
+}
+
+static void worker_stop(GpuContext* ctx) {
+    PipelineWorker* w = ctx->pipeline_worker;
+    if (!w) return;
+    worker_finish(ctx);
+    pthread_mutex_lock(&w->mutex);
+    w->stop = true;
+    pthread_cond_broadcast(&w->changed);
+    pthread_mutex_unlock(&w->mutex);
+    pthread_join(w->thread, NULL);
+    pthread_cond_destroy(&w->changed);
+    pthread_mutex_destroy(&w->mutex);
+    free(w);
+    ctx->pipeline_worker = NULL;
 }
 
 void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkDescriptorSetLayout* set_layouts,
@@ -340,10 +538,11 @@ void pipeline_create_compute(GpuContext* ctx, const char* shader_path, const VkD
                                         out);
 }
 
-static bool build_compute(GpuContext* ctx, const PipelineRecipe* recipe, VkPipelineLayout layout, bool fatal,
+static bool build_compute(GpuContext* ctx, const PipelineRecipe* recipe, VkPipelineLayout layout,
                           PipelineHandles* out) {
     double start = window_time();
-    VkShaderModule module = load_shader_module(ctx, recipe->shader_paths[0], fatal);
+    memset(out, 0, sizeof(*out));
+    VkShaderModule module = load_shader_module(ctx, recipe->shader_paths[0], out);
     if (!module) return false;
     VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -356,11 +555,10 @@ static bool build_compute(GpuContext* ctx, const PipelineRecipe* recipe, VkPipel
         },
         .layout = layout,
     };
-    memset(out, 0, sizeof(*out));
     VK_CHECK(vkCreateComputePipelines(ctx->device, ctx->pipeline_cache, 1, &info, NULL, &out->handle));
     vkDestroyShaderModule(ctx->device, module, NULL);
-    ctx->pipelines_built++;
-    ctx->pipeline_seconds += window_time() - start;
+    out->built = 1;
+    out->seconds = window_time() - start;
     return true;
 }
 
@@ -387,11 +585,12 @@ void pipeline_create_compute_specialized(GpuContext* ctx, const char* shader_pat
     recipe->compute = true;
     recipe_add_shader(recipe, shader_path);
     PipelineHandles handles;
-    build_compute(ctx, recipe, out->layout, true, &handles);
-    set_handles(out, &handles);
+    check_first_build(build_compute(ctx, recipe, out->layout, &handles), &handles);
+    set_handles(ctx, out, &handles);
 }
 
 void pipeline_destroy(GpuContext* ctx, Pipeline* pipeline) {
+    if (pipeline->recipe) worker_forget(ctx, pipeline->recipe);
     PipelineHandles handles;
     handles.handle = pipeline->handle;
     memcpy(handles.faces, pipeline->faces, sizeof(handles.faces));
@@ -418,22 +617,28 @@ uint32_t pipeline_reload_changed(GpuContext* ctx) {
     }
     if (!any || !settled) return 0;
 
-    /* The frames in flight may still use the old pipelines. */
+    /* The frames in flight may still use the old pipelines; and those being
+     * made in the background are finished first, so that each is built by
+     * one thread at a time. */
     vkDeviceWaitIdle(ctx->device);
+    worker_finish(ctx);
     uint32_t rebuilt = 0;
     for (PipelineRecipe* r = ctx->pipelines; r; r = r->next) {
         if (!r->ready) continue;
         /* Tried once per change of the files, whether it works or not. */
         memcpy(r->built_time, r->seen_time, sizeof(r->built_time));
         PipelineHandles fresh;
-        bool ok = r->compute ? build_compute(ctx, r, r->owner->layout, false, &fresh)
-                             : build_graphics(ctx, r, r->owner->layout, false, &fresh);
-        if (!ok) continue;
+        bool ok = r->compute ? build_compute(ctx, r, r->owner->layout, &fresh)
+                             : build_graphics(ctx, r, r->owner->layout, &fresh);
+        if (!ok) {
+            LOG_ERROR("Shader '%s' %s: its pipeline stays as it was", fresh.failed_path, fresh.problem);
+            continue;
+        }
         PipelineHandles old;
         old.handle = r->owner->handle;
         memcpy(old.faces, r->owner->faces, sizeof(old.faces));
         destroy_handles(ctx, &old);
-        set_handles(r->owner, &fresh);
+        set_handles(ctx, r->owner, &fresh);
         ++rebuilt;
     }
     return rebuilt;
@@ -490,6 +695,8 @@ void pipeline_cache_open(GpuContext* ctx, const char* dir) {
 
 void pipeline_cache_save(GpuContext* ctx, bool only_if_grown) {
     if (!ctx->pipeline_cache || !ctx->pipeline_cache_path[0]) return;
+    /* Not while the worker adds to it: the next save will have it all. */
+    if (pipeline_busy(ctx)) return;
     size_t size = 0;
     if (vkGetPipelineCacheData(ctx->device, ctx->pipeline_cache, &size, NULL) != VK_SUCCESS || size == 0) return;
     if (only_if_grown && size <= ctx->pipeline_cache_saved_size) return;
@@ -519,6 +726,7 @@ void pipeline_cache_save(GpuContext* ctx, bool only_if_grown) {
 }
 
 void pipeline_cache_close(GpuContext* ctx) {
+    worker_stop(ctx);
     if (!ctx->pipeline_cache) return;
     pipeline_cache_save(ctx, true);
     vkDestroyPipelineCache(ctx->device, ctx->pipeline_cache, NULL);

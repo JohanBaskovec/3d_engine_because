@@ -38,6 +38,7 @@ typedef struct GpuContext {
     struct PipelineRecipe* pipelines;
     uint32_t pipelines_built;
     double pipeline_seconds;
+    struct PipelineWorker* pipeline_worker; /* the thread making pipelines in the background (NULL until needed) */
 } GpuContext;
 
 void gpu_context_init(GpuContext* ctx, Window* window, bool enable_validation);

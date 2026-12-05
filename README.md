@@ -63,6 +63,8 @@ Current state:
   runs, and the pipelines that use them are made again in place
 - A pipeline cache kept on disk (`VkPipelineCache`), so that what the driver compiled on one
   run (on a phone, most of the start-up time) is reused by the next
+- Shader variants compiled on a worker thread: a variant's first use doesn't stall a frame,
+  its draws use the full shader (the same picture) until it's ready
 - Shader variants: the mesh shader is specialized per draw (Vulkan specialization constants),
   so surfaces that don't use the material extensions, light probes or light shadows run a
   smaller shader, which phone GPUs shade faster
@@ -149,8 +151,8 @@ The default build type is `Debug`, which turns on Vulkan validation layers. For 
 build use `-DCMAKE_BUILD_TYPE=Release`.
 
 While it runs, `cmake --build build` after editing a shader is enough: the engine notices the
-new SPIR-V files and makes the pipelines that use them again (see "How shader hot reload and
-the pipeline cache work").
+new SPIR-V files and makes the pipelines that use them again (see "How shader hot reload, the
+pipeline cache and the pipeline thread work").
 
 Without a display (CI, a remote machine), `tools/headless_run.sh OUT.png SECONDS [options]` runs
 the engine on a virtual X server (Xvfb) and saves a screenshot; Mesa's software Vulkan driver
@@ -1556,13 +1558,13 @@ turn off as if it had never been written:
 That makes eight variants of each of the lighting pass's three mesh pipelines (opaque,
 blended, OIT), each with its four face variants. Making a pipeline compiles its shaders, which
 takes a moment on a phone, so `mesh_pipeline` (`renderer.c`) makes a variant the first time a
-draw needs it: a frame hitches once, but only the one or two variants a scene uses are ever
-made. Each draw picks its variant from its material and the frame (`frame_mesh_variant`); the
+draw needs it, on the pipeline thread (drawing with the full variant until it's ready; see
+"The pipeline thread"), and only the one or two variants a scene uses are ever made. Each draw picks its variant from its material and the frame (`frame_mesh_variant`); the
 variants' layouts are identical, so switching keeps the bound descriptor sets. With a feature's
 constant off, the shader computes exactly what it did with the feature unused, so the picture
 doesn't change.
 
-## How shader hot reload and the pipeline cache work
+## How shader hot reload, the pipeline cache and the pipeline thread work
 
 Every pipeline is made through `pipeline.c`, which keeps, next to each one, a *recipe*: the
 paths of its SPIR-V files, when they were written, and a copy of the description it was made
@@ -1596,6 +1598,29 @@ trusting every driver to check (some have crashed on it). The log says how many 
 made at start-up and how long it took, which shows what the cache saves. Mesa's software
 driver, lavapipe, keeps nothing in it (it has its own cache on disk), so only a real GPU shows
 the difference.
+
+**The pipeline thread.** The mesh shader's variants (see "How shader variants work") are made
+the first time a draw needs one: after a model loads, when the light probes finish baking, when
+a point light first casts a shadow. Each is four pipelines (the face variants), and making them
+takes longer than a frame: about a second on lavapipe, and enough on a phone to see the
+picture stop. So those are made on a worker thread (`pipeline_create_async`), while the frames
+go on. Vulkan allows that: making pipelines (and using the pipeline cache) needs no lock
+against other threads making pipelines, or recording and submitting work. Meanwhile the draws
+use the variant with every feature in, made at start-up. It gives exactly the same picture (a
+feature switched off gives what it gives unused: that's the rule the variants are written to),
+only at a higher cost for those few frames.
+
+The worker never writes a `Pipeline`: it takes a recipe off its queue, builds into the recipe's
+own handles, and puts it on a list of those built. Once a frame, before recording,
+`pipeline_poll` (on the main thread) moves the handles of everything on that list into their
+`Pipeline`s. So a frame never sees half a pipeline, and the rule hot reload relies on still
+holds: a `Pipeline` only changes between frames, on the main thread. A mutex guards the queue,
+the list and each recipe's state (queued, building, built). The worker doesn't log either (the
+log's history isn't thread-safe): a shader it can't read is reported, and fatal, when the main
+thread picks the result up. Destroying a pipeline takes it off the queue if it hasn't started,
+or waits for it if it's being built; a hot reload first waits for everything queued, so that
+each pipeline is only built by one thread at a time; the cache isn't saved while the worker
+adds to it; and the thread is stopped before the cache and the device are destroyed.
 
 ## How quality presets and GPU timing work
 
@@ -1905,8 +1930,8 @@ vertex.
 - Hot reload of what's computed once from a shader: the environment's maps and the BRDF
   table (their pipelines live only while they're baked); and of descriptor layouts and vertex
   inputs, which now need a restart
-- Making pipelines on other threads while the frames go on (the pipeline cache is
-  thread-safe), so a shader variant's first use doesn't stall a frame
+- Guessing which shader variants a model will need when it loads (its materials, whether it
+  will have probes) and queueing them on the pipeline thread before its first frame
 - Adaptive resolution: lower the render scale when frames take too long, raise it when there's
   headroom
 - Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1):

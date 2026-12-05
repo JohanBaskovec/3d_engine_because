@@ -122,7 +122,10 @@ if(ANDROID)
 else()
     add_executable(engine src/main.c src/platform/window_glfw.c ${ENGINE_SOURCES})
     add_dependencies(engine shaders)
-    target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw third_party)
+    # Threads: pipelines are made on a worker thread (pipeline.c). Android's
+    # libc has them built in.
+    find_package(Threads REQUIRED)
+    target_link_libraries(engine PRIVATE Vulkan::Vulkan glfw third_party Threads::Threads)
     if(UNIX)
         target_link_libraries(engine PRIVATE m)
     endif()

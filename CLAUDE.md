@@ -92,7 +92,12 @@ works, slowly: the demo runs at about 8 fps.
   recipe kept for hot reload, which swaps a `Pipeline`'s handles in place: a `Pipeline` must not
   be copied or moved once made, and nothing may keep a `VkPipeline` across frames. Test shader
   hot reload by editing a shader while the engine runs and rebuilding: the log says "Shaders
-  reloaded", and undoing the edit must give the first picture back exactly.
+  reloaded", and undoing the edit must give the first picture back exactly. The lean mesh
+  variants are made on a worker thread (`pipeline_create_async`): `handle` stays null until
+  `pipeline_poll` (once a frame) adopts it, and draws use `MESH_VARIANT_ALL` meanwhile. Only the
+  main thread writes a `Pipeline` or logs; the worker only reads its recipe. Check threading
+  changes with a `-fsanitize=thread` GCC build (clang's runtime isn't installed here); the
+  validation layer's own reports at start-up are noise, only those through `pipeline.c` count.
 - **Descriptor pools**: a new descriptor binding also needs room in its pool (`create_descriptors`
   in `renderer.c`, `postfx_create`, the model's material pool). Desktop drivers and the
   validation layers don't enforce pool sizes, but phone drivers do

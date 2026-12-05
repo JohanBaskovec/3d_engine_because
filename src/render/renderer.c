@@ -543,16 +543,19 @@ void renderer_set_taa(Renderer* r, bool on) {
 typedef enum DrawPass { DRAW_PREPASS, DRAW_OPAQUE, DRAW_BLENDED, DRAW_OIT, DRAW_TRANSMISSION } DrawPass;
 
 /* The lighting pass's pipeline for `pass` (opaque, blended or OIT) with the
- * mesh shader variant `variant` (MESH_VARIANT_* bits), made the first time
- * it's asked for. Making a pipeline compiles its shaders, which takes a
- * moment on a phone: a frame that first needs a variant hitches once, but
- * only the variants a scene uses are ever made (usually one or two of the
- * eight), and starting up stays quick. */
+ * mesh shader variant `variant` (MESH_VARIANT_* bits). Only the variants a
+ * scene uses are ever made (usually one or two of the eight), so starting up
+ * stays quick. The one with every feature in is made at the start; the
+ * others the first time they're asked for, on the pipeline worker thread
+ * (pipeline_create_async): compiling takes longer than a frame on a phone.
+ * Until a variant is ready, its draws use the full one, which gives exactly
+ * the same picture (a feature switched off gives what it gives unused), only
+ * at a higher cost for those few frames. */
 static const Pipeline* mesh_pipeline(Renderer* r, DrawPass pass, uint32_t variant) {
     Pipeline* pipeline = pass == DRAW_OPAQUE    ? &r->opaque_pipeline[variant]
                          : pass == DRAW_BLENDED ? &r->blend_pipeline[variant]
                                                 : &r->oit_pipeline[variant];
-    if (pipeline->layout) return pipeline;
+    if (pipeline->layout) return pipeline->handle ? pipeline : mesh_pipeline(r, pass, MESH_VARIANT_ALL);
 
     /* Specialization constants 0, 1 and 2 (material.glsl, mesh.glsl): booleans,
      * which Vulkan passes as VkBool32. */
@@ -604,8 +607,12 @@ static const Pipeline* mesh_pipeline(Renderer* r, DrawPass pass, uint32_t varian
         .alpha_blend = pass == DRAW_BLENDED,
         .oit_accumulate = pass == DRAW_OIT,
     };
-    pipeline_create(&r->ctx, &desc, pipeline);
-    return pipeline;
+    if (variant == MESH_VARIANT_ALL) {
+        pipeline_create(&r->ctx, &desc, pipeline);
+        return pipeline;
+    }
+    pipeline_create_async(&r->ctx, &desc, pipeline);
+    return mesh_pipeline(r, pass, MESH_VARIANT_ALL);
 }
 
 /* Render passes and the pipelines built against them. They depend on the
@@ -1911,6 +1918,11 @@ void renderer_end_frame(Renderer* r) {
     VkSemaphore render_finished = r->swapchain.render_finished[r->image_index];
     const Lighting* lighting = &r->frame_lighting;
 
+    /* Shader variants the worker thread finished since the last frame are
+     * used from this one on. */
+    if (pipeline_poll(ctx) > 0) {
+        LOG_INFO("Pipelines: %u made in %.2f s (some in the background)", ctx->pipelines_built, ctx->pipeline_seconds);
+    }
     resolve_draws(r);
 
     /* Fit the shadow cascades to this frame's view and everything drawn. */

@@ -70,7 +70,12 @@ static void print_usage(const char* exe) {
            "  --no-probes       no light probes: indirect light from the environment map\n"
            "                    only (I toggles them)\n"
            "  --no-texture-compression  keep material textures RGBA8 instead of\n"
-           "                    block-compressing them as they load (BC or ETC2)\n"
+           "                    block-compressing them as they load (BC, ASTC or ETC2)\n"
+           "  --astc-block N    ASTC's block for opaque textures: 4 (4x4, 8 bits a texel),\n"
+           "                    5 (default, 5.1) or 6 (3.6); textures with alpha take 4x4\n"
+           "  --no-astc         ETC2 instead of ASTC on a GPU that has both\n"
+           "  --astc-check      also encode every texture to ASTC, decode it on the CPU and\n"
+           "                    log how close it comes (PSNR), on any GPU\n"
            "  --no-texture-cache  compress textures every time instead of keeping them\n"
            "                    on disk for the next load\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
@@ -189,6 +194,17 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.no_texture_compression = true;
         } else if (strcmp(argv[i], "--no-texture-cache") == 0) {
             opts.no_texture_cache = true;
+        } else if (strcmp(argv[i], "--astc-block") == 0 && i + 1 < argc) {
+            int side = atoi(argv[++i]);
+            if (side < 4 || side > 6) {
+                fprintf(stderr, "--astc-block takes 4, 5 or 6\n");
+                exit(EXIT_FAILURE);
+            }
+            opts.astc_block = (uint32_t)side;
+        } else if (strcmp(argv[i], "--no-astc") == 0) {
+            opts.no_astc = true;
+        } else if (strcmp(argv[i], "--astc-check") == 0) {
+            opts.astc_check = true;
         } else if (strcmp(argv[i], "--no-oit") == 0) {
             opts.no_oit = true;
         } else if (strcmp(argv[i], "--ssr") == 0) {

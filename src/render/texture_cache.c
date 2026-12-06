@@ -154,9 +154,10 @@ void texture_cache_close(GpuContext* ctx) {
 }
 
 /* The key a texture is stored under: its source's, mixed with what changes
- * the blocks (the format family and the encoder). */
+ * the blocks (the format family, ASTC's footprint and the encoder). */
 static uint64_t full_key(const GpuContext* ctx, uint64_t source_key) {
-    uint64_t parts[3] = {source_key, ctx->texture_compression, ctx->texture_encoder_hash};
+    uint64_t astc = ctx->texture_compression == TEXTURE_COMPRESSION_ASTC ? ctx->astc_block : 0;
+    uint64_t parts[4] = {source_key, ctx->texture_compression, ctx->texture_encoder_hash, astc};
     return texture_hash(parts, sizeof(parts), 0x7e57u);
 }
 

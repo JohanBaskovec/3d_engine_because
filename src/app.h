@@ -83,6 +83,9 @@ typedef struct AppOptions {
     bool no_probes;         /* light the scene from the environment map only, without light probes */
     bool no_texture_compression; /* keep material textures RGBA8 */
     bool no_texture_cache;       /* compress them on every load */
+    uint32_t astc_block;         /* ASTC's footprint for opaque textures, 4, 5 or 6 (0 = the default, 5) */
+    bool no_astc;                /* use ETC2 on a GPU that also has ASTC */
+    bool astc_check;             /* encode each texture to ASTC too and log its PSNR (texture_astc_check) */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
     float target_fps;       /* adaptive resolution: lower the render scale (from the one above) to keep

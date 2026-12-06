@@ -262,18 +262,23 @@ static void create_device(GpuContext* ctx, const DeviceCandidate* candidate) {
     if (candidate->has_portability_subset) extensions[extension_count++] = "VK_KHR_portability_subset";
 
     /* Everything else we use is core Vulkan 1.1 with no optional features,
-     * except one family of compressed texture formats if there is one (see
-     * texture_compress.h): BC on desktop GPUs, else ETC2 (phones). Neither
-     * is required: textures stay RGBA8 without. */
+     * except compressed texture formats if there are any (see
+     * texture_compress.h): BC on desktop GPUs, else ASTC and ETC2 (phones;
+     * ASTC for colour, ETC2's EAC for normal maps). None is required:
+     * textures stay RGBA8 without. */
     VkPhysicalDeviceFeatures compression = {0};
     TextureCompression compression_kind = texture_compression_supported(&supported);
     if (compression_kind == TEXTURE_COMPRESSION_BC) compression.textureCompressionBC = VK_TRUE;
-    if (compression_kind == TEXTURE_COMPRESSION_ETC2) compression.textureCompressionETC2 = VK_TRUE;
+    if (compression_kind == TEXTURE_COMPRESSION_ASTC) compression.textureCompressionASTC_LDR = VK_TRUE;
+    if (compression_kind != TEXTURE_COMPRESSION_BC) compression.textureCompressionETC2 = supported.textureCompressionETC2;
     VkPhysicalDeviceFeatures features = {.samplerAnisotropy = supported.samplerAnisotropy,
                                          .textureCompressionBC = compression.textureCompressionBC,
-                                         .textureCompressionETC2 = compression.textureCompressionETC2};
+                                         .textureCompressionETC2 = compression.textureCompressionETC2,
+                                         .textureCompressionASTC_LDR = compression.textureCompressionASTC_LDR};
     ctx->max_anisotropy = supported.samplerAnisotropy ? ctx->properties.limits.maxSamplerAnisotropy : 0.0f;
     ctx->texture_compression = (uint32_t)compression_kind;
+    ctx->texture_etc2 = compression.textureCompressionETC2 == VK_TRUE;
+    ctx->astc_block = 5;
 
     VkDeviceCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

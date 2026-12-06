@@ -79,7 +79,9 @@ Current state:
 - Shader variants compiled on a worker thread: a variant's first use doesn't stall a frame,
   its draws use the full shader (the same picture) until it's ready
 - Block-compressed textures, encoded on the GPU as a model loads: BC1/BC3/BC5 on desktop GPUs,
-  ETC2/EAC on phones, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363)
+  ASTC on phones that have it (5x5 blocks by default; EAC for normal maps), ETC2/EAC on the
+  others, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363); a CPU ASTC
+  decoder checks the encoder on GPUs that can't sample it (`--astc-check`)
 - A texture cache on disk, so a model's textures are only compressed the first time it loads,
   and images decoded on worker threads
 - Shader variants: the mesh shader is specialized per draw (Vulkan specialization constants),
@@ -232,6 +234,9 @@ ctest --test-dir build
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
 | `--no-texture-compression` | Keep a model's textures RGBA8 instead of block-compressing them as they load |
 | `--no-texture-cache` | Compress a model's textures on every load instead of keeping them on disk for the next |
+| `--astc-block N`  | ASTC's block for opaque textures: 4 (4×4, 8 bits a texel), 5 (5×5, 5.1, the default) or 6 (6×6, 3.6); textures with alpha always take 4×4 |
+| `--no-astc`       | ETC2 instead of ASTC on a GPU that has both, to compare them |
+| `--astc-check`    | Also encode every texture to ASTC, decode the blocks on the CPU and log how close they come (PSNR): tests the ASTC encoder on any GPU, such as lavapipe |
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
 | `--fog-height H`  | Height fog: the fog thins by e every H times the scene's height above its ground (default 0: the same everywhere) |
 | `--fog-noise A`   | Patchy fog, 0 to 1: that much of it moves into drifting patches (default 0: even) |
@@ -484,7 +489,8 @@ src/render/
   pipeline          Pipeline builder (cull mode / front face variants), hot reload, the pipeline cache
   render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
-  texture_compress  Block compression of material textures as they load (BC or ETC2, in compute)
+  texture_compress  Block compression of material textures as they load (BC, ASTC or ETC2, in compute)
+  astc              ASTC's block modes, and a CPU decoder for the blocks the encoder writes
   texture_cache     Compressed textures kept on disk, so a model is compressed only once
   image_decoder     A model's images (PNG, JPEG) decoded on worker threads while textures are made
   environment       HDR panorama loading, compute-shader baking of the lighting maps
@@ -775,14 +781,15 @@ memory, and of the memory traffic.
 
 They are lossy, and all work alike: a block keeps a few colours, and each texel a small index
 that picks one of them or a mix. Vulkan doesn't require any of them; desktop GPUs decode BC
-("S3TC", "DXT"), phones ETC2 (and ASTC, not used here). The device's features say which, and
-`texture_compress.c` picks per texture:
+("S3TC", "DXT"), phones ETC2, and most phones ASTC too, which the engine prefers there. The
+device's features say which, and `texture_compress.c` picks per texture (bytes per block, then
+bits per texel):
 
-| Texture                          | BC (desktop) | ETC2 (phones)      |
-|----------------------------------|--------------|--------------------|
-| colour or data, opaque           | BC1, 8 bytes | ETC2 RGB8, 8 bytes |
-| colour or data, with alpha       | BC3, 16      | ETC2 RGBA8, 16     |
-| normal map                       | BC5, 16      | EAC RG11, 16       |
+| Texture                    | BC (desktop)   | ASTC (most phones)          | ETC2 (other phones)  |
+|----------------------------|----------------|-----------------------------|----------------------|
+| colour or data, opaque     | BC1, 8 B (4)   | 5×5, 16 B (5.1)             | ETC2 RGB8, 8 B (4)   |
+| colour or data, with alpha | BC3, 16 B (8)  | 4×4, 16 B (8)               | ETC2 RGBA8, 16 B (8) |
+| normal map                 | BC5, 16 B (8)  | EAC RG11, 16 B (8)          | EAC RG11, 16 B (8)   |
 
 - **BC1** keeps two 5:6:5 colours and gives each texel one of four points on the line between
   them. The encoder (`texture_encode.comp`) takes the line along the colours' main axis (the
@@ -800,6 +807,70 @@ that picks one of them or a mix. Vulkan doesn't require any of them; desktop GPU
 - **EAC** stores one channel as an 8-bit base, a multiplier and one of sixteen tables of eight
   offsets; every combination near the block's range is tried. ETC2 RGBA8 uses it for alpha,
   and EAC RG11 twice, for a normal map's x and y, at 11 bits.
+- **ASTC** is described below.
+
+### ASTC
+
+ASTC (Adaptive Scalable Texture Compression) is a newer family, decoded by most phone GPUs
+from the last decade (and some desktop ones). Every block is 128 bits, but its *footprint* is
+chosen per texture, from 4×4 texels (8 bits a texel) to 12×12 (0.89): the size/quality
+trade-off is a choice instead of fixed per format. Inside, a block is far more flexible than
+BC's or ETC's, and describes itself (`astc.h` has the layout):
+
+- a **block mode** (11 bits): the size of the grid of weights (not necessarily one per texel:
+  a smaller grid is stretched over the block), how finely each weight is stored, and whether
+  there are **two planes** of weights, the second for one channel on its own;
+- up to four **partitions** (texels split by a hashed pattern into groups with their own
+  colours) and an **endpoint mode** per partition: luminance, RGB, RGBA, scaled, with deltas,
+  HDR...;
+- the **endpoints**: two colours per partition;
+- the **weights**: per texel, how far along from the first endpoint to the second it lies.
+
+Weights and endpoints are stored in ranges that needn't be powers of two: a range of 3 × 2ⁿ
+or 5 × 2ⁿ values is n plain bits per value plus a *trit* (0–2) or *quint* (0–4), and five
+trits pack into 8 bits (3⁵ = 243 ≤ 256), three quints into 7 (125 ≤ 128): "integer sequence
+encoding". Whatever bits the weights leave go to the endpoints, whose range the decoder
+works out from what's left. The packing of trits and quints isn't a base-3 number but a
+pattern a decoder unpacks with a few bit tests; the encoder needs its inverse, worked out case
+by case (`astc_trits_pack` and `pack_trits`), which the unit tests check over all 243 and 125
+combinations. What a stored value means isn't evenly spaced either: the specification gives a
+small formula per range (the value's low bit mirrors it into the top half), which the engine
+computes rather than keeping tables.
+
+The encoder uses a corner of all this: one partition, a weight per texel, endpoint mode 8 (RGB)
+or 12 (RGBA), and like BC1's it fits one line through the block's colours (the main axis),
+then refits its ends once by least squares. The ranges were picked by measuring a prototype on
+Sponza's textures, every pairing of weight and endpoint range that fills the block:
+
+| Format              | Weights     | Endpoints | Sponza, median PSNR |
+|---------------------|-------------|-----------|---------------------|
+| RGB, 4×4 (8 bits)   | 12 steps    | 256       | 45.0 dB             |
+| RGB, 5×5 (5.1 bits) | 8           | 64        | 42.2 dB             |
+| RGB, 6×6 (3.6 bits) | 4           | 80        | 37.8 dB             |
+| RGBA, 4×4 (8 bits)  | 10, or 4 + 4 for alpha's own plane | 128, or 48 | 41.3–45.6 dB (three textures) |
+
+Textures with alpha try both one line through RGBA and two planes (alpha with weights of its
+own), per block, and keep whichever comes closer: on Sponza's leaves and chains that gains
+0.6–1.7 dB over one line alone, mostly where an edge in alpha doesn't follow the colour. The
+bit budget is tight everywhere: 6×6's 36 weights get 4 steps each, which is why it can't
+match ETC2 at a similar size with an encoder this simple, and 5×5 is the default: a little
+larger than ETC2 RGB (5.1 bits a texel instead of 4), and closer to the source. On
+DamagedHelmet's four maps it gives 38–50 dB (4×4: 40–52, 6×6: 35–47), where this engine's
+ETC2 encoder gives 35–39 on its colour and BC1 37–49 (measured the same way); on Sponza's textures the prototype put it
+0.3 dB below a BC1-like encoder on the noisiest and up to 4 dB above on smooth ones.
+Normal maps keep EAC RG11: one line through x and y (all a single partition offers) can't keep
+two independent channels as well. A GPU with ASTC but not ETC2 keeps its normal maps RGBA8.
+
+**Checking it without a phone.** lavapipe, like most desktop GPUs, can't sample ASTC, so the
+engine carries a decoder for what its encoder writes (`astc_decode`, about 100 lines, written
+from the specification and unit-tested against its tables). `--astc-check` encodes every
+texture's top mip to ASTC on the GPU as well, reads the blocks back, decodes them on the CPU
+and logs the PSNR against the source; the cache is off meanwhile, so every texture is checked.
+A block whose bits were laid out wrong decodes to noise, which is how the encoder was checked
+here: every block of Sponza's and DamagedHelmet's textures decodes, at the PSNRs above. The
+log line also says how long the encoding took: on lavapipe 0.04–0.1 s for a 2048² texture's
+top mip, about what the BC encoder takes for all its mips. How fast it is on a phone's GPU
+is still to be measured (the loader's log says how long encoding took).
 
 **Normal maps** keep x and y only: two channels with their own endpoints keep much more of the
 fine detail than three sharing one line or one offset. Blue then reads 0, and `surface.glsl`
@@ -2632,9 +2703,10 @@ vertex.
 
 ## Ideas for next steps
 
-- Compressed textures: ETC2's T, H and planar modes, ASTC (better than both at the same size,
-  on most phones), BC7 on desktop; and encoding a model's textures in the background, drawing
-  it with uncompressed ones meanwhile
+- Compressed textures: ETC2's T, H and planar modes, BC7 on desktop; ASTC with two
+  partitions (a quick k-means split, matched to the nearest of the 1024 patterns) and weight
+  grids smaller than the block, which would make 6×6 and 8×8 worth using; and encoding a
+  model's textures in the background, drawing it with uncompressed ones meanwhile
 
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed

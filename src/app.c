@@ -920,10 +920,21 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     Renderer* renderer = &app->renderer;
     renderer_init(renderer, window, opts->validation);
     renderer->shadows.local_cache = !opts->no_shadow_cache;
-    if (opts->no_texture_compression) renderer->ctx.texture_compression = TEXTURE_COMPRESSION_NONE;
-    if (opts->no_texture_cache) texture_cache_close(&renderer->ctx);
-    LOG_INFO("Texture compression: %s",
-             texture_compression_name((TextureCompression)renderer->ctx.texture_compression));
+    GpuContext* ctx = &renderer->ctx;
+    if (opts->astc_block) ctx->astc_block = opts->astc_block;
+    if (opts->no_astc && ctx->texture_compression == TEXTURE_COMPRESSION_ASTC) {
+        ctx->texture_compression = ctx->texture_etc2 ? TEXTURE_COMPRESSION_ETC2 : TEXTURE_COMPRESSION_NONE;
+    }
+    if (opts->no_texture_compression) ctx->texture_compression = TEXTURE_COMPRESSION_NONE;
+    /* The check encodes each texture as it's made: none may come from the cache. */
+    ctx->astc_check = opts->astc_check;
+    if (opts->no_texture_cache || opts->astc_check) texture_cache_close(ctx);
+    if (ctx->texture_compression == TEXTURE_COMPRESSION_ASTC) {
+        LOG_INFO("Texture compression: %s, %ux%u blocks for opaque textures",
+                 texture_compression_name(TEXTURE_COMPRESSION_ASTC), ctx->astc_block, ctx->astc_block);
+    } else {
+        LOG_INFO("Texture compression: %s", texture_compression_name((TextureCompression)ctx->texture_compression));
+    }
     /* renderer_init's procedural sky has its sun there (see scene_load). */
     app->sky_sun = vec3(0.4f, 1.0f, 0.6f);
 

@@ -12,6 +12,8 @@
 
 #include "render/adaptive_resolution.h"
 #include "render/animation.h"
+#include "core/array.h"
+#include "render/astc.h"
 #include "platform/gyro.h"
 #include "render/flipbook.h"
 #include "render/menu.h"
@@ -1949,6 +1951,203 @@ static void test_scene_edit(void) {
     scene_desc_free(&desc);
 }
 
+/* The texel an ASTC block's endpoints and weight give, worked out the way
+ * the specification says (widen, interpolate on 16 bits, keep the top 8). */
+static uint32_t astc_expected(uint32_t e0, uint32_t e1, uint32_t weight, bool srgb) {
+    uint32_t a = srgb ? e0 << 8 | 0x80 : e0 * 257, b = srgb ? e1 << 8 | 0x80 : e1 * 257;
+    return ((a * (64 - weight) + b * weight + 32) >> 6) >> 8;
+}
+
+/* Packs a block of `mode` from its stored values, decodes it, and compares
+ * every texel with what the values mean (no blue contraction: the values
+ * must have the second endpoint at least as bright). */
+static void astc_round_trip(const char* what, uint32_t width, uint32_t height, const AstcMode* mode,
+                            const uint32_t* endpoints, const uint32_t* weights, bool srgb) {
+    uint8_t block[16], texels[36 * 4];
+    uint32_t count = width * height;
+    astc_pack(mode, endpoints, weights, count, block);
+    bool ok = astc_decode(block, width, height, srgb, texels);
+    check(ok, what, ok, 1);
+    if (!ok) return;
+    uint32_t mismatches = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t w0 = astc_weight_value(weights[mode->dual ? 2 * i : i], mode->weight_range);
+        uint32_t w1 = mode->dual ? astc_weight_value(weights[2 * i + 1], mode->weight_range) : w0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            uint32_t want = 255;
+            if (c < 3 || mode->alpha) {
+                want = astc_expected(astc_endpoint_value(endpoints[2 * c], mode->endpoint_range),
+                                     astc_endpoint_value(endpoints[2 * c + 1], mode->endpoint_range),
+                                     c == 3 && mode->dual ? w1 : w0, srgb && c < 3);
+            }
+            if (texels[i * 4 + c] != want) ++mismatches;
+        }
+    }
+    check(mismatches == 0, what, (float)mismatches, 0);
+}
+
+/* ASTC: integer sequence encoding, what stored values mean (against the
+ * specification's tables), the block modes the encoder uses, and blocks
+ * packed then decoded. */
+static void test_astc(void) {
+    /* Bits: plain, trits (8 per 5) and quints (7 per 3), groups cut short. */
+    check(astc_ise_bits(16, 12) == 58, "16 weights in 12", (float)astc_ise_bits(16, 12), 58);
+    check(astc_ise_bits(25, 8) == 75, "25 weights in 8", (float)astc_ise_bits(25, 8), 75);
+    check(astc_ise_bits(6, 80) == 38, "6 endpoints in 80", (float)astc_ise_bits(6, 80), 38);
+    check(astc_ise_bits(16, 10) == 54, "16 weights in 10", (float)astc_ise_bits(16, 10), 54);
+    check(astc_ise_bits(8, 48) == 45, "8 endpoints in 48", (float)astc_ise_bits(8, 48), 45);
+    check(astc_ise_bits(1, 3) == 2 && astc_ise_bits(4, 3) == 7 && astc_ise_bits(2, 5) == 5, "short groups", 0, 0);
+
+    /* Every set of trits and quints packs and unpacks to itself, and a
+     * group cut short (the rest 0) leaves the bits it doesn't write 0. */
+    uint32_t bad = 0, t[5], back[5];
+    for (uint32_t n = 0; n < 243; ++n) {
+        for (uint32_t j = 0, v = n; j < 5; ++j, v /= 3) t[j] = v % 3;
+        uint32_t p = astc_trits_pack(t);
+        astc_trits_unpack(p, back);
+        if (p > 255 || memcmp(t, back, sizeof(t)) != 0) ++bad;
+        static const uint32_t k_written[5] = {2, 4, 5, 7, 8};
+        uint32_t used = 5;
+        while (used > 0 && t[used - 1] == 0) --used;
+        if (used > 0 && (p >> k_written[used - 1]) != 0) ++bad;
+    }
+    for (uint32_t n = 0; n < 125; ++n) {
+        uint32_t q[3] = {n % 5, n / 5 % 5, n / 25}, qb[3];
+        uint32_t p = astc_quints_pack(q);
+        astc_quints_unpack(p, qb);
+        if (p > 127 || memcmp(q, qb, sizeof(q)) != 0) ++bad;
+        if (q[2] == 0 && (p >> 5) != 0) ++bad;
+        if (q[2] == 0 && q[1] == 0 && (p >> 3) != 0) ++bad;
+    }
+    check(bad == 0, "trits and quints round trip", (float)bad, 0);
+    /* A few entries of the specification's unpacking tables. */
+    astc_trits_unpack(3, t);
+    check(t[0] == 0 && t[1] == 0 && t[2] == 2 && t[3] == 0 && t[4] == 0, "trits 3", 0, 0);
+    astc_trits_unpack(28, t);
+    check(t[0] == 0 && t[1] == 0 && t[2] == 0 && t[3] == 2 && t[4] == 2, "trits 28", 0, 0);
+    uint32_t q[3];
+    astc_quints_unpack(38, q);
+    check(q[0] == 4 && q[1] == 0 && q[2] == 4, "quints 38", 0, 0);
+    astc_quints_unpack(5, q);
+    check(q[0] == 0 && q[1] == 4 && q[2] == 0, "quints 5", 0, 0);
+
+    /* What stored values mean (the specification's tables, in stored order). */
+    static const struct {
+        uint32_t range, count, values[12];
+        bool endpoint;
+    } k_tables[] = {
+        {6, 6, {0, 64, 12, 52, 25, 39}, false},
+        {10, 10, {0, 64, 7, 57, 14, 50, 21, 43, 28, 36}, false},
+        {12, 12, {0, 64, 17, 47, 5, 59, 23, 41, 11, 53, 28, 36}, false},
+        {3, 3, {0, 32, 64}, false},
+        {8, 8, {0, 9, 18, 27, 37, 46, 55, 64}, false},
+        {10, 10, {0, 255, 28, 227, 56, 199, 84, 171, 113, 142}, true},
+        {12, 12, {0, 255, 69, 186, 23, 232, 92, 163, 46, 209, 116, 139}, true},
+        {48, 12, {0, 255, 16, 239, 32, 223, 48, 207, 65, 190, 81, 174}, true},
+        {80, 12, {0, 255, 16, 239, 32, 223, 48, 207, 64, 191, 80, 175}, true},
+        {192, 12, {0, 255, 4, 251, 8, 247, 12, 243, 16, 239, 20, 235}, true},
+    };
+    bad = 0;
+    for (uint32_t i = 0; i < ARRAY_COUNT(k_tables); ++i) {
+        for (uint32_t c = 0; c < k_tables[i].count; ++c) {
+            uint32_t v = k_tables[i].endpoint ? astc_endpoint_value(c, k_tables[i].range)
+                                              : astc_weight_value(c, k_tables[i].range);
+            if (v != k_tables[i].values[c]) ++bad;
+        }
+    }
+    check(bad == 0, "stored values", (float)bad, 0);
+    /* Every value of the trit and quint ranges the encoder's endpoints use. */
+    static const uint8_t k_range48[48] = {
+        0,  255, 16, 239, 32, 223, 48, 207, 65, 190, 81, 174, 97,  158, 113, 142, 5,  250, 21, 234, 38, 217, 54, 201,
+        70, 185, 86, 169, 103, 152, 119, 136, 11, 244, 27, 228, 43, 212, 59, 196, 76, 179, 92, 163, 108, 147, 124, 131};
+    static const uint8_t k_range80[80] = {
+        0,  255, 16,  239, 32,  223, 48,  207, 64, 191, 80, 175, 96, 159, 112, 143, 3,  252, 19, 236,
+        35, 220, 51,  204, 67,  188, 83,  172, 100, 155, 116, 139, 6, 249, 22, 233, 38, 217, 54, 201,
+        71, 184, 87,  168, 103, 152, 119, 136, 9,  246, 25, 230, 42, 213, 58,  197, 74, 181, 90, 165,
+        106, 149, 122, 133, 13, 242, 29, 226, 45, 210, 61, 194, 77, 178, 93, 162, 109, 146, 125, 130};
+    bad = 0;
+    for (uint32_t c = 0; c < 48; ++c) bad += astc_endpoint_value(c, 48) != k_range48[c];
+    for (uint32_t c = 0; c < 80; ++c) bad += astc_endpoint_value(c, 80) != k_range80[c];
+    check(bad == 0, "endpoint ranges 48 and 80", (float)bad, 0);
+    check(astc_endpoint_value(43, 64) == 174 && astc_endpoint_value(1, 128) == 2 && astc_endpoint_value(200, 256) == 200,
+          "plain endpoint bits repeat", (float)astc_endpoint_value(43, 64), 174);
+
+    /* The encoder's modes, and the endpoint ranges the weights leave them. */
+    AstcMode rgb4, rgba4, dual4, rgb5, rgb6, none;
+    check(astc_mode_make(4, 4, false, false, 12, &rgb4) && rgb4.endpoint_range == 256, "4x4 RGB", (float)rgb4.endpoint_range, 256);
+    check(astc_mode_make(4, 4, true, false, 10, &rgba4) && rgba4.endpoint_range == 128, "4x4 RGBA", (float)rgba4.endpoint_range, 128);
+    check(astc_mode_make(4, 4, true, true, 4, &dual4) && dual4.endpoint_range == 48, "4x4 two planes", (float)dual4.endpoint_range, 48);
+    check(astc_mode_make(5, 5, false, false, 8, &rgb5) && rgb5.endpoint_range == 64, "5x5 RGB", (float)rgb5.endpoint_range, 64);
+    check(astc_mode_make(6, 6, false, false, 4, &rgb6) && rgb6.endpoint_range == 80, "6x6 RGB", (float)rgb6.endpoint_range, 80);
+    check(!astc_mode_make(8, 8, false, false, 8, &none), "8x8 has no room for 8-step weights", 1, 0);
+    uint32_t gw, gh, wr;
+    bool dual;
+    check(astc_block_mode_decode(dual4.header & 0x7ff, &gw, &gh, &dual, &wr) && gw == 4 && gh == 4 && dual && wr == 4,
+          "a mode reads back", 0, 0);
+    /* The mode numbers, from the specification's layouts: 4x4 grids are
+     * B + 4 by A + 2 with the range's bits around them, 6x6 has a layout of
+     * its own (and no high-precision bit). */
+    check((rgb4.header & 0x7ff) == 593 && (rgb5.header & 0x7ff) == 243 && (rgb6.header & 0x7ff) == 264,
+          "block mode numbers", (float)(rgb4.header & 0x7ff), 593);
+    /* In 6x6's layout, B takes the bits of the high-precision and plane flags. */
+    check(astc_block_mode_decode(264 | 1 << 9, &gw, &gh, &dual, &wr) && gw == 6 && gh == 7 && !dual && wr == 4 &&
+              astc_block_mode_decode(264 | 1 << 10, &gw, &gh, &dual, &wr) && gh == 8 && !dual && wr == 4,
+          "B over the flags", (float)wr, 4);
+    check((rgb6.header >> 13) == 8 && (rgba4.header >> 13) == 12 && ((rgb5.header >> 11) & 3) == 0,
+          "endpoint mode and one partition", 0, 0);
+
+    /* Blocks packed and decoded. */
+    uint32_t endpoints[8] = {10, 200, 20, 180, 30, 160, 0, 0}, weights[72];
+    for (uint32_t i = 0; i < 16; ++i) weights[i] = i % 12;
+    astc_round_trip("4x4 RGB block", 4, 4, &rgb4, endpoints, weights, false);
+    astc_round_trip("4x4 RGB block, sRGB", 4, 4, &rgb4, endpoints, weights, true);
+    uint8_t block[16], texels[36 * 4];
+    astc_pack(&rgb4, endpoints, weights, 16, block);
+    astc_decode(block, 4, 4, false, texels);
+    check(texels[0] == 10 && texels[1] == 20 && texels[2] == 30 && texels[3] == 255, "weight 0 is the first endpoint",
+          texels[0], 10);
+    check(texels[4] == 200 && texels[5] == 180 && texels[6] == 160, "weight 64 is the second", texels[4], 200);
+    check(!astc_decode(block, 5, 5, false, texels), "a 4x4 block isn't 5x5", 1, 0);
+
+    /* Endpoints in falling brightness: swapped, red and green halfway to blue. */
+    uint32_t falling[6] = {200, 10, 180, 20, 160, 30};
+    astc_pack(&rgb4, falling, weights, 16, block);
+    astc_decode(block, 4, 4, false, texels);
+    check(texels[0] == 20 && texels[1] == 25 && texels[2] == 30, "blue contraction, first", texels[0], 20);
+    check(texels[4] == 180 && texels[5] == 170 && texels[6] == 160, "blue contraction, second", texels[4], 180);
+
+    /* Two planes: alpha follows its own weights. In range 48, values 0, 1,
+     * 2, 3 mean 0, 255, 16, 239. */
+    uint32_t rgba[8] = {2, 3, 0, 1, 0, 1, 1, 0};
+    for (uint32_t i = 0; i < 16; ++i) weights[2 * i] = i % 4, weights[2 * i + 1] = 3 - i % 4;
+    astc_round_trip("4x4 two-plane block", 4, 4, &dual4, rgba, weights, true);
+    astc_pack(&dual4, rgba, weights, 16, block);
+    astc_decode(block, 4, 4, false, texels);
+    check(texels[0] == 16 && texels[1] == 0 && texels[2] == 0 && texels[3] == 0, "two planes, texel 0", texels[3], 0);
+    check(texels[12] == 239 && texels[13] == 255 && texels[15] == 255, "two planes, texel 3", texels[15], 255);
+    astc_pack(&rgb4, endpoints, weights, 16, block);
+    block[1] |= 1u << 3; /* two partitions */
+    check(!astc_decode(block, 4, 4, false, texels), "two partitions aren't read", 1, 0);
+
+    /* One plane with alpha on the line, and the larger blocks. */
+    uint32_t line[8] = {5, 120, 6, 110, 7, 100, 127, 64};
+    for (uint32_t i = 0; i < 36; ++i) weights[i] = (i * 7) % 10;
+    astc_round_trip("4x4 RGBA block", 4, 4, &rgba4, line, weights, false);
+    for (uint32_t i = 0; i < 36; ++i) weights[i] = (i * 5) % 8;
+    uint32_t e64[6] = {3, 60, 10, 50, 20, 40};
+    astc_round_trip("5x5 RGB block", 5, 5, &rgb5, e64, weights, true);
+    for (uint32_t i = 0; i < 36; ++i) weights[i] = (i * 3) % 4;
+    uint32_t e80[6] = {2, 79, 8, 70, 30, 41}; /* stored values; 79, 70 and 41 mean brighter ones */
+    astc_round_trip("6x6 RGB block", 6, 6, &rgb6, e80, weights, false);
+
+    /* A constant-colour block: its four 16-bit channels' top bytes. */
+    static const uint8_t constant[16] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                         0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xff, 0xff};
+    check(astc_decode(constant, 6, 6, false, texels) && texels[35 * 4] == 0x12 && texels[35 * 4 + 1] == 0x56 &&
+              texels[35 * 4 + 2] == 0x9a && texels[35 * 4 + 3] == 0xff,
+          "constant block", texels[35 * 4], 0x12);
+}
+
 static void test_menu_and_gyro(void) {
     Menu m;
     memset(&m, 0, sizeof(m));
@@ -2074,6 +2273,7 @@ int main(void) {
     test_flipbooks();
     test_scenes();
     test_scene_edit();
+    test_astc();
     test_menu_and_gyro();
     if (failures) {
         printf("%d check(s) failed\n", failures);

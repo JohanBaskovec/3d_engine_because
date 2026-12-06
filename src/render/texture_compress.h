@@ -22,14 +22,20 @@
  * every block of every mip into a buffer, which is then copied into the
  * compressed image. The RGBA8 copy goes away.
  *
- * Which formats depends on the GPU, as neither family is required by
- * Vulkan: desktop GPUs decode BC ("S3TC"/"DXT"), phones ETC2 (and ASTC,
- * which isn't used here). The device's features say which.
+ * Which formats depends on the GPU, as no family is required by Vulkan:
+ * desktop GPUs decode BC ("S3TC"/"DXT"), phones ETC2, and most phones ASTC
+ * too, which is preferred there (see astc.h). The device's features say
+ * which.
  *
- *   texture use               BC          ETC2
- *   colour or data, opaque    BC1         ETC2 RGB8
- *   colour or data, alpha     BC3         ETC2 RGBA8 (EAC alpha)
- *   normal map                BC5         EAC RG11
+ *   texture use               BC     ETC2                      ASTC
+ *   colour or data, opaque    BC1    ETC2 RGB8                 5x5 (--astc-block)
+ *   colour or data, alpha     BC3    ETC2 RGBA8 (EAC alpha)    4x4
+ *   normal map                BC5    EAC RG11                  EAC RG11
+ *
+ * ASTC keeps EAC RG11 for normal maps: two channels with their own
+ * endpoints and fine steps, which one line through RG (all ASTC's single
+ * partition gives) can't match at the same size. A GPU with ASTC but no
+ * ETC2 keeps its normal maps RGBA8.
  *
  * Normal maps keep only x and y: the third channel reads 0, and the shader
  * rebuilds z = sqrt(1 - x^2 - y^2) (see surface.glsl). Two channels with
@@ -41,6 +47,7 @@ typedef enum TextureCompression {
     TEXTURE_COMPRESSION_NONE,
     TEXTURE_COMPRESSION_BC,
     TEXTURE_COMPRESSION_ETC2,
+    TEXTURE_COMPRESSION_ASTC,
 } TextureCompression;
 
 /* Matches the FORMAT_* constants of texture_encode.comp. */
@@ -51,10 +58,15 @@ typedef enum TextureBlockFormat {
     TEXTURE_BLOCK_ETC2_RGB,
     TEXTURE_BLOCK_ETC2_RGBA,
     TEXTURE_BLOCK_EAC_RG,
+    TEXTURE_BLOCK_ASTC_RGB_4X4, /* the ASTC ones are all 16 bytes a block */
+    TEXTURE_BLOCK_ASTC_RGBA_4X4,
+    TEXTURE_BLOCK_ASTC_RGB_5X5,
+    TEXTURE_BLOCK_ASTC_RGB_6X6,
     TEXTURE_BLOCK_FORMAT_COUNT,
 } TextureBlockFormat;
 
-/* The best family the device supports (and whose features are enabled). */
+/* The best family the device supports (and whose features are enabled):
+ * BC, else ASTC, else ETC2. */
 TextureCompression texture_compression_supported(const VkPhysicalDeviceFeatures* features);
 const char* texture_compression_name(TextureCompression c);
 
@@ -71,6 +83,13 @@ bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t wid
  * the device can't use the format. */
 bool texture_create_from_blocks(GpuContext* ctx, TextureBlockFormat format, bool srgb, uint32_t width, uint32_t height,
                                 uint32_t mips, const void* blocks, uint64_t size, Texture* out);
+
+/* With ctx->astc_check: encodes the top mip of a texture made from these
+ * pixels to the ASTC format it would get on a phone, decodes the blocks on
+ * the CPU (astc.c) and logs how close they come, as PSNR. The GPU needn't be
+ * able to sample ASTC: this is how the encoder is checked on one that
+ * can't. */
+void texture_astc_check(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use);
 
 /* Frees the encoder's pipelines (made the first time a texture is
  * compressed), and removes the guard's marker. Call before the pipeline

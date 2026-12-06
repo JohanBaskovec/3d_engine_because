@@ -168,7 +168,8 @@ typedef enum GpuTimer {
     GPU_TIMER_SSAO,     /* ambient occlusion */
     GPU_TIMER_PARTICLES, /* moving and lighting the particles (drawing them is in oit, or lighting without OIT) */
     GPU_TIMER_FOG,      /* volumetric fog's march and upsample */
-    GPU_TIMER_OIT,      /* transparency's accumulation: blended primitives and particles (only with OIT) */
+    GPU_TIMER_OIT,      /* transparency's accumulation: the blended primitives (only with OIT) */
+    GPU_TIMER_OIT_PARTICLES, /* ...and then the particles, into the same targets (see record_oit_pass) */
     GPU_TIMER_LIGHTING, /* the lit scene and the sky, and transparency's composite (or, without OIT, all of it) */
     GPU_TIMER_SSR,      /* screen-space reflections (only with them on) */
     GPU_TIMER_TAA,      /* temporal anti-aliasing's resolve */
@@ -294,6 +295,8 @@ typedef struct Renderer {
     uint32_t fog_steps;      /* steps of the fog's march (0 = no fog, whatever the lighting says) */
     uint32_t fog_scale;      /* the march's resolution divisor, 2 or 4 (see renderer_set_fog_scale) */
     bool fog_light_shadows;  /* the march looks up point and spot lights' shadows (on by default) */
+    bool ssao_lean;          /* half of SSAO's samples (see ssao.h) */
+    uint32_t bloom_scale;    /* the bloom chain starts at 1/bloom_scale of the render size, 2 or 4 */
     double last_frame_time;  /* window_time() at the last end_frame, 0 = none */
 
     /* Primitives drawn in the lighting pass last frame, and how many were
@@ -374,6 +377,8 @@ void renderer_set_ssr(Renderer* r, bool on);
 /* The fog's march at 1/`scale` of the render resolution (2, the default, or
  * 4). Waits for the GPU when it changes. */
 void renderer_set_fog_scale(Renderer* r, uint32_t scale);
+/* Where the bloom chain starts (2: half size, 4: a quarter); recreates the targets if it changes. */
+void renderer_set_bloom_scale(Renderer* r, uint32_t scale);
 VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSamplerAddressMode wrap_v);
 /* Forgets last frame's draws (kept for motion vectors): model_destroy calls
  * it, as they hold the model's buffers, and a model loaded next can get the

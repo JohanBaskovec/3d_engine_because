@@ -651,7 +651,8 @@ they come.
       needs too: each surface's reflectance, roughness and environment reflection
       (`mesh_velocity.vert`, `prepass_extra.frag`).
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
-      buffer, at half resolution then blurred back up to full (`ssao.c`).
+      buffer, at half resolution (16 samples a pixel, 8 on medium) then blurred back up to full
+      (`ssao.c`).
    3a. **Particles** (when a system is queued): a compute dispatch per system moves, bounces
       and lights its particles (`particles.comp`, `particles.c`).
    3b. **Fog** (with `--fog` or F, not on low): two compute dispatches march the air in front of
@@ -683,16 +684,18 @@ they come.
       steps below run at the window's size.
    6. **Auto exposure**: a compute dispatch builds a luminance histogram of the HDR target,
       and a second one turns it into the adapted average brightness (`postfx.c`).
-   7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images and
-      back up (`postfx.c`).
+   7. **Bloom**: compute dispatches blur the HDR target down a chain of smaller images, from
+      half its size (a quarter on medium), and back up (`postfx.c`).
    8. **Tone mapping**: one full-screen triangle mixes in the bloom, applies the exposure and
       maps the HDR target to an 8-bit image (`tonemap.frag`).
    9. **FXAA**: another full-screen triangle smooths jagged edges into the swapchain image
-      (`fxaa.frag`), scaling the picture up to it if it was rendered smaller.
+      (`fxaa.frag`). If the picture was rendered smaller (without TAA), FXAA first runs at the
+      render size into another 8-bit image, and this pass only scales that up.
    10. **Overlay**: with `--stats` (and on Android), the stats text, in the same render pass.
 
    A timestamp is written at the start and after the shadows (with deformation), the probes, the prepass,
-   SSAO, the particles' simulation, fog, OIT's accumulation (blended primitives and particles), lighting
+   SSAO, the particles' simulation, fog, OIT's accumulation (one after the blended primitives, inside the
+   pass, and one after the particles), lighting
    (with transparency's composite, or without OIT all of transparency, and transmission), SSR, TAA, auto exposure, bloom, tone mapping and FXAA (with the overlay).
 6. Submit, waiting on the `image_available` semaphore and signalling `render_finished`
    (there is one of these per swapchain image) and the fence. The wait only holds back colour
@@ -1410,7 +1413,8 @@ blocked by nearby geometry:
 - The pixel's view-space position comes from the depth buffer (undoing the projection) and
   its normal from the prepass. The prepass writes geometric normals; normal-map detail
   would push samples below the surface.
-- 16 points are scattered in the hemisphere around the normal, within the AO radius: cosine
+- 16 points (8 on medium, a specialization constant: its blur hides the extra noise) are
+  scattered in the hemisphere around the normal, within the AO radius: cosine
   weighted, mostly close to the surface, with distance chosen independently of direction.
   Each point is projected to the screen. If the depth buffer there shows a surface in front
   of the point, the point is blocked. Blockers much farther than the radius are ignored, so
@@ -1466,7 +1470,10 @@ waits for the CPU. A copy goes to a host-visible buffer per frame in flight, whi
 reads once that frame's fence has signalled, to show the correction in the window title.
 
 **Bloom** follows the downsample/upsample scheme from Call of Duty: Advanced Warfare (Jimenez,
-SIGGRAPH 2014), in two compute shaders over a half-resolution image with up to 6 mips:
+SIGGRAPH 2014), in two compute shaders over a half-resolution image with up to 6 mips (on
+medium a quarter-resolution one: the first downsample's taps, two pixels apart and each a
+bilinear read of 2×2 pixels, still cover all 4×4 pixels under each texel, so no bright pixel
+slips between them and flickers, and the two biggest passes do a quarter of the work):
 
 - `bloom_down.comp` builds each mip from the one above it (the first from the HDR target) with
   a 13-tap filter that avoids the blockiness of a plain 2×2 average. The first pass weights
@@ -1491,16 +1498,19 @@ colour to an 8-bit image, with its luma in alpha. For each pixel, FXAA:
 The result is decoded back to linear, since the sRGB swapchain encodes it again on write.
 `--no-fxaa` copies the image unchanged.
 
-FXAA runs once per pixel of the screen, so on a phone it is as expensive as the lighting
-(about 16 ms at 2400×1080 on an Adreno 618, against 2.5 ms for the plain copy), and what it
-costs is mostly its texture reads. So it reads as little as it can:
+FXAA runs once per pixel, so on a phone it is as expensive as the lighting (about 16 ms at
+2400×1080 on an Adreno 618, against 2.5 ms for the plain copy), and what it costs is mostly
+its texture reads. So it reads as little as it can:
 
 - The 3×3 neighbourhood comes from two `textureGather`s, each returning the luma of a 2×2
   block of texels, instead of nine reads. Pixels that aren't on an edge, nearly all of them,
   take three reads in all.
-- When the picture was rendered smaller, the edge analysis runs on the small image's own texel
-  grid (around the texel under the pixel), where the staircases are; only the final blended
-  read uses the pixel's exact position.
+- When the picture was rendered smaller, FXAA runs at the render size, before scaling up: into
+  another 8-bit image (`aa`, still sRGB-encoded), which the final pass then only copies to the
+  screen with bilinear filtering. At a 0.75 render scale the edge analysis runs on 56% of the
+  screen's pixels, where the staircases are anyway, and the screen-sized pass reads one texel
+  per pixel instead of three. The cost is one more small render pass, an image the size of the
+  render to write and read back.
 - The edge search is unrolled with a fixed step for each iteration, rather than a loop over a
   table of steps: some mobile shader compilers copy a table indexed by a variable into memory
   for every pixel. (`ssao.comp` computes its Bayer pattern and `mesh.glsl` its cascade tints
@@ -1816,10 +1826,10 @@ biggest saving is to shade fewer.
 
 **Render scale**: the screen-sized targets (depth, normals, HDR, AO, bloom, LDR) are created at
 the window's size times the render scale, and every pass up to tone mapping works at that size.
-Only the final pass draws at the swapchain's size: it reads the LDR image with bilinear
-filtering at `gl_FragCoord / output size`, which scales the picture up. At 0.5, a quarter of
-the pixels are shaded; the picture is softer but keeps its framing. FXAA's neighbour offsets
-stay in LDR texels, so it still finds the edges of the small image. With TAA on, TAA does the
+Only the final pass draws at the swapchain's size: it reads the LDR image (or FXAA's result,
+also at the render size) with bilinear filtering at `gl_FragCoord / output size`, which scales
+the picture up. At 0.5, a quarter of the pixels are shaded; the picture is softer but keeps
+its framing. With TAA on, TAA does the
 upscaling instead (see "How temporal anti-aliasing works"), and auto exposure, bloom and tone
 mapping run at the window's size.
 
@@ -1828,8 +1838,8 @@ mapping run at the window's size.
 | Preset | Render scale | Shadow cascades | Light shadows | SSAO | Bloom | FXAA | OIT | Fog | Probes baked per frame | Particles |
 |--------|--------------|-----------------|---------------|------|-------|------|-----|-----|------------------------|-----------|
 | low    | 0.5          | 2 × 1024²       | off           | off  | off   | off  | off (sorted) | no fog | no probes | half |
-| medium | 0.75         | 3 × 1024²       | 512²          | on   | on    | on   | on  | 16 steps, ¼ res, sun shadows only | 4 | all |
-| high   | 1            | 4 × 2048²       | 1024²         | on   | on    | on   | on  | 32 steps, ½ res | 16 | all |
+| medium | 0.75         | 3 × 1024²       | 512²          | 8 samples | from ¼ res | on | on  | 16 steps, ¼ res, sun shadows only | 4 | all |
+| high   | 1            | 4 × 2048²       | 1024²         | 16 samples | from ½ res | on | on  | 32 steps, ½ res | 16 | all |
 
 Shadow maps cost more on a phone than their few triangles suggest: four 2048² maps are 64 MB of
 depth cleared and written every frame, and a tiling GPU's memory bandwidth is its tightest
@@ -1846,7 +1856,9 @@ has signalled, so the CPU never waits. The difference between two timestamps, ti
 `timestampPeriod` (nanoseconds per tick), is that part's time; the counter only has
 `timestampValidBits` bits, so differences are masked to undo wrap-around. The app averages them
 over a second. On a tiling GPU the passes overlap, so the split is approximate; the total is
-right.
+right. The OIT pass has a timestamp inside it, between the blended primitives and the
+particles, which on a tiler is rougher still: the pass runs a tile at a time, both parts in
+each.
 
 **The overlay** (`overlay.c`) turns the text into rectangles with `stb_easy_font` every frame,
 two triangles each, plus a see-through background, into a per-frame vertex buffer. It's drawn
@@ -2122,8 +2134,8 @@ vertex.
   will have probes) and queueing them on the pipeline thread before its first frame
 - Adaptive resolution: lower the render scale when frames take too long, raise it when there's
   headroom
-- Run FXAA at the render resolution and upscale afterwards (or a sharper upscale, like FSR 1):
-  at a render scale of 0.75 that's about half the work
+- A sharper upscale than bilinear when the render scale is below 1 (like FSR 1's edge-adaptive
+  filter and sharpening)
 - `mediump` in the lighting shader, where it's safe (colours, not positions or the GGX
   distribution, whose tiny values at low roughness don't fit in 16 bits)
 - Opening `.glb` files from Android's Files app directly ("Open with"), and a menu of models

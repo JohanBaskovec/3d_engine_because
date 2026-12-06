@@ -27,7 +27,9 @@ typedef struct QualityPreset {
     uint32_t shadow_map_size;
     uint32_t light_shadow_size; /* spot and point light shadows (see renderer_set_light_shadow_size); 0 = off */
     bool ssao;  /* ambient occlusion */
+    bool ssao_lean; /* with half the samples (see ssao.h) */
     bool bloom;
+    uint32_t bloom_scale; /* the bloom chain starts at 1/bloom_scale of the render size (2 or 4) */
     bool fxaa;
     bool oit;   /* order-independent transparency, else blended surfaces are sorted */
     uint32_t fog_steps; /* volumetric fog's steps per ray (see renderer.fog_steps); 0 = no fog */

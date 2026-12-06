@@ -53,6 +53,11 @@ void ssao_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Ssao* 
     /* Set 0 is the per-frame scene data (camera projection, AO settings). */
     VkDescriptorSetLayout layouts[2] = {scene_set_layout, out->set_layout};
     pipeline_create_compute(ctx, SHADER_DIR "/ssao.comp.spv", layouts, 2, 0, &out->pipeline);
+    int32_t lean_samples = SSAO_LEAN_SAMPLES;
+    VkSpecializationMapEntry entry = {0, 0, sizeof(int32_t)};
+    VkSpecializationInfo spec = {.mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(lean_samples),
+                                 .pData = &lean_samples};
+    pipeline_create_compute_specialized(ctx, SHADER_DIR "/ssao.comp.spv", layouts, 2, 0, &spec, &out->lean_pipeline);
     pipeline_create_compute(ctx, SHADER_DIR "/ssao_blur.comp.spv", layouts, 2, 0, &out->blur_pipeline);
 }
 
@@ -64,6 +69,7 @@ static void destroy_images(GpuContext* ctx, Ssao* ssao) {
 void ssao_destroy(GpuContext* ctx, Ssao* ssao) {
     destroy_images(ctx, ssao);
     pipeline_destroy(ctx, &ssao->pipeline);
+    pipeline_destroy(ctx, &ssao->lean_pipeline);
     pipeline_destroy(ctx, &ssao->blur_pipeline);
     vkDestroyDescriptorPool(ctx->device, ssao->pool, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, ssao->set_layout, NULL);
@@ -109,7 +115,7 @@ static void dispatch(VkCommandBuffer cmd, const Pipeline* pipeline, VkDescriptor
     vkCmdDispatch(cmd, (extent.width + 7) / 8, (extent.height + 7) / 8, 1);
 }
 
-void ssao_record(Ssao* ssao, VkCommandBuffer cmd, VkDescriptorSet scene_set, bool enabled) {
+void ssao_record(Ssao* ssao, VkCommandBuffer cmd, VkDescriptorSet scene_set, bool enabled, bool lean) {
     if (!enabled) {
         /* mesh.frag won't read it, but it must be in the promised layout. */
         gpu_image_barrier(cmd, &ssao->result, 0, 1, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -124,7 +130,7 @@ void ssao_record(Ssao* ssao, VkCommandBuffer cmd, VkDescriptorSet scene_set, boo
     gpu_image_barrier(cmd, &ssao->raw, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    dispatch(cmd, &ssao->pipeline, scene_set, ssao->set, ssao->raw.extent);
+    dispatch(cmd, lean ? &ssao->lean_pipeline : &ssao->pipeline, scene_set, ssao->set, ssao->raw.extent);
 
     gpu_image_barrier(cmd, &ssao->raw, 0, 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

@@ -1,7 +1,7 @@
 #version 450
 
 // Final pass: anti-aliasing with FXAA (after Timothy Lottes' FXAA 3.11), then
-// output to the sRGB swapchain. FXAA finds pixels on a high-contrast edge,
+// output to the sRGB swapchain (or to an image the final pass scales up). FXAA finds pixels on a high-contrast edge,
 // works out the edge's direction and how far it runs, and blends each pixel
 // with its neighbour across the edge by how far it is from the edge's ends.
 // That turns staircases into smooth gradients without rendering more samples.
@@ -14,9 +14,12 @@ precision highp int;
 layout(set = 0, binding = 0) uniform sampler2D ldr_image; // sRGB-encoded rgb, luma in alpha; bilinear
 layout(push_constant) uniform Push {
     vec2 texel;        // 1 / image size
-    vec2 output_texel; // 1 / swapchain size (larger when the scene is rendered at a lower resolution)
-    uint enabled;
+    vec2 output_texel; // 1 / the size drawn at (the swapchain's, larger when the scene is rendered smaller)
+    uint flags;        // FLAG_* (FINAL_* in postfx.c)
 } pc;
+
+const uint FLAG_FXAA = 1u;      // anti-alias, else copy
+const uint FLAG_KEEP_SRGB = 2u; // drawing into an RGBA8 image that the final pass will scale up
 
 layout(location = 0) out vec4 out_color;
 
@@ -24,9 +27,10 @@ const float EDGE_THRESHOLD_MIN = 0.0312; // ignore contrast below this (dark are
 const float EDGE_THRESHOLD_REL = 0.125;  // ...or below this fraction of the local maximum
 const float SUBPIXEL_QUALITY = 0.75;     // how much to soften single-pixel details
 
-// Cost matters here more than anywhere: this runs once per screen pixel, at
-// the full resolution of the screen even when the scene is rendered smaller,
-// and on a phone GPU every texture read counts. Hence:
+// Cost matters here more than anywhere: this runs once per pixel, over the
+// whole picture (when the scene is rendered smaller than the screen, at the
+// render size, before the final pass scales it up: see postfx_record), and
+// on a phone GPU every texture read counts. Hence:
 // - The luma (brightness) values are "mediump": 16-bit floats are plenty for
 //   brightness between 0 and 1, and mobile GPUs run them twice as fast and
 //   fit more pixels in flight. Desktop GPUs ignore the hint. Coordinates stay
@@ -148,7 +152,9 @@ vec3 srgb_to_linear(vec3 c) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy * pc.output_texel;
-    vec3 color = pc.enabled != 0u ? fxaa(uv) : textureLod(ldr_image, uv, 0.0).rgb;
-    // The swapchain is sRGB: give it linear values and let the hardware encode.
-    out_color = vec4(srgb_to_linear(color), 1.0);
+    vec3 color = (pc.flags & FLAG_FXAA) != 0u ? fxaa(uv) : textureLod(ldr_image, uv, 0.0).rgb;
+    // The swapchain is sRGB: give it linear values and let the hardware
+    // encode. An image the final pass reads again keeps the encoding: 8 bits
+    // spent evenly on perceived brightness, as in the LDR image.
+    out_color = vec4((pc.flags & FLAG_KEEP_SRGB) != 0u ? color : srgb_to_linear(color), 1.0);
 }

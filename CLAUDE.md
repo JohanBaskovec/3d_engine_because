@@ -133,7 +133,9 @@ works, slowly: the demo runs at about 8 fps.
   look: pixel checks run there (it's the default). Presets only turn things off or down; changing
   one waits for the GPU and recreates targets, so anything sized by the render scale or the
   shadow map size must be rebuilt by `renderer_set_render_scale` / `renderer_set_shadow_quality`
-  / `renderer_set_light_shadow_size`.
+  / `renderer_set_light_shadow_size` / `renderer_set_bloom_scale`. With a render scale below 1
+  (and no TAA) FXAA runs at the render size into `postfx.aa` before the final pass scales up:
+  check medium, not only high.
 - **Light clusters** (`light_clusters.c`): fragments, the fog's steps and particles only see
   the lights of their cluster, and the lists keep light order, so the picture is the same as
   looping over every light: check that by swapping the cluster loop in `mesh.glsl` for one over

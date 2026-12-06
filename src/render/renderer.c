@@ -107,8 +107,8 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
     static const char* const names[GPU_TIMER_COUNT] = {
-        "shadows", "probes", "prepass", "ssao",    "particles", "fog",  "oit",
-        "lighting", "ssr",   "taa",      "exposure", "bloom",  "tonemap", "fxaa"};
+        "shadows",  "probes", "prepass", "ssao",     "particles", "fog",     "oit",
+        "oit particles", "lighting", "ssr", "taa", "exposure", "bloom", "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
 
@@ -471,7 +471,7 @@ static void create_targets(Renderer* r) {
         post_input = r->taa.resolved.view;
     }
 
-    postfx_resize(ctx, &r->postfx, r->post_extent, r->swapchain.extent, post_input, r->ssao.result.view,
+    postfx_resize(ctx, &r->postfx, r->post_extent, r->swapchain.extent, r->bloom_scale, post_input, r->ssao.result.view,
                   r->depth.view, r->nearest_sampler, r->swapchain.views, r->swapchain.image_count);
 
     write_scene_image(r, SCENE_AO_BINDING, r->nearest_sampler, r->ssao.result.view,
@@ -517,6 +517,16 @@ void renderer_set_fog_scale(Renderer* r, uint32_t scale) {
     scale = scale >= 4 ? 4 : 2;
     if (scale == r->fog_scale) return;
     r->fog_scale = scale;
+    if (!r->hdr_target.handle || !r->swapchain.handle) return;
+    vkDeviceWaitIdle(r->ctx.device);
+    destroy_targets(r);
+    create_targets(r);
+}
+
+void renderer_set_bloom_scale(Renderer* r, uint32_t scale) {
+    scale = scale >= 4 ? 4 : 2;
+    if (scale == r->bloom_scale) return;
+    r->bloom_scale = scale;
     if (!r->hdr_target.handle || !r->swapchain.handle) return;
     vkDeviceWaitIdle(r->ctx.device);
     destroy_targets(r);
@@ -880,6 +890,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
     r->fog_scale = FOG_DEFAULT_SCALE;
+    r->bloom_scale = 2;
     r->fog_light_shadows = true;
     taa_create(&r->ctx, &r->taa);
     particles_create(&r->ctx, r->scene_set_layout, &r->particles);
@@ -1807,6 +1818,11 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->oit_pipeline[MESH_VARIANT_ALL].layout, 0, 1, &f->scene_set, 0,
                             NULL);
     draw_queue_pass(r, cmd, DRAW_OIT);
+    /* A time stamp inside the pass splits the surfaces' time from the
+     * particles'. On a phone's tiled GPU it is only roughly right: the pass
+     * runs a tile at a time, both parts in each, so the split is where the
+     * GPU happened to be when it wrote the stamp. */
+    write_timestamp(r, f, GPU_TIMER_OIT);
     particles_draw(&r->particles, cmd, f->scene_set, r->particle_queue, r->particle_queue_count, true,
                    r->particle_density);
     oit_end(&r->oit, cmd);
@@ -2004,7 +2020,7 @@ void renderer_end_frame(Renderer* r) {
     write_timestamp(r, f, GPU_TIMER_PROBES);
     record_prepass(r, f->cmd);
     write_timestamp(r, f, GPU_TIMER_PREPASS);
-    ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao);
+    ssao_record(&r->ssao, f->cmd, f->scene_set, lighting->ao_radius > 0.0f || r->show_ao, r->ssao_lean);
     write_timestamp(r, f, GPU_TIMER_SSAO);
     /* Particles move by the time since the last frame, but no more than a
      * tenth of a second: after a hitch (or a frame not drawn) they carry on
@@ -2023,8 +2039,12 @@ void renderer_end_frame(Renderer* r) {
     /* With nothing transparent in view, OIT would only cost a clear and a
      * full-screen pass: skip it. */
     bool oit = r->use_oit && (pass_in_view(r, DRAW_OIT) || r->particle_queue_count > 0);
-    if (oit) record_oit_pass(r, f->cmd);
-    write_timestamp(r, f, GPU_TIMER_OIT);
+    if (oit) {
+        record_oit_pass(r, f->cmd);
+    } else {
+        write_timestamp(r, f, GPU_TIMER_OIT);
+    }
+    write_timestamp(r, f, GPU_TIMER_OIT_PARTICLES);
     record_lighting_pass(r, f->cmd, oit, fog);
     if (pass_in_view(r, DRAW_TRANSMISSION)) record_transmission_pass(r, f->cmd);
     finish_lighting(r, f->cmd);

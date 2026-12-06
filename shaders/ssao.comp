@@ -19,7 +19,10 @@ layout(set = 1, binding = 1) uniform sampler2D normal_buffer;
 // r: occlusion, g: this texel's view distance, for ssao_blur.comp.
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D ao_out;
 
-const int SAMPLE_COUNT = 16;
+// Samples per pixel: 16 on high, 8 on medium, where the 4x4 tile of
+// rotations and the blur still hide the extra noise (a specialization
+// constant, so each count gets its own compiled loop).
+layout(constant_id = 0) const int SAMPLE_COUNT = 16;
 const float TWO_PI = 6.28318530718;
 
 float radical_inverse(uint bits) {

@@ -42,14 +42,23 @@ AppOptions app_default_options(void) {
  * none of the screen-space extras, light shadows or OIT's extra targets.
  * High is everything at full resolution. */
 static const QualityPreset k_quality_presets[QUALITY_COUNT] = {
-    [QUALITY_LOW] = {"low", 0.5f, 2, 1024, 0, false, false, false, false, 0, FOG_DEFAULT_SCALE, false, 0, 0.5f},
+    [QUALITY_LOW] = {.name = "low", .render_scale = 0.5f, .shadow_cascades = 2, .shadow_map_size = 1024,
+                     .bloom_scale = 4, .fog_scale = FOG_DEFAULT_SCALE, .particles = 0.5f},
     /* Medium's fog marches one texel per 4x4 pixels (high: per 2x2), with
      * half the steps, and lets point and spot lights through everywhere: at
-     * each step only the sun's shadow map is read, not one map per light. */
-    [QUALITY_MEDIUM] = {"medium", 0.75f, 3, 1024, 512, true, true, true, true, FOG_DEFAULT_STEPS / 2, 4, false,
-                        PROBE_DEFAULT_BATCH / 4, 1.0f},
-    [QUALITY_HIGH] = {"high", 1.0f, SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, LOCAL_SHADOW_SIZE, true, true, true, true,
-                      FOG_DEFAULT_STEPS, FOG_DEFAULT_SCALE, true, PROBE_DEFAULT_BATCH, 1.0f},
+     * each step only the sun's shadow map is read, not one map per light.
+     * SSAO takes half the samples (its blur hides the extra noise) and bloom
+     * starts at a quarter of the render size: both are full-screen passes
+     * whose cost is mostly texture reads. */
+    [QUALITY_MEDIUM] = {.name = "medium", .render_scale = 0.75f, .shadow_cascades = 3, .shadow_map_size = 1024,
+                        .light_shadow_size = 512, .ssao = true, .ssao_lean = true, .bloom = true, .bloom_scale = 4,
+                        .fxaa = true, .oit = true, .fog_steps = FOG_DEFAULT_STEPS / 2, .fog_scale = 4,
+                        .probe_batch = PROBE_DEFAULT_BATCH / 4, .particles = 1.0f},
+    [QUALITY_HIGH] = {.name = "high", .render_scale = 1.0f, .shadow_cascades = SHADOW_CASCADE_COUNT,
+                      .shadow_map_size = SHADOW_MAP_SIZE, .light_shadow_size = LOCAL_SHADOW_SIZE, .ssao = true,
+                      .bloom = true, .bloom_scale = 2, .fxaa = true, .oit = true, .fog_steps = FOG_DEFAULT_STEPS,
+                      .fog_scale = FOG_DEFAULT_SCALE, .fog_light_shadows = true, .probe_batch = PROBE_DEFAULT_BATCH,
+                      .particles = 1.0f},
 };
 
 const QualityPreset* app_quality_preset(Quality quality) {
@@ -73,6 +82,8 @@ static void apply_quality(App* app, Quality quality) {
     renderer_set_shadow_quality(renderer, preset->shadow_cascades, preset->shadow_map_size);
     renderer_set_light_shadow_size(renderer, app->opts.no_light_shadows ? 0 : preset->light_shadow_size);
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
+    renderer->ssao_lean = preset->ssao_lean;
+    renderer_set_bloom_scale(renderer, preset->bloom_scale);
     renderer->use_oit = preset->oit && !app->opts.no_oit;
     renderer->fog_steps = preset->fog_steps;
     renderer_set_fog_scale(renderer, preset->fog_scale);

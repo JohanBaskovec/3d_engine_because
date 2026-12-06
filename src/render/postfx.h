@@ -14,7 +14,9 @@
  *   bloom     compute: a chain of ever smaller blurred copies of the HDR image,
  *             summed back up (bloom_down.comp, bloom_up.comp)
  *   tonemap   HDR + bloom -> 8-bit sRGB-encoded image, luma in alpha
- *   final     FXAA anti-aliasing (or a plain copy) -> swapchain
+ *   fxaa      only when rendered smaller than the screen: FXAA at the render
+ *             size, LDR image -> `aa`
+ *   final     FXAA anti-aliasing (or a plain copy, scaled up) -> swapchain
  */
 #define BLOOM_MAX_MIPS 6
 #define POSTFX_FRAMES 2 /* frames in flight */
@@ -42,7 +44,7 @@ typedef struct PostFx {
     VkDescriptorSetLayout bloom_set_layout;
     Pipeline bloom_down;
     Pipeline bloom_up;
-    GpuImage bloom; /* RGBA16F, half the screen size, bloom_mips mips */
+    GpuImage bloom; /* RGBA16F, half (or a quarter of) the render size, bloom_mips mips */
     uint32_t bloom_mips;
     VkImageView bloom_mip_views[BLOOM_MAX_MIPS];
     VkDescriptorSet bloom_down_sets[BLOOM_MAX_MIPS]; /* writes mip i */
@@ -67,8 +69,12 @@ typedef struct PostFx {
     VkFramebuffer ldr_framebuffer;
 
     VkDescriptorSetLayout final_set_layout;
-    VkDescriptorSet final_set;
+    VkDescriptorSet final_set;    /* samples `ldr` */
+    VkDescriptorSet final_aa_set; /* samples `aa` */
     Pipeline final;
+    Pipeline fxaa;       /* fxaa.frag into `aa` */
+    GpuImage aa;         /* RGBA8, like `ldr`; only when the render size isn't the screen's */
+    VkFramebuffer aa_framebuffer;
     VkRenderPass final_pass;               /* into a swapchain image */
     VkFramebuffer* swapchain_framebuffers; /* one per swapchain image */
     uint32_t swapchain_image_count;
@@ -84,9 +90,10 @@ void postfx_destroy_pipelines(GpuContext* ctx, PostFx* pfx);
  * HDR, AO and depth images. Only while no frame is in flight, and after
  * postfx_create_pipelines. */
 /* `extent` is the size the scene is rendered at, `output_extent` the
- * swapchain's: the final pass scales from one to the other. */
-void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D output_extent, VkImageView hdr_view,
-                   VkImageView ao_view, VkImageView depth_view, VkSampler nearest_sampler,
+ * swapchain's: the final pass scales from one to the other. The bloom chain
+ * starts at 1/bloom_scale of `extent` (2 or 4). */
+void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D output_extent, uint32_t bloom_scale,
+                   VkImageView hdr_view, VkImageView ao_view, VkImageView depth_view, VkSampler nearest_sampler,
                    const VkImageView* swapchain_views, uint32_t swapchain_image_count);
 void postfx_destroy_targets(GpuContext* ctx, PostFx* pfx);
 /* The auto exposure correction (in stops, + = brighter) applied by frame

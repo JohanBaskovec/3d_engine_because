@@ -63,9 +63,12 @@ typedef struct ExposurePush {
 
 typedef struct FinalPush {
     float texel[2];        /* 1 / the LDR image's size */
-    float output_texel[2]; /* 1 / the swapchain's size */
-    uint32_t enabled;
+    float output_texel[2]; /* 1 / the size drawn at */
+    uint32_t flags;        /* FINAL_* (keep in step with fxaa.frag) */
 } FinalPush;
+
+#define FINAL_FXAA 1u      /* anti-alias, else copy */
+#define FINAL_KEEP_SRGB 2u /* write sRGB-encoded values (into `aa`), not linear ones for the swapchain */
 
 /* Bindings in order: samplers, then storage images, then storage buffers. */
 static VkDescriptorSetLayout create_set_layout(GpuContext* ctx, uint32_t sampler_count, uint32_t storage_count,
@@ -135,13 +138,15 @@ void postfx_create(GpuContext* ctx, PostFx* out) {
     out->final_set_layout = create_set_layout(ctx, 1, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT);
 
     VkDescriptorPoolSize sizes[3] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2 * BLOOM_MAX_MIPS + 6},
+        /* Bloom: one per set (2 per mip); histogram 2, tone mapping 3, the
+         * final pass's two sets 1 each. */
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 2 * BLOOM_MAX_MIPS + 7},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 2 * BLOOM_MAX_MIPS},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 2 * BLOOM_MAX_MIPS + 4,
+        .maxSets = 2 * BLOOM_MAX_MIPS + 5,
         .poolSizeCount = (uint32_t)ARRAY_COUNT(sizes),
         .pPoolSizes = sizes,
     };
@@ -154,6 +159,7 @@ void postfx_create(GpuContext* ctx, PostFx* out) {
     out->exposure_set = allocate_set(ctx, out->pool, out->exposure_set_layout);
     out->tonemap_set = allocate_set(ctx, out->pool, out->tonemap_set_layout);
     out->final_set = allocate_set(ctx, out->pool, out->final_set_layout);
+    out->final_aa_set = allocate_set(ctx, out->pool, out->final_set_layout);
 
     /* Auto exposure buffers, and the descriptors that only point at them. */
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -217,11 +223,15 @@ void postfx_create_pipelines(GpuContext* ctx, PostFx* pfx, VkFormat swapchain_fo
     desc.push_constant_ranges = &final_push;
     desc.render_pass = pfx->final_pass;
     pipeline_create(ctx, &desc, &pfx->final);
+    /* The same shader into the LDR format, for FXAA before scaling up. */
+    desc.render_pass = pfx->tonemap_pass;
+    pipeline_create(ctx, &desc, &pfx->fxaa);
 }
 
 void postfx_destroy_pipelines(GpuContext* ctx, PostFx* pfx) {
     pipeline_destroy(ctx, &pfx->tonemap);
     pipeline_destroy(ctx, &pfx->final);
+    pipeline_destroy(ctx, &pfx->fxaa);
     vkDestroyRenderPass(ctx->device, pfx->tonemap_pass, NULL);
     vkDestroyRenderPass(ctx->device, pfx->final_pass, NULL);
 }
@@ -230,8 +240,11 @@ void postfx_destroy_targets(GpuContext* ctx, PostFx* pfx) {
     for (uint32_t i = 0; i < pfx->bloom_mips; ++i) vkDestroyImageView(ctx->device, pfx->bloom_mip_views[i], NULL);
     if (pfx->bloom.handle) gpu_image_destroy(ctx, &pfx->bloom);
     if (pfx->ldr.handle) gpu_image_destroy(ctx, &pfx->ldr);
+    if (pfx->aa.handle) gpu_image_destroy(ctx, &pfx->aa);
     pfx->bloom_mips = 0;
     vkDestroyFramebuffer(ctx->device, pfx->ldr_framebuffer, NULL);
+    vkDestroyFramebuffer(ctx->device, pfx->aa_framebuffer, NULL);
+    pfx->aa_framebuffer = VK_NULL_HANDLE;
     for (uint32_t i = 0; i < pfx->swapchain_image_count; ++i) {
         vkDestroyFramebuffer(ctx->device, pfx->swapchain_framebuffers[i], NULL);
     }
@@ -271,14 +284,21 @@ static VkWriteDescriptorSet image_write(VkDescriptorSet set, uint32_t binding, V
     };
 }
 
-void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D output_extent, VkImageView hdr_view,
-                   VkImageView ao_view, VkImageView depth_view, VkSampler nearest_sampler,
+void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D output_extent, uint32_t bloom_scale,
+                   VkImageView hdr_view, VkImageView ao_view, VkImageView depth_view, VkSampler nearest_sampler,
                    const VkImageView* swapchain_views, uint32_t swapchain_image_count) {
     postfx_destroy_targets(ctx, pfx);
 
-    /* Bloom chain: half size down to a few pixels. The whole image stays in
-     * GENERAL: each pass reads one mip while writing another. */
-    VkExtent2D half = {extent.width > 1 ? extent.width / 2 : 1, extent.height > 1 ? extent.height / 2 : 1};
+    /* Bloom chain: half size (or a quarter) down to a few pixels. The whole
+     * image stays in GENERAL: each pass reads one mip while writing another.
+     * The first downsample's 13 taps, two pixels apart, each a bilinear read
+     * of 2x2 pixels, cover 6x6 pixels of the HDR image around each texel's
+     * centre: at a quarter size, where a texel stands for 4x4 pixels, that
+     * still reads every one of them (no bright pixel slips between taps and
+     * flickers), for a quarter of the work, and the same for the last
+     * upsample. The glow loses a little of its finest scale. */
+    uint32_t s = bloom_scale >= 4 ? 4 : 2;
+    VkExtent2D half = {extent.width >= s ? extent.width / s : 1, extent.height >= s ? extent.height / s : 1};
     uint32_t mips = 1;
     while (mips < BLOOM_MAX_MIPS && (half.width >> mips) >= 2 && (half.height >> mips) >= 2) ++mips;
     pfx->bloom_mips = mips;
@@ -298,6 +318,14 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D o
     gpu_image_create(ctx, extent, 1, LDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_COLOR_BIT, &pfx->ldr);
     pfx->ldr_framebuffer = framebuffer_create(ctx, pfx->tonemap_pass, pfx->ldr.view, VK_NULL_HANDLE, extent);
+    /* Rendered smaller than the screen: FXAA runs at the render size, into
+     * `aa`, which the final pass then only scales up (see postfx_record). */
+    bool upscale = extent.width != output_extent.width || extent.height != output_extent.height;
+    if (upscale) {
+        gpu_image_create(ctx, extent, 1, LDR_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT, &pfx->aa);
+        pfx->aa_framebuffer = framebuffer_create(ctx, pfx->tonemap_pass, pfx->aa.view, VK_NULL_HANDLE, extent);
+    }
     pfx->swapchain_framebuffers = malloc(swapchain_image_count * sizeof(VkFramebuffer));
     if (!pfx->swapchain_framebuffers) FATAL("Out of memory");
     pfx->swapchain_image_count = swapchain_image_count;
@@ -349,6 +377,11 @@ void postfx_resize(GpuContext* ctx, PostFx* pfx, VkExtent2D extent, VkExtent2D o
                                         .imageView = pfx->ldr.view,
                                         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     writes[n++] = image_write(pfx->final_set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &final_info);
+    VkDescriptorImageInfo final_aa_info = final_info;
+    if (upscale) {
+        final_aa_info.imageView = pfx->aa.view;
+        writes[n++] = image_write(pfx->final_aa_set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &final_aa_info);
+    }
     vkUpdateDescriptorSets(ctx->device, n, writes, 0, NULL);
 }
 
@@ -501,6 +534,33 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, ui
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (settings->step_done) settings->step_done(settings->step_user, POSTFX_STEP_TONEMAP);
 
+    /* Rendered smaller than the screen, FXAA runs first, at the render size,
+     * into `aa`: anti-aliasing at the screen's size would run its edge
+     * analysis on every screen pixel, 1.8 times as many at a 0.75 render
+     * scale, though it only finds the staircases on the smaller image's
+     * grid anyway. The final pass then only scales the result up. */
+    VkDescriptorSet final_set = pfx->final_set;
+    uint32_t final_flags = settings->fxaa ? FINAL_FXAA : 0u;
+    if (settings->fxaa && pfx->aa.handle) {
+        /* The previous frame's final pass may still be reading it. */
+        gpu_image_barrier(cmd, &pfx->aa, 0, 1, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        begin_fullscreen(cmd, pfx->tonemap_pass, pfx->aa_framebuffer, extent, &pfx->fxaa, pfx->final_set);
+        FinalPush ap = {{1.0f / (float)extent.width, 1.0f / (float)extent.height},
+                        {1.0f / (float)extent.width, 1.0f / (float)extent.height},
+                        FINAL_FXAA | FINAL_KEEP_SRGB};
+        vkCmdPushConstants(cmd, pfx->fxaa.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ap), &ap);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+        gpu_image_barrier(cmd, &pfx->aa, 0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        final_set = pfx->final_aa_set;
+        final_flags = 0u;
+    }
+
     /* FXAA (or a copy) into the swapchain image, scaling the picture up to
      * it if it was rendered smaller (with bilinear filtering). */
     gpu_image_barrier_raw(cmd, swapchain_image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1,
@@ -508,10 +568,9 @@ void postfx_record(PostFx* pfx, VkCommandBuffer cmd, VkImage swapchain_image, ui
                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     begin_fullscreen(cmd, pfx->final_pass, pfx->swapchain_framebuffers[image_index], output_extent, &pfx->final,
-                     pfx->final_set);
+                     final_set);
     FinalPush fp = {{1.0f / (float)extent.width, 1.0f / (float)extent.height},
-                    {1.0f / (float)output_extent.width, 1.0f / (float)output_extent.height},
-                    settings->fxaa ? 1u : 0u};
+                    {1.0f / (float)output_extent.width, 1.0f / (float)output_extent.height}, final_flags};
     vkCmdPushConstants(cmd, pfx->final.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(fp), &fp);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     /* The pass stays open: see postfx.h. */

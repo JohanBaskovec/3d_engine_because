@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Models a chess set with Forma, and writes the chess scene.
 
-    tools/chess/make_chess.py [--out DIR] [--previews] [--scene FILE] [NAME...]
+    tools/chess/make_chess.py [--out DIR] [--scripts DIR] [--previews] [--scene FILE] [NAME...]
 
 Forma (https://github.com/wrong-nebula/forma, GPL-3.0) is a small headless
 modelling engine driven by a text language, Forma-Pipe: `box(...) | cut(...)`.
@@ -11,8 +11,11 @@ outline) and writes one Forma-Pipe script per model; Forma does the modelling
 have no clear coat, so the script adds one to the GLB afterwards: lacquer on
 the wood (KHR_materials_clearcoat).
 
-The models go into assets/models/chess/ (not committed, like every model), the
-Forma scripts into assets/models/chess/forma/, to read or edit and run with
+The models go into scenes/chess/, where they're committed with the scene (the
+scene doesn't need Forma; this script only remakes them). Forma's output is
+the same, byte for byte, every run, so remaking them changes only what the
+script changed. The Forma scripts go into assets/models/chess-forma/ (not
+committed), to read or edit and run with
 `forma eval --strict --render preview.png FILE`. NAMEs pick models (pawn, rook,
 knight, bishop, queen, king, board, table, room); none means all. --previews
 also saves Forma's own four-view renders next to the scripts. --scene FILE
@@ -374,11 +377,11 @@ def add_clearcoat(path):
 
 
 
-def run_forma(name, script, out_dir, scene, previews):
+def run_forma(name, script, out_dir, src_dir, scene, previews):
     """Writes a model's Forma-Pipe script and has Forma make its GLB. --strict
     makes Forma check the result is a watertight solid, and refuse it if not."""
-    src_dir = os.path.join(out_dir, "forma")
     os.makedirs(src_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(src_dir, name + ".forma")
     with open(path, "w") as f:
         f.write(script)
@@ -414,8 +417,8 @@ def scene_text():
     random.seed(4)
     out = [
         "# A game of chess in progress, on a table. The pieces, board and table were",
-        "# modelled with Forma (tools/chess/make_chess.py writes their GLB files into",
-        "# assets/models/chess/; run it first). The pieces stand in the board's space,",
+        "# modelled with Forma by tools/chess/make_chess.py, which also wrote this file:",
+        "# change the script rather than this. The pieces stand in the board's space,",
         "# so moving or turning the board takes them along. Units are metres.",
         "#",
         "# The position: 1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Bxc6 dxc6 5.O-O, the Ruy Lopez's",
@@ -428,16 +431,16 @@ def scene_text():
         "",
         "[entity]",
         "name = room",
-        "model = ../assets/models/chess/room.glb",
+        "model = chess/room.glb",
         "",
         "[entity]",
         "name = table",
-        "model = ../assets/models/chess/table.glb",
+        "model = chess/table.glb",
         "",
         "[entity]",
         "name = board",
         "parent = table",
-        "model = ../assets/models/chess/board.glb",
+        "model = chess/board.glb",
         "position = 0 0.75 0",
         "rotation = 3 0 0",
         "",
@@ -464,14 +467,14 @@ def scene_text():
                     # (white's turned a little towards the camera, showing a profile)
                     yaw = (65 if colour == "white" else -90) + random.uniform(-10, 10)
                 out += ["[entity]", "name = %s_%s_%s" % (colour, kind, sq), "parent = board",
-                        "model = ../assets/models/chess/%s_%s.glb" % (colour, kind),
+                        "model = chess/%s_%s.glb" % (colour, kind),
                         "position = %.4f %.4f %.4f" % (x, SURFACE_M, z), "rotation = %.1f 0 0" % yaw, ""]
     # The captured pieces, lying on the table: tipped over (roll) a little past
     # level, as the head is narrower than the foot, then turned (yaw).
     out += [
-        "[entity]", "name = taken_black_knight", "parent = table", "model = ../assets/models/chess/black_knight.glb",
+        "[entity]", "name = taken_black_knight", "parent = table", "model = chess/black_knight.glb",
         "position = 0.33 0.7663 0.16", "rotation = 205 0 101", "",
-        "[entity]", "name = taken_white_bishop", "parent = table", "model = ../assets/models/chess/white_bishop.glb",
+        "[entity]", "name = taken_white_bishop", "parent = table", "model = chess/white_bishop.glb",
         "position = -0.33 0.7658 -0.15", "rotation = 20 0 98", "",
     ]
     return "\n".join(out)
@@ -479,7 +482,8 @@ def scene_text():
 
 def main():
     parser = argparse.ArgumentParser(description="Models a chess set with Forma.")
-    parser.add_argument("--out", default=os.path.join(ROOT, "assets", "models", "chess"))
+    parser.add_argument("--out", default=os.path.join(ROOT, "scenes", "chess"))
+    parser.add_argument("--scripts", default=os.path.join(ROOT, "assets", "models", "chess-forma"))
     parser.add_argument("--previews", action="store_true")
     parser.add_argument("--scene", metavar="FILE")
     parser.add_argument("names", nargs="*")
@@ -501,10 +505,10 @@ def main():
             body = PIECES[name]()
             for colour, mat in COLOURS.items():
                 script = 'units("mm")\n%s\n%s_%s = piece | %s\n' % (body, colour, name, mat)
-                run_forma("%s_%s" % (colour, name), script, args.out, False, args.previews and colour == "white")
+                run_forma("%s_%s" % (colour, name), script, args.out, args.scripts, False, args.previews and colour == "white")
         else:
             script = {"board": board, "table": table, "room": room}[name]()
-            run_forma(name, script, args.out, name != "table", args.previews)
+            run_forma(name, script, args.out, args.scripts, name != "table", args.previews)
 
 
 if __name__ == "__main__":

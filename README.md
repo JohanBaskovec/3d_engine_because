@@ -159,8 +159,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
 ./build/engine --floor assets/models/Fox.glb   # press N to switch between its animations
 ./build/engine scenes/courtyard.scene          # a scene file: several models, lights and effects
-tools/chess/make_chess.py                      # models a chess set with Forma (needs Node.js)
-./build/engine scenes/chess.scene              # ...and sets it up on a table, mid-game
+./build/engine scenes/chess.scene              # a chess game on a table (its models are in the repo)
 ```
 
 The environments come from Khronos'
@@ -608,12 +607,14 @@ and play mode's character isn't an entity: play mode is for a single model.
 `scenes/chess.scene` is a game in progress on a table in a room: the Ruy Lopez's exchange
 variation after five moves, with the two pieces taken lying by the board. The pieces are
 children of the board, which is a child of the table, so moving the table moves everything on
-it, and the scene is written by `tools/chess/make_chess.py`, which places them from the position
+it. The scene and its models (`scenes/chess/`, 2 MB) are committed, so it runs as it is; they were
+written by `tools/chess/make_chess.py`, which places the pieces from the position
 in algebraic notation, each a few millimetres off centre and turned at random, as a hand
 leaves them.
 
 The models come from the same script, through [Forma](https://github.com/wrong-nebula/forma)
-(GPL-3.0, fetched by npx when the script runs, not part of the engine), a headless modelling
+(GPL-3.0, fetched by npx when the script runs, not part of the engine: only remaking the models
+needs it, and Node.js), a headless modelling
 engine driven by a text language, where a model is a pipeline of operations:
 `revolve(profile) | cut(box(...)) | add(sphere(...))`. Most chess pieces are *solids of
 revolution*: a profile, the piece's outline from the axis out, turned round the axis like wood

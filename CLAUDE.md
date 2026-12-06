@@ -43,7 +43,9 @@ works, slowly: the demo runs at about 8 fps.
 - **Keys**: GLFW ignores `xdotool key --window`. Use `xdotool windowfocus --sync $W`, then
   `keydown n` and `keyup n`.
 - **Test models**: `tools/fetch_sample_models.sh [--sponza] [--hdri]` downloads Khronos sample
-  models into `assets/models/` (gitignored, like `assets/environments/`). Never commit assets.
+  models into `assets/models/` (gitignored, like `assets/environments/`). Never commit downloaded
+  assets. The one exception is models we make ourselves, small and deterministic, kept next to
+  the scene that uses them (`scenes/chess/`, made by `tools/chess/make_chess.py`).
   The APK packs those named in `android/bundled_models.txt`: only add models whose license
   allows redistribution (CC0, CC BY), and credit them in the README's "Models in the APK".
 - **Switching models**: several model paths on the command line; M cycles (the demo scene
@@ -129,9 +131,9 @@ works, slowly: the demo runs at about 8 fps.
   `World` never moves (TAA matches draws by its address): reload frees slots and reuses them.
   Check scene changes with `scenes/courtyard.scene` (it needs `tools/fetch_sample_models.sh`)
   under `--validation`, editing it while it runs and switching with M. `scenes/chess.scene`
-  (about 40 entities, one model shared by many) needs `tools/chess/make_chess.py` first, which
-  models the set with Forma through npx (Node.js) and also writes that scene (`--scene`):
-  change the script, not the generated file.
+  (about 40 entities, one model shared by many) runs as committed. Its models and the scene file
+  are made by `tools/chess/make_chess.py` (Forma through npx, Node.js; `--scene` rewrites the
+  scene): change the script, not the generated files, and commit what it remakes.
 - **Levels** (`--level`, `collision.c`): loaded once in `app_init`, drawn only with a loaded
   model (not the demo). In a level, `scene_load` scales the model (`Character.scale`, the gaits'
   speeds, `model_height`/`model_size`) and the lighting fits the level's bounds instead of the

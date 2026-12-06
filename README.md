@@ -26,8 +26,9 @@ Current state:
   model's start, stop, turn, jump, fall and land clips when its state changes
 - Levels to walk through (`--level`): the character collides with the level's walls, climbs
   steps, slides down slopes too steep to walk and falls off ledges, on the CPU, against a grid
-  of the level's triangles; the follow camera stays in front of walls. Foot IK puts the feet
-  on steps and slopes, and four-legged models tilt to the ground
+  of the level's triangles; the follow camera stays in front of walls. A four-legged model's
+  body is a row of capsules from its nose to its tail, so its head meets walls too. Foot IK
+  puts the feet on steps and slopes, and four-legged models tilt to the ground
 - Moving platforms: whatever a level's own glTF animations move (platforms, lifts, turntables)
   collides as it moves and carries the character standing on it
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
@@ -2361,6 +2362,13 @@ falls off ledges. All of it is on the CPU, in `collision.c`, against the level's
   pushed out of the triangles it overlaps (the nearest point of the triangle, Ericson's
   closest-point test), sideways only. Three rounds, for corners where leaving one wall
   enters another.
+- **A long body**: one capsule fits someone standing, not a fox. Wide enough for its length,
+  it would stop a fox a body's length from a wall it walks beside; as thin as its body, its
+  head and tail would go into walls. So a model longer than 1.2 times its height gets a row
+  of stacks, one every radius along its heading, from its nose to its tail (where its bounds
+  reach ahead of and behind its origin), each as wide as its body (`CharacterShape.front`,
+  `back`). Turning into a wall pushes it back, as its nose sweeps round. The floor is still
+  found under its feet alone: a fox stepping off a ledge falls when its middle passes it.
 - **What blocks and what doesn't**: walls (anything steeper than 45°) and flat surfaces higher
   than a step (a low ceiling, a table) block it. Below `step_height` the spheres don't reach,
   so steps and kerbs are left to the floor test, which climbs them.
@@ -2542,7 +2550,8 @@ vertex.
 - Foot IK: lock planted feet in place while the body moves on, turn feet to
   the slope, and IK for arms (reaching, holding)
 - Collision: a sphere cast for the camera (a ray lets it get too close to edges), collision
-  between characters, and bodies that push the character (a lift rising into it from below)
+  between characters, bodies that push the character (a lift rising into it from below), and
+  a long body that stands on all its feet (a ray under each end, not just the middle)
 - Motion matching, or a blend space of start and stop clips by angle, instead of one clip per
   action; clips' root motion driving the character during them
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)

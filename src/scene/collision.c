@@ -226,12 +226,12 @@ bool collision_raycast(CollisionMesh* m, Vec3 origin, Vec3 dir, float max_t, flo
     return true;
 }
 
-/* Pushes a sphere (centre feet + up * height) sideways out of the triangles
- * it overlaps, moving *feet. */
-static void push_sphere_out(CollisionMesh* m, const CharacterShape* s, Vec3* feet, float height) {
+/* Pushes a sphere (centre feet + offset) sideways out of the triangles it
+ * overlaps, moving *feet. */
+static void push_sphere_out(CollisionMesh* m, const CharacterShape* s, Vec3* feet, Vec3 offset) {
     if (m->triangle_count == 0) return;
     float r = s->radius;
-    Vec3 center = vec3_add(*feet, vec3(0.0f, height, 0.0f));
+    Vec3 center = vec3_add(*feet, offset);
     uint32_t x0 = clamp_cell((center.x - r - m->bounds_min.x) / m->cell, m->nx);
     uint32_t x1 = clamp_cell((center.x + r - m->bounds_min.x) / m->cell, m->nx);
     uint32_t z0 = clamp_cell((center.z - r - m->bounds_min.z) / m->cell, m->nz);
@@ -300,8 +300,8 @@ bool collision_world_raycast(CollisionWorld* w, Vec3 origin, Vec3 dir, float max
     return hit;
 }
 
-Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* s, Vec3 feet, Vec3 move, float* vertical_speed,
-                              float dt, bool* on_ground, int32_t* ground_body) {
+Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* s, Vec3 feet, Vec3 move, float heading,
+                              float* vertical_speed, float dt, bool* on_ground, int32_t* ground_body) {
     move.y = 0.0f;
     float r = s->radius;
     int32_t ignored;
@@ -311,6 +311,12 @@ Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* s, Vec3 f
      * to the top. */
     float lowest = s->step_height + r, highest = fmaxf(lowest, s->height - r);
     int spheres = 1 + (int)ceilf((highest - lowest) / r);
+    /* The stacks, along the heading: from a radius in from the back to a
+     * radius in from the front (so the end spheres reach the nose and the
+     * tail), at most a radius apart; one at the feet for an upright body. */
+    Vec3 forward = vec3(sinf(heading), 0.0f, cosf(heading));
+    float rear = -fmaxf(0.0f, s->back - r), ahead = fmaxf(0.0f, s->front - r);
+    int stacks = ahead > rear ? 1 + (int)ceilf((ahead - rear) / r) : 1;
     int steps = (int)ceilf(vec3_length(move) / (0.5f * r));
     steps = steps < 1 ? 1 : steps > 32 ? 32 : steps;
     Vec3 step = vec3_scale(move, 1.0f / (float)steps);
@@ -319,11 +325,15 @@ Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* s, Vec3 f
         /* A few rounds: pushing out of one wall can push into another (in a
          * corner). */
         for (int round = 0; round < 3; ++round) {
-            for (int k = 0; k < spheres; ++k) {
-                float h = spheres > 1 ? lowest + (highest - lowest) * (float)k / (float)(spheres - 1) : lowest;
-                for (int32_t b = -1; b < (int32_t)w->body_count; ++b) {
-                    CollisionMesh* m = world_mesh(w, b);
-                    if (m) push_sphere_out(m, s, &feet, h);
+            for (int j = 0; j < stacks; ++j) {
+                float along = stacks > 1 ? rear + (ahead - rear) * (float)j / (float)(stacks - 1) : 0.0f;
+                for (int k = 0; k < spheres; ++k) {
+                    float h = spheres > 1 ? lowest + (highest - lowest) * (float)k / (float)(spheres - 1) : lowest;
+                    Vec3 offset = vec3_add(vec3_scale(forward, along), vec3(0.0f, h, 0.0f));
+                    for (int32_t b = -1; b < (int32_t)w->body_count; ++b) {
+                        CollisionMesh* m = world_mesh(w, b);
+                        if (m) push_sphere_out(m, s, &feet, offset);
+                    }
                 }
             }
         }

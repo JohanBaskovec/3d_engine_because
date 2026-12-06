@@ -783,70 +783,88 @@ static void test_collision(void) {
     bool ground = false;
     float dt = 0.05f;
     /* Standing on the floor, walking: stays on it. */
-    Vec3 p = collision_move_character(&w, &shape, vec3(0, 0, 0), vec3(0.1f, 0, 0), &vy, dt, &ground, NULL);
+    Vec3 p = collision_move_character(&w, &shape, vec3(0, 0, 0), vec3(0.1f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check(ground, "stands on the floor", 0, 1);
     check_near("walks", p.x, 0.1f);
     check_near("on the floor", p.y, 0.0f);
     /* Into the wall: stopped a radius short of it, however fast. */
     p = vec3(2, 0, 0);
-    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0.5f, 0, 0), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0.5f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check_near("stopped by the wall", p.x, 3.0f - shape.radius);
     /* Even in one big move (sub-steps keep it from tunnelling). */
-    p = collision_move_character(&w, &shape, vec3(2, 0, 0), vec3(2.0f, 0, 0), &vy, dt, &ground, NULL);
+    p = collision_move_character(&w, &shape, vec3(2, 0, 0), vec3(2.0f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check_near("doesn't pass through the wall", p.x, 3.0f - shape.radius);
     /* Sliding along it: keeps the part of the move along the wall. */
-    p = collision_move_character(&w, &shape, vec3(2.7f, 0, 0), vec3(0.1f, 0, 0.1f), &vy, dt, &ground, NULL);
+    p = collision_move_character(&w, &shape, vec3(2.7f, 0, 0), vec3(0.1f, 0, 0.1f), 0.0f, &vy, dt, &ground, NULL);
     check_near("slides: x", p.x, 2.7f);
     check_near("slides: z", p.z, 0.1f);
     /* Onto the low step: climbs it. */
     p = vec3(1, 0, -2.5f);
-    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, -0.1f), 0.0f, &vy, dt, &ground, NULL);
     check_near("climbs the low step", p.y, 0.2f);
     check_near("walks onto it", p.z, -3.5f);
     /* And down again, at once, without falling. */
-    p = collision_move_character(&w, &shape, vec3(1, 0.2f, -3.05f), vec3(0, 0, 0.1f), &vy, dt, &ground, NULL);
+    p = collision_move_character(&w, &shape, vec3(1, 0.2f, -3.05f), vec3(0, 0, 0.1f), 0.0f, &vy, dt, &ground, NULL);
     check_near("steps down", p.y, 0.0f);
     check(ground, "steps down without falling", 0, 1);
     /* The high step stops it. */
     p = vec3(-1, 0, -2.5f);
-    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, -0.1f), 0.0f, &vy, dt, &ground, NULL);
     check_near("stopped by the high step", p.z, -3.0f + shape.radius);
     check_near("stays below the high step", p.y, 0.0f);
     /* Off the ledge: falls, faster and faster, and lands on the floor below. */
     p = vec3(0, 0, 9.9f);
     vy = 0.0f;
-    p = collision_move_character(&w, &shape, p, vec3(0, 0, 0.3f), &vy, dt, &ground, NULL);
+    p = collision_move_character(&w, &shape, p, vec3(0, 0, 0.3f), 0.0f, &vy, dt, &ground, NULL);
     check(!ground, "falls off the ledge", 0, 0);
     check_near("falling speed", vy, -shape.gravity * dt);
     check_near("falls", p.y, -shape.gravity * dt * dt);
-    for (int i = 0; i < 40; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, 0), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 40; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check(ground, "lands", 0, 1);
     check_near("on the floor below", p.y, -2.0f);
     check_near("landing stops the fall", vy, 0.0f);
     /* Up the steep ramp: it can't, it slides back and stays on the floor. */
     p = vec3(-2.5f, 0, 4);
     vy = 0.0f;
-    for (int i = 0; i < 40; ++i) p = collision_move_character(&w, &shape, p, vec3(-0.1f, 0, 0), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 40; ++i) p = collision_move_character(&w, &shape, p, vec3(-0.1f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check(p.x > -3.0f - 0.25f, "can't walk up the steep ramp", p.x, -3.0f);
     check_near("stands at the ramp's foot", p.y, 0.0f);
     check(ground, "on the floor at the ramp's foot", 0, 1);
     /* Dropped onto the ramp: slides down it to the floor. */
     p = vec3(-4, 1.8f, 4);
     vy = 0.0f;
-    for (int i = 0; i < 60; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, 0), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 60; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check(ground, "slides down to the floor", 0, 1);
     check_near("ends on the floor", p.y, 0.0f);
     check(p.x > -3.0f, "at the ramp's foot", p.x, -3.0f);
     /* The low ceiling stops it: its head would go through. */
     p = vec3(4, 0, -7);
-    for (int i = 0; i < 20; ++i) p = collision_move_character(&w, &shape, p, vec3(0.1f, 0, 0), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 20; ++i) p = collision_move_character(&w, &shape, p, vec3(0.1f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check(p.x < 5.0f, "stopped by a low ceiling", p.x, 5.0f);
     /* One the character fits under doesn't. */
     CharacterShape small = shape;
     small.height = 1.1f;
     p = vec3(4, 0, -7);
-    for (int i = 0; i < 20; ++i) p = collision_move_character(&w, &small, p, vec3(0.1f, 0, 0), &vy, dt, &ground, NULL);
+    for (int i = 0; i < 20; ++i) p = collision_move_character(&w, &small, p, vec3(0.1f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
     check_near("walks under a high enough ceiling", p.x, 6.0f);
+    /* A long body (a fox): its nose meets the wall first, facing it; its
+     * tail, backing into it; side-on, its flank, a radius away. */
+    CharacterShape fox = {.radius = 0.15f, .height = 0.8f, .step_height = 0.2f, .front = 0.9f, .back = 0.6f,
+                          .max_slope = cosf(VM_PI / 4.0f), .gravity = 10.0f};
+    vy = 0.0f;
+    p = vec3(1, 0, 0);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &fox, p, vec3(0.3f, 0, 0), VM_PI / 2, &vy, dt, &ground, NULL);
+    check_near("long body: nose at the wall", p.x, 3.0f - fox.front);
+    p = vec3(1, 0, 0);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &fox, p, vec3(0.3f, 0, 0), -VM_PI / 2, &vy, dt, &ground, NULL);
+    check_near("long body: tail at the wall", p.x, 3.0f - fox.back);
+    p = vec3(1, 0, 0);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &fox, p, vec3(0.3f, 0, 0), 0.0f, &vy, dt, &ground, NULL);
+    check_near("long body: side-on, a radius from the wall", p.x, 3.0f - fox.radius);
+    /* Turning to face the wall where it stands: the nose pushes it back. */
+    p = collision_move_character(&w, &fox, p, vec3(0, 0, 0), VM_PI / 2, &vy, dt, &ground, NULL);
+    check_near("long body: turning pushes it back", p.x, 3.0f - fox.front);
+    check(ground && fabsf(p.y) < 1e-5f, "long body: still on the floor", p.y, 0);
     collision_mesh_free(&m);
 
     /* The grid walk: a floor, a long wall along a diagonal and two small

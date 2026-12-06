@@ -19,8 +19,9 @@
  *
  * The character is a vertical capsule standing on its feet: it doesn't fall
  * through floors, it climbs steps up to `step_height`, it slides along walls
- * and down slopes too steep to walk, and it falls off ledges. See
- * collision_move_character.
+ * and down slopes too steep to walk, and it falls off ledges. A long body
+ * (a four-legged one) is a row of such capsules along its heading, from its
+ * nose to its tail. See collision_move_character.
  */
 
 typedef struct CollisionTriangle {
@@ -65,6 +66,10 @@ bool collision_raycast(CollisionMesh* m, Vec3 origin, Vec3 dir, float max_t, flo
 typedef struct CharacterShape {
     float radius;      /* of the capsule */
     float height;      /* from the feet to the top */
+    /* How far the body reaches ahead of the feet and behind them, along the
+     * heading. Up to the radius (or 0): one upright capsule; further, a row of
+     * them, so a fox's head and tail meet walls too, not just its middle. */
+    float front, back;
     float step_height; /* the highest step it walks up (and down) without falling */
     float max_slope;   /* cosine of the steepest slope it can walk on */
     float gravity;     /* units per second squared */
@@ -112,12 +117,14 @@ bool collision_world_raycast(CollisionWorld* w, Vec3 origin, Vec3 dir, float max
                              int32_t* body);
 
 /* Moves feet (the capsule's bottom point) by `move` (horizontal) over dt
- * seconds, through the world's meshes:
+ * seconds, through the world's meshes, the body facing `heading` (radians
+ * about the vertical, 0 along +Z, as Character's):
  * 1. In steps of at most half the radius, so it can't pass through a thin
  *    wall in one frame, it moves, then is pushed out of whatever its body
  *    overlaps: spheres stacked from step_height up to its top, against
  *    walls, and against flat surfaces higher than step_height (a low
- *    ceiling). Only sideways: the floor holds it up, not these pushes.
+ *    ceiling); for a long body, a stack every radius from the back to the
+ *    front. Only sideways: the floor holds it up, not these pushes.
  *    Something lower than step_height, the spheres don't touch, so it can
  *    be walked onto.
  * 2. The floor: a ray down from step_height above the feet finds the ground.
@@ -129,7 +136,7 @@ bool collision_world_raycast(CollisionWorld* w, Vec3 origin, Vec3 dir, float max
  * Returns the new position; *on_ground says whether it stands, and
  * *ground_body (if not NULL) on what: a body's index, or -1 for the level
  * (or nothing). */
-Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* shape, Vec3 feet, Vec3 move,
+Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* shape, Vec3 feet, Vec3 move, float heading,
                               float* vertical_speed, float dt, bool* on_ground, int32_t* ground_body);
 
 #endif

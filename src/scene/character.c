@@ -231,7 +231,7 @@ void character_update(Character* c, const CharacterGaits* gaits, const Model* mo
     Vec3 move = vec3_add(vec3_scale(facing, c->speed * dt), carry);
     Vec3 moved = vec3_add(start, move);
     if (world) {
-        c->position = collision_move_character(world, &bounds->shape, start, move, &c->vertical_speed, dt,
+        c->position = collision_move_character(world, &bounds->shape, start, move, c->heading, &c->vertical_speed, dt,
                                                &c->on_ground, &c->ground_body);
     } else {
         c->position.x = fmaxf(bounds->lo.x, fminf(bounds->hi.x, moved.x));

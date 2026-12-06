@@ -379,9 +379,8 @@ static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
     app->model_ground = 0.0f; /* the feet are at the character's position */
     app->model_size *= scale;
     float h = app->model_height;
-    /* A capsule about as wide as the model (a four-legged one is long:
-     * the capsule is a compromise between its length and width), with
-     * steps up to a third of its height. */
+    /* A capsule about as wide as the model, with steps up to a third of its
+     * height. */
     app->shape = (CharacterShape){
         .radius = fmaxf(0.15f * h, fminf(0.4f * h, 0.3f * width)),
         .height = h,
@@ -389,9 +388,19 @@ static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
         .max_slope = cosf(vm_radians(45.0f)),
         .gravity = 9.8f, /* level units taken as metres */
     };
+    if (app->body_length > 1.2f * h) {
+        /* A four-legged model is longer than it is tall: a row of capsules
+         * from its nose to its tail (where its bounds reach ahead of and
+         * behind its origin), as wide as its body is, instead of one fat
+         * capsule whose middle stops it while its head goes into walls. */
+        app->shape.radius = fmaxf(0.15f * h, fminf(0.4f * h, 0.5f * scale * (bounds_max.x - bounds_min.x)));
+        app->shape.front = scale * fmaxf(0.0f, bounds_max.z);
+        app->shape.back = scale * fmaxf(0.0f, -bounds_min.z);
+    }
     app->model_transform = character_model_transform(app);
-    LOG_INFO("In the level: scaled %.3g times to %.3g high, at (%.2f, %.2f, %.2f), radius %.3g", scale, h,
-             app->spawn.x, app->spawn.y, app->spawn.z, app->shape.radius);
+    LOG_INFO("In the level: scaled %.3g times to %.3g high, at (%.2f, %.2f, %.2f), radius %.3g, front %.3g, back %.3g",
+             scale, h, app->spawn.x, app->spawn.y, app->spawn.z, app->shape.radius, app->shape.front,
+             app->shape.back);
 }
 
 static void free_level_bodies(App* app) {

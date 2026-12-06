@@ -66,6 +66,9 @@ Current state:
   strides through empty space), blurred by roughness from a mip chain of the picture, instead
   of the environment map's sky
 - Frustum culling: primitives outside the camera's view aren't drawn
+- Occlusion culling on the GPU: primitives in view but hidden behind others (a wall, a
+  column) are tested against a depth pyramid by a compute shader, which turns their indirect
+  draws off; in two phases, so the picture is exactly what drawing everything gives
 - Quality presets (low, medium, high) switchable while running: render resolution, shadow
   cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and resolution, the
   light probes' baking speed and how many particles are drawn. The picture can be rendered at a fraction of
@@ -225,6 +228,7 @@ ctest --test-dir build
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
 | `--no-light-shadows` | Point and spot lights cast no shadows, whatever the preset |
 | `--no-shadow-cache` | Draw every shadow cascade and light shadow layer every frame, even where nothing moved (to compare with the cache) |
+| `--no-occlusion-culling` | Draw every primitive in view, even those hidden behind others (to compare with the culling) |
 | `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
 | `--ao-power X`    | Ambient occlusion strength (default 2)               |
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
@@ -508,6 +512,7 @@ src/render/
   flipbook          The built-in flipbooks (smoke, fire), drawn on the CPU from 3D noise
   taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
   ssr               Screen-space reflections: depth and blur mip chains, the march (compute)
+  occlusion         Occlusion culling: the depth pyramid, the box tests, the indirect commands
   light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
   adaptive_resolution  The render scale that keeps the GPU's time under a target (CPU)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
@@ -1083,7 +1088,14 @@ they come.
    2. **Depth prepass**: every visible opaque and alpha-masked primitive, writing depth and
       view-space normals (`prepass.frag`), and with TAA or SSR motion vectors and what SSR
       needs too: each surface's reflectance, roughness and environment reflection
-      (`mesh_velocity.vert`, `prepass_extra.frag`).
+      (`mesh_velocity.vert`, `prepass_extra.frag`). With occlusion culling, in two halves:
+      first a compute dispatch builds a depth pyramid from last frame's depth buffer and
+      another tests every primitive's box against it, and the prepass draws what passed;
+      then the pyramid is built again from that depth, what failed is tested again with this
+      frame's camera, and a second prepass (keeping what the first drew) draws what's in view
+      after all (`occlusion_hiz.comp`, `occlusion_cull.comp`, `occlusion.c`). Every draw is
+      an indirect draw whose instance count the tests set, and the passes below draw what
+      either half drew.
    3. **SSAO**: two compute dispatches read depth and normals and write the ambient occlusion
       buffer, at half resolution (16 samples a pixel, 8 on medium) then blurred back up to full
       (`ssao.c`).
@@ -1140,6 +1152,7 @@ they come.
 Primitives are frustum-culled in the prepass and the lighting pass: the six planes of the
 camera's frustum are extracted from the view-projection matrix, and a primitive is skipped when
 its world-space bounding box is entirely behind one of them. Whole models are tested first.
+What's left is occlusion-culled on the GPU (see "How occlusion culling works").
 
 The screen-sized targets (depth, normals, OIT accumulation, HDR colour, the transmission copy,
 AO, fog, bloom, LDR colour)
@@ -1149,6 +1162,60 @@ each pass's barrier also waits for the previous frame to finish reading them. Th
 recreated along with the swapchain when the window is resized, and when the render scale
 changes. Their size is the window's times the render scale (with TAA, those after it,
 TAA's own and post-processing's, are the window's size).
+
+## How occlusion culling works
+
+Frustum culling drops what is outside the view, but in a room or a street most of what is
+inside it is behind a wall. Whether a primitive is hidden depends on everything drawn in
+front of it this frame, which only the GPU knows, so the GPU decides. Each draw becomes an
+**indirect draw** (`vkCmdDrawIndexedIndirect`): its index count, first index and instance
+count are read from a buffer when the GPU runs it, and a compute shader writes the instance
+count, 1 or 0, before the draws run. Vulkan 1.1 without optional features allows one draw
+per indirect call (`multiDrawIndirect` would allow one call for many) and makes it start at
+instance 0, so the CPU still records every draw, with its push constants, as before: what
+goes away for a hidden primitive is the GPU's work, its vertices and fragments.
+
+**The test.** A *depth pyramid* (hierarchical Z) is a mip chain of the depth buffer in which
+each texel holds the farthest depth of the four under it: the farthest anything drawn is,
+over a whole square of the screen. A primitive's world-space box is projected: its eight
+corners give a rectangle in pixels and its nearest depth. The pyramid's mip whose texels are
+at least as wide as the rectangle covers it with four texels at most, so four reads give the
+farthest depth over the whole rectangle. If the box's nearest point is farther still, every
+pixel the primitive could cover already has something in front of it, and it's skipped. A
+box that crosses the camera's plane or reaches past the screen's edge (where the pyramid
+knows nothing) counts as visible, and the rectangle is a pixel wider on each side, for TAA's
+jitter and for triangles that cover a pixel's centre from just outside the box's rectangle.
+
+**Two phases.** The depth to test against is only there once the prepass has drawn it,
+which is what the culling is meant to save. The trick is that the last frame's depth buffer
+is still there (it stays in its read-only layout until this frame's prepass clears it), and
+little changes from one frame to the next:
+
+1. Before the prepass, a compute shader builds the pyramid from last frame's depth
+   (`occlusion_hiz.comp`, half the depth buffer's size down to 1x1, R32F), and another tests
+   each box with *last frame's* camera, the one that depth was seen with
+   (`occlusion_cull.comp`). What passes is drawn by the prepass (commands A): roughly what
+   was visible last frame.
+2. The pyramid is rebuilt from the depth those draws just made, and what phase 1 dropped is
+   tested again, now with this frame's camera. What turns out to be in view after all
+   (the camera turned, something moved out of the way) is drawn by a second prepass
+   (commands B) that loads the depth and normals instead of clearing them.
+
+The lighting pass, OIT and transmission draw what either phase drew (A or B). Phase 2
+guarantees the picture: whatever phase 1 wrongly left out is caught against a pyramid of this
+frame's own depth, so nothing appears a frame late, and only what's truly hidden behind this
+frame's opaque surfaces is left out. Blended and transmissive primitives don't write depth,
+so they're tested but never hide anything. The shadow maps and light probes draw everything:
+something hidden from the camera still casts a shadow.
+
+Each draw has five commands in a host-visible buffer per frame in flight (`OcclusionFrame`):
+A and B, the same two for the velocity prepass (TAA and SSR draw with a vertex offset of 0,
+see `draw_queue_pass`), and the final one. The CPU writes their index ranges and the boxes;
+the cull shader only writes the instance counts. The first frame, and the first after the
+depth buffer is recreated (a resize, a quality change), has no history and draws everything.
+`--stats` shows how many primitives in view were culled, read back from the commands once the
+frame has finished. `--no-occlusion-culling` draws everything, and must give the same
+picture exactly.
 
 ## How render passes and barriers work
 
@@ -2803,8 +2870,12 @@ vertex.
 
 - Compressed textures: ETC2's T, H and planar modes, BC7 on desktop; for ASTC, trying the
   few best partition patterns rather than one, three partitions, and two partitions with
-  alpha; and a budget for the background encoding measured from the GPU's timers rather than
-  fixed in texels
+  alpha
+- Occlusion culling: one indirect call for many draws where `multiDrawIndirect` exists, with
+  the draws compacted on the GPU (and frustum culling moved there too); culling the shadow
+  cascades' casters against the camera's depth (a caster whose shadow falls on hidden ground
+  doesn't matter); and smaller pieces than primitives (clusters of a hundred triangles,
+  "meshlets") for big meshes such as Sponza's, which a whole wall hides only in part
 
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed

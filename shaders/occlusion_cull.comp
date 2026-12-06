@@ -1,0 +1,102 @@
+#version 450
+
+// Occlusion culling (see occlusion.h): one invocation per draw tests its
+// world-space box against the depth pyramid and writes, into the draw's
+// indirect commands, how many instances to draw: 1, or 0 if the box is
+// hidden behind what the pyramid holds.
+//
+// Phase 0 tests against the pyramid of last frame's depth, seen with last
+// frame's camera: what was in front then is drawn first (commands A). Phase 1
+// tests what phase 0 dropped against the pyramid of the depth those draws
+// made, with this frame's camera, and draws what turns out to be in view
+// after all (commands B). The passes after the depth prepass draw either
+// (FINAL).
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hiz; // farthest depths, every mip (nearest)
+layout(set = 0, binding = 1, std430) readonly buffer Boxes {
+    vec4 corners[]; // per draw: the box's lowest corner, then its highest (xyz)
+} boxes;
+// Per draw, OCCLUSION_COMMANDS VkDrawIndexedIndirectCommands of 5 words
+// each: index count, instance count, first index, vertex offset, first
+// instance. Only the instance counts are written here; the CPU fills in the
+// rest.
+layout(set = 0, binding = 2, std430) buffer Commands { uint words[]; } commands;
+
+layout(push_constant) uniform Push {
+    mat4 view_proj;  // the camera the pyramid's depths were drawn with (no TAA jitter)
+    vec2 depth_size; // the depth buffer's size in pixels
+    uint count;      // draws
+    uint phase;
+} pc;
+
+// Matches occlusion.h.
+const uint COMMAND_A = 0u;
+const uint COMMAND_A_VELOCITY = 1u;
+const uint COMMAND_B = 2u;
+const uint COMMAND_B_VELOCITY = 3u;
+const uint COMMAND_FINAL = 4u;
+const uint OCCLUSION_COMMANDS = 5u;
+
+void set_instances(uint draw, uint command, uint n) {
+    commands.words[(draw * OCCLUSION_COMMANDS + command) * 5u + 1u] = n;
+}
+
+uint instances(uint draw, uint command) { return commands.words[(draw * OCCLUSION_COMMANDS + command) * 5u + 1u]; }
+
+// Whether any of the box may be in front of the depths under it. Every
+// doubt counts as visible: a box that crosses the camera's plane or reaches
+// beyond the picture (where the pyramid knows nothing).
+bool visible(vec3 lo, vec3 hi) {
+    vec2 ndc_min = vec2(1e30), ndc_max = vec2(-1e30);
+    float nearest = 1.0;
+    for (int k = 0; k < 8; ++k) {
+        vec3 p = vec3((k & 1) != 0 ? hi.x : lo.x, (k & 2) != 0 ? hi.y : lo.y, (k & 4) != 0 ? hi.z : lo.z);
+        vec4 clip = pc.view_proj * vec4(p, 1.0);
+        if (clip.w <= 1e-5) return true;
+        vec3 ndc = clip.xyz / clip.w;
+        ndc_min = min(ndc_min, ndc.xy);
+        ndc_max = max(ndc_max, ndc.xy);
+        nearest = min(nearest, ndc.z);
+    }
+    if (nearest <= 0.0) return true;
+    // In pixels, a pixel wider on every side: TAA's jitter moved last
+    // frame's depths by up to half a pixel, and a triangle covers a pixel
+    // whose centre it covers.
+    vec2 p_min = (ndc_min * 0.5 + 0.5) * pc.depth_size - 1.0;
+    vec2 p_max = (ndc_max * 0.5 + 0.5) * pc.depth_size + 1.0;
+    if (any(lessThan(p_min, vec2(0.0))) || any(greaterThan(p_max, pc.depth_size))) return true;
+    // The mip whose texels (2^(level+1) pixels a side: mip 0 is half the
+    // depth buffer) are at least as wide as the box: it spans two texels
+    // at most each way, so four reads cover it.
+    float extent = max(p_max.x - p_min.x, p_max.y - p_min.y);
+    int level = max(0, int(ceil(log2(max(extent, 1.0)))) - 1);
+    if (level >= textureQueryLevels(hiz)) return true;
+    // Computed from mip 0's size, as lavapipe's textureSize ignores the lod.
+    ivec2 last = max(textureSize(hiz, 0) >> level, ivec2(1)) - 1;
+    float cell = float(2 << level);
+    // The last texel of a mip also covers what halving an odd size dropped.
+    ivec2 t0 = min(ivec2(p_min / cell), last);
+    ivec2 t1 = min(ivec2(p_max / cell), last);
+    float farthest = max(max(texelFetch(hiz, t0, level).r, texelFetch(hiz, ivec2(t1.x, t0.y), level).r),
+                         max(texelFetch(hiz, ivec2(t0.x, t1.y), level).r, texelFetch(hiz, t1, level).r));
+    return nearest <= farthest;
+}
+
+void main() {
+    uint draw = gl_GlobalInvocationID.x;
+    if (draw >= pc.count) return;
+    vec3 lo = boxes.corners[draw * 2u].xyz, hi = boxes.corners[draw * 2u + 1u].xyz;
+    if (pc.phase == 0u) {
+        uint a = visible(lo, hi) ? 1u : 0u;
+        set_instances(draw, COMMAND_A, a);
+        set_instances(draw, COMMAND_A_VELOCITY, a);
+        return;
+    }
+    uint a = instances(draw, COMMAND_A);
+    uint b = a == 0u && visible(lo, hi) ? 1u : 0u;
+    set_instances(draw, COMMAND_B, b);
+    set_instances(draw, COMMAND_B_VELOCITY, b);
+    set_instances(draw, COMMAND_FINAL, a | b);
+}

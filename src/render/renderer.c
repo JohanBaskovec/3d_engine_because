@@ -467,6 +467,9 @@ static void create_targets(Renderer* r) {
     r->lighting_framebuffer = framebuffer_create(ctx, r->lighting_pass, r->hdr_target.view, r->depth.view, extent);
     ssao_resize(ctx, &r->ssao, extent, r->depth.view, r->normal_target.view, r->nearest_sampler);
     oit_resize(ctx, &r->oit, extent, r->depth.view, r->nearest_sampler);
+    /* A new depth buffer holds no frame yet. */
+    occlusion_resize(ctx, &r->occlusion, extent, r->depth.view, r->nearest_sampler);
+    r->depth_history = false;
     fog_resize(ctx, &r->fog, extent, r->fog_scale, r->depth.view, r->nearest_sampler);
     particles_resize(ctx, &r->particles, r->depth.view, r->normal_target.view, r->nearest_sampler);
     transmission_resize(ctx, &r->transmission, extent, r->hdr_target.view, r->depth.view);
@@ -735,6 +738,12 @@ static void create_pipelines(Renderer* r) {
     };
     r->prepass_extra_pass =
         render_pass_create_multi(&r->ctx, extra_colors, (uint32_t)ARRAY_COUNT(extra_colors), &prepass_depth);
+    /* Occlusion culling's second phase draws on top of the first's. */
+    normal.load_op = prepass_depth.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    for (uint32_t i = 0; i < ARRAY_COUNT(extra_colors); ++i) extra_colors[i].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    r->prepass_load_pass = render_pass_create(&r->ctx, &normal, &prepass_depth);
+    r->prepass_extra_load_pass =
+        render_pass_create_multi(&r->ctx, extra_colors, (uint32_t)ARRAY_COUNT(extra_colors), &prepass_depth);
     /* Lighting: the sky covers every pixel, so the HDR target's old contents
      * don't matter. Depth is the prepass's, tested but not written. It is
      * still stored: Vulkan 1.1 has no "leave it as it is" store op (1.3's
@@ -833,6 +842,8 @@ static void destroy_pipelines(Renderer* r) {
     shadow_map_destroy_pipelines(&r->ctx, &r->shadows);
     vkDestroyRenderPass(r->ctx.device, r->prepass_pass, NULL);
     vkDestroyRenderPass(r->ctx.device, r->prepass_extra_pass, NULL);
+    vkDestroyRenderPass(r->ctx.device, r->prepass_load_pass, NULL);
+    vkDestroyRenderPass(r->ctx.device, r->prepass_extra_load_pass, NULL);
     vkDestroyRenderPass(r->ctx.device, r->lighting_pass, NULL);
 }
 
@@ -919,6 +930,8 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     write_probe_descriptors(r);
     ssao_create(&r->ctx, r->scene_set_layout, &r->ssao);
     ssr_create(&r->ctx, r->scene_set_layout, &r->ssr);
+    occlusion_create(&r->ctx, &r->occlusion);
+    r->use_occlusion = true;
     oit_create(&r->ctx, r->depth_format, &r->oit);
     transmission_create(&r->ctx, HDR_FORMAT, r->depth_format, &r->transmission);
     fog_create(&r->ctx, r->scene_set_layout, &r->fog);
@@ -984,6 +997,8 @@ void renderer_shutdown(Renderer* r) {
     destroy_pipelines(r);
     ssao_destroy(ctx, &r->ssao);
     ssr_destroy(ctx, &r->ssr);
+    occlusion_destroy(ctx, &r->occlusion);
+    free(r->occlusion_draws);
     oit_destroy(ctx, &r->oit);
     transmission_destroy(ctx, &r->transmission);
     fog_destroy(ctx, &r->fog);
@@ -1684,7 +1699,11 @@ static int compare_back_to_front(const void* a, const void* b) {
  * ones that overlap each other in depth; that is what OIT is for (DRAW_OIT,
  * the same primitives into its targets, where order doesn't matter).
  * Transmissive primitives are sorted the same way. */
-static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
+/* Records a pass's draws. While occlusion culling is on (frame_occlusion),
+ * each is an indirect draw of its `command` (the prepass's phase A or B, or
+ * FINAL), whose instance count the GPU has set to 0 if it's hidden. */
+static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass, OcclusionCommand command) {
+    VkBuffer indirect = r->frame_occlusion ? r->occlusion.frames[r->frame_index].commands.handle : VK_NULL_HANDLE;
     /* The prepass and transmission have one pipeline; the others pick the
      * mesh shader variant per draw (below). */
     bool velocity = pass == DRAW_PREPASS && prepass_extra(r);
@@ -1757,13 +1776,24 @@ static void draw_queue_pass(Renderer* r, VkCommandBuffer cmd, DrawPass pass) {
                 .previous = mat4_mul(r->velocity_previous_view_proj, fd->previous_world),
             };
             vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-            vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, 0, 0);
+            if (indirect) {
+                /* The velocity variant of the phase's command: vertex offset 0. */
+                vkCmdDrawIndexedIndirect(cmd, indirect, occlusion_command_offset(sorted[n].index, (OcclusionCommand)(command + 1)), 1,
+                                         sizeof(VkDrawIndexedIndirectCommand));
+            } else {
+                vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, 0, 0);
+            }
             continue;
         }
         MeshPushConstants pc = {.model = fd->world, .normal_matrix = mat4_normal_matrix(fd->world)};
         MAT4_AT(pc.normal_matrix, 3, 3) = fd->mirrored ? -1.0f : 1.0f;
         vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-        vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, fd->vertex_offset, 0);
+        if (indirect) {
+            vkCmdDrawIndexedIndirect(cmd, indirect, occlusion_command_offset(sorted[n].index, command), 1,
+                                     sizeof(VkDrawIndexedIndirectCommand));
+        } else {
+            vkCmdDrawIndexed(cmd, fd->primitive->index_count, 1, fd->primitive->first_index, fd->vertex_offset, 0);
+        }
     }
 }
 
@@ -1777,10 +1807,60 @@ static void set_viewport(VkCommandBuffer cmd, VkExtent2D extent) {
 static const VkPipelineStageFlags k_depth_stages =
     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 
+/* Begins the prepass's render pass: clearing its targets, or with `load`,
+ * keeping what's in them. */
+static void begin_prepass(Renderer* r, VkCommandBuffer cmd, bool load) {
+    FrameData* f = &r->frames[r->frame_index];
+    VkClearValue normal_clear = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}; /* a normal facing the camera */
+    VkClearValue depth_clear = {.depthStencil = {1.0f, 0}};
+    if (prepass_extra(r)) {
+        /* No motion, no reflectance (the sky). */
+        VkClearValue zero = {.color = {{0.0f, 0.0f, 0.0f, 0.0f}}};
+        VkClearValue clears[5] = {normal_clear, zero, zero, zero, depth_clear};
+        render_pass_begin(cmd, load ? r->prepass_extra_load_pass : r->prepass_extra_pass, r->prepass_extra_framebuffer,
+                          r->render_extent, load ? NULL : clears, load ? 0 : (uint32_t)ARRAY_COUNT(clears));
+    } else {
+        VkClearValue clears[2] = {normal_clear, depth_clear};
+        render_pass_begin(cmd, load ? r->prepass_load_pass : r->prepass_pass, r->prepass_framebuffer, r->render_extent,
+                          load ? NULL : clears, load ? 0 : 2);
+    }
+    set_viewport(cmd, r->render_extent);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
+                            NULL);
+}
+
+/* Occlusion culling's second phase (see occlusion.h), between the prepass's
+ * two halves: the pyramid of the depth the first half drew, the second test,
+ * and the targets back to being drawn into, keeping what they hold. */
+static void record_occlusion_second_phase(Renderer* r, VkCommandBuffer cmd) {
+    GpuImage* depth = &r->depth;
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), k_depth_stages,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    occlusion_record_pyramid(cmd, &r->occlusion);
+    occlusion_record_cull(cmd, &r->occlusion, r->frame_index, r->occlusion_view_proj, 1);
+    image_barrier(cmd, depth->handle, depth_aspect(depth->format), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                  k_depth_stages,
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    /* The colour targets stay attachments: the second half loads what the
+     * first stored. */
+    gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
 /* Depth prepass: depth and view-space normals of every opaque surface. */
 static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
-    FrameData* f = &r->frames[r->frame_index];
     GpuImage* depth = &r->depth;
+
+    /* Occlusion culling's first phase reads last frame's depth, which the
+     * barrier below throws away. */
+    if (r->frame_occlusion) {
+        occlusion_record_pyramid(cmd, &r->occlusion);
+        occlusion_record_cull(cmd, &r->occlusion, r->frame_index, r->occlusion_previous_view_proj, 0);
+    }
 
     /* Both targets are shared by the frames in flight: wait for the previous
      * frame to finish reading them, then discard their contents. */
@@ -1803,23 +1883,16 @@ static void record_prepass(Renderer* r, VkCommandBuffer cmd) {
                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     }
 
-    VkClearValue normal_clear = {.color = {{0.5f, 0.5f, 1.0f, 1.0f}}}; /* a normal facing the camera */
-    VkClearValue depth_clear = {.depthStencil = {1.0f, 0}};
-    if (extra) {
-        /* No motion, no reflectance (the sky). */
-        VkClearValue zero = {.color = {{0.0f, 0.0f, 0.0f, 0.0f}}};
-        VkClearValue clears[5] = {normal_clear, zero, zero, zero, depth_clear};
-        render_pass_begin(cmd, r->prepass_extra_pass, r->prepass_extra_framebuffer, r->render_extent, clears,
-                          (uint32_t)ARRAY_COUNT(clears));
-    } else {
-        VkClearValue clears[2] = {normal_clear, depth_clear};
-        render_pass_begin(cmd, r->prepass_pass, r->prepass_framebuffer, r->render_extent, clears, 2);
-    }
-    set_viewport(cmd, r->render_extent);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->prepass_pipeline.layout, 0, 1, &f->scene_set, 0,
-                            NULL);
-    draw_queue_pass(r, cmd, DRAW_PREPASS);
+    begin_prepass(r, cmd, false);
+    draw_queue_pass(r, cmd, DRAW_PREPASS, OCCLUSION_COMMAND_A);
     vkCmdEndRenderPass(cmd);
+    if (r->frame_occlusion) {
+        record_occlusion_second_phase(r, cmd);
+        begin_prepass(r, cmd, true);
+        draw_queue_pass(r, cmd, DRAW_PREPASS, OCCLUSION_COMMAND_B);
+        vkCmdEndRenderPass(cmd);
+    }
+    r->depth_history = true;
 
     /* From here on depth is only read: by SSAO, the fog and the particles'
      * simulation, by the depth tests, and by the particles' fragment shader
@@ -1861,7 +1934,7 @@ static void record_oit_pass(Renderer* r, VkCommandBuffer cmd) {
     set_viewport(cmd, r->render_extent);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->oit_pipeline[MESH_VARIANT_ALL].layout, 0, 1, &f->scene_set, 0,
                             NULL);
-    draw_queue_pass(r, cmd, DRAW_OIT);
+    draw_queue_pass(r, cmd, DRAW_OIT, OCCLUSION_COMMAND_FINAL);
     /* A time stamp inside the pass splits the surfaces' time from the
      * particles'. On a phone's tiled GPU it is only roughly right: the pass
      * runs a tile at a time, both parts in each, so the split is where the
@@ -1904,11 +1977,11 @@ static void record_lighting_pass(Renderer* r, VkCommandBuffer cmd, bool oit, boo
      * drawn later have something to blend over. */
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
-    draw_queue_pass(r, cmd, DRAW_OPAQUE);
+    draw_queue_pass(r, cmd, DRAW_OPAQUE, OCCLUSION_COMMAND_FINAL);
     if (oit) {
         oit_composite(&r->oit, cmd);
     } else {
-        draw_queue_pass(r, cmd, DRAW_BLENDED);
+        draw_queue_pass(r, cmd, DRAW_BLENDED, OCCLUSION_COMMAND_FINAL);
         /* Unsorted: wrong where they overlap, but without OIT that's the
          * price of not sorting thousands of particles every frame. */
         particles_draw(&r->particles, cmd, f->scene_set, r->particle_queue, r->particle_queue_count, false,
@@ -1936,7 +2009,7 @@ static void record_transmission_pass(Renderer* r, VkCommandBuffer cmd) {
     set_viewport(cmd, r->render_extent);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->transmission_pipeline.layout, 0, 1,
                             &f->scene_set, 0, NULL);
-    draw_queue_pass(r, cmd, DRAW_TRANSMISSION);
+    draw_queue_pass(r, cmd, DRAW_TRANSMISSION, OCCLUSION_COMMAND_FINAL);
     transmission_end(&r->transmission, cmd);
     /* Back to the layout everything after reads it in (finish_lighting
      * makes the writes visible). */
@@ -1976,6 +2049,28 @@ static bool frame_bounds(const Renderer* r, Vec3* out_min, Vec3* out_max) {
         }
     }
     return r->draw_count > 0;
+}
+
+_Static_assert(OCCLUSION_FRAMES == FRAMES_IN_FLIGHT, "occlusion culling keeps buffers per frame in flight");
+
+/* Hands this frame's draws to occlusion culling, and decides whether it
+ * culls: it needs last frame's depth. */
+static void prepare_occlusion(Renderer* r) {
+    r->frame_occlusion = r->use_occlusion && r->depth_history && r->draw_count > 0;
+    r->occlusion_draws = reserve(r->occlusion_draws, &r->occlusion_draw_capacity, r->draw_count, sizeof(OcclusionDraw));
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        const FrameDraw* fd = &r->draws[i];
+        r->occlusion_draws[i] = (OcclusionDraw){
+            .world_min = fd->world_min,
+            .world_max = fd->world_max,
+            .index_count = fd->primitive->index_count,
+            .first_index = fd->primitive->first_index,
+            .vertex_offset = fd->vertex_offset,
+            .in_view = box_visible(r->frustum, fd->world_min, fd->world_max),
+        };
+    }
+    r->stats_occluded = occlusion_prepare(&r->ctx, &r->occlusion, r->frame_index, r->occlusion_draws, r->draw_count,
+                                          r->frame_occlusion);
 }
 
 /* Moves on the background compression of the textures of the models drawn
@@ -2035,6 +2130,7 @@ void renderer_end_frame(Renderer* r) {
     /* TAA: everything drawn this frame lands a fraction of a pixel off;
      * the resolve needs the matrix without that. */
     Mat4 unjittered_view_proj = scene.view_proj;
+    r->occlusion_view_proj = unjittered_view_proj;
     /* Without TAA, the motion vectors (written with SSR) go unused: any
      * matrix will do. */
     r->velocity_previous_view_proj = scene.view_proj;
@@ -2061,6 +2157,7 @@ void renderer_end_frame(Renderer* r) {
     r->stats_lights = upload_lights(r, f, &local, &scene);
     scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
+    prepare_occlusion(r);
 
     VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
     VkCommandBufferBeginInfo begin = {
@@ -2199,4 +2296,5 @@ void renderer_end_frame(Renderer* r) {
 
     r->frame_index = (r->frame_index + 1) % FRAMES_IN_FLIGHT;
     ++r->frame_serial;
+    r->occlusion_previous_view_proj = r->occlusion_view_proj;
 }

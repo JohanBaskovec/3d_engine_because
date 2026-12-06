@@ -27,6 +27,7 @@ static void print_usage(const char* exe) {
            "  --show-cascades   tint each shadow cascade (debug view)\n"
            "  --no-light-shadows  no shadows from spot and point lights\n"
            "  --no-shadow-cache   draw light shadows every frame, even where nothing moved\n"
+           "  --no-occlusion-culling  draw everything in view, even what is hidden behind other things\n"
            "  --sun X,Y,Z       direction towards the sun\n"
            "  --smoke X,Y,Z     smoke rising from this point of the model (GPU particles)\n"
            "  --effect FILE     particle emitters from an effect file (see effects/), reloaded when it changes\n"
@@ -219,6 +220,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.taa = true;
         } else if (strcmp(argv[i], "--no-shadow-cache") == 0) {
             opts.no_shadow_cache = true;
+        } else if (strcmp(argv[i], "--no-occlusion-culling") == 0) {
+            opts.no_occlusion_culling = true;
         } else if (strcmp(argv[i], "--no-light-shadows") == 0) {
             opts.no_light_shadows = true;
         } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {

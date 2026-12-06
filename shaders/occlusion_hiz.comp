@@ -1,0 +1,30 @@
+#version 450
+
+// One mip of occlusion culling's depth pyramid (see occlusion.h): each texel
+// keeps the farthest of the depths under it, read from the depth buffer for
+// the first mip (half its size), from the mip above for the others. A box
+// whose nearest point is behind that is behind everything drawn there.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source; // the depth buffer, or the mip above (nearest)
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D destination;
+
+float read(ivec2 p, ivec2 last) { return texelFetch(source, min(p, last), 0).r; }
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(destination);
+    if (any(greaterThanEqual(c, size))) return;
+    ivec2 last = textureSize(source, 0) - 1;
+    ivec2 s = 2 * c;
+    float z = max(max(read(s, last), read(s + ivec2(1, 0), last)),
+                  max(read(s + ivec2(0, 1), last), read(s + ivec2(1, 1), last)));
+    // Halving an odd size drops a column (or row): the last texel takes it
+    // in, so that every pixel is under some texel of every mip.
+    bool extra_x = (last.x & 1) == 0 && last.x > 0 && c.x == size.x - 1;
+    bool extra_y = (last.y & 1) == 0 && last.y > 0 && c.y == size.y - 1;
+    if (extra_x) z = max(z, max(read(s + ivec2(2, 0), last), read(s + ivec2(2, 1), last)));
+    if (extra_y) z = max(z, max(read(s + ivec2(0, 2), last), read(s + ivec2(1, 2), last)));
+    if (extra_x && extra_y) z = max(z, read(s + ivec2(2, 2), last));
+    imageStore(destination, c, vec4(z));
+}

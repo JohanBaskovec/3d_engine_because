@@ -73,6 +73,7 @@ typedef struct AppOptions {
     bool ssr;               /* screen-space reflections */
     bool no_light_shadows;  /* no shadows from spot and point lights */
     bool no_shadow_cache;   /* draw every light shadow layer every frame (to compare with the cache) */
+    bool no_occlusion_culling; /* draw everything in view (to compare with culling) */
     float fog;              /* volumetric fog to start with: about how many times light dims by e over the
                                shadow distance (0 = off; F or a two-finger tap turns it on at 1) */
     float fog_anisotropy;   /* how much the fog scatters forwards, -1..1 */

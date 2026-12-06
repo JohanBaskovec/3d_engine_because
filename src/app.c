@@ -920,6 +920,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     Renderer* renderer = &app->renderer;
     renderer_init(renderer, window, opts->validation);
     renderer->shadows.cache = !opts->no_shadow_cache;
+    renderer->use_occlusion = !opts->no_occlusion_culling;
     GpuContext* ctx = &renderer->ctx;
     if (opts->astc_block) ctx->astc_block = opts->astc_block;
     if (opts->no_astc && ctx->texture_compression == TEXTURE_COMPRESSION_ASTC) {
@@ -1032,6 +1033,9 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     append(text, sizeof(text), "\n");
     append(text, sizeof(text), "%u/%u drawn, %u lights", renderer->stats_drawn, renderer->stats_total,
            renderer->stats_lights);
+    /* Of those, the ones the GPU found hidden behind others (a frame or two
+     * ago: the CPU reads the counts once the frame is done). */
+    if (renderer->use_occlusion) append(text, sizeof(text), ", %u occluded", renderer->stats_occluded);
     if (app->path_count > 0 || app->opts.model_hint) {
         const char* name = app->current ? file_name(app->paths[app->current - 1]) : "demo scene";
         append(text, sizeof(text), "\n%s (%u of %u)", name, app->current + 1, app->path_count + 1);

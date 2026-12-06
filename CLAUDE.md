@@ -181,6 +181,16 @@ works, slowly: the demo runs at about 8 fps.
   passing 0 for `t` in `draw_swarm`). The light buffer is the lights, then the clusters
   (`LIGHT_BUFFER_SIZE`, `LightBuffer` in `scene.glsl`); `CLUSTER_*` exist in both C and GLSL.
   Clustering is CPU math: its unit tests are in `tests/animation_test.c`.
+- **Occlusion culling** (`occlusion.c`): every draw of the prepass, the lighting pass, OIT and
+  transmission is an indirect draw whose instance count `occlusion_cull.comp` sets, in two
+  phases (last frame's depth with last frame's unjittered camera, then this frame's prepass
+  depth for what the first dropped), so the picture must stay exactly the same as with
+  `--no-occlusion-culling`: compare them (Sponza, and a view of something half behind a wall).
+  A new pass that draws the camera's view uses the FINAL commands through `draw_queue_pass`;
+  shadows and probes draw everything. Anything that changes the prepass's depth, the boxes
+  (`FrameDraw` bounds) or the draws' order must keep the commands in step: `--stats` shows the
+  count culled. The prepass's depth stays in its read-only layout between frames, as the
+  first phase reads it.
 - **Light shadows**: point and spot lights share 16 layers of one depth array (`LOCAL_SHADOW_*`
   in `shadows.h`; a point light takes 6), handed out each frame by `assign_local_shadows`. Their
   matrices are in `SceneData`, and `GpuLight.shadow.x` is a light's first layer or −1. They use

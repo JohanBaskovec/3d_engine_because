@@ -82,6 +82,7 @@ set(ENGINE_SOURCES
     src/scene/collision.c
     src/render/light_clusters.c
     src/render/adaptive_resolution.c
+    src/render/occlusion.c
     src/render/ssr.c
     src/render/gpu_context.c
     src/render/gpu_resources.c

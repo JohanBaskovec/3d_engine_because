@@ -18,6 +18,7 @@
 #include "render/fog.h"
 #include "render/probes.h"
 #include "render/ssao.h"
+#include "render/occlusion.h"
 #include "render/ssr.h"
 #include "render/swapchain.h"
 #include "render/transmission.h"
@@ -259,6 +260,10 @@ typedef struct Renderer {
     VkRenderPass prepass_pass;  /* normals and depth, both cleared */
     VkRenderPass lighting_pass; /* HDR colour, plus the prepass's depth (read-only) */
     VkRenderPass prepass_extra_pass; /* normals, motion vectors, reflectance and depth, all cleared (with TAA or SSR) */
+    /* The same two, loading what the first draws of the frame left: occlusion
+     * culling's second phase (see occlusion.h). Compatible with the
+     * framebuffers above. */
+    VkRenderPass prepass_load_pass, prepass_extra_load_pass;
     VkFramebuffer prepass_framebuffer;
     VkFramebuffer prepass_extra_framebuffer; /* only with TAA or SSR */
     VkFramebuffer lighting_framebuffer;
@@ -291,6 +296,18 @@ typedef struct Renderer {
     bool use_taa;
     Ssr ssr;       /* screen-space reflections (see renderer_set_ssr) */
     bool use_ssr;
+    /* Occlusion culling (see occlusion.h): on unless --no-occlusion-culling.
+     * It needs last frame's depth (depth_history: the depth buffer holds a
+     * frame's depth, in DEPTH_STENCIL_READ_ONLY_OPTIMAL) and the camera it
+     * was drawn with; frame_occlusion says whether this frame culls. */
+    Occlusion occlusion;
+    bool use_occlusion;
+    bool depth_history;
+    bool frame_occlusion;
+    Mat4 occlusion_view_proj;          /* this frame's camera, without TAA's jitter */
+    Mat4 occlusion_previous_view_proj; /* last frame's */
+    OcclusionDraw* occlusion_draws;
+    uint32_t occlusion_draw_capacity;
     double shader_check_time;         /* when renderer_watch_shaders last looked */
     uint32_t cache_saved_built;          /* ctx.pipelines_built when the pipeline cache was last saved */
     uint32_t frames_since_new_pipelines; /* see PIPELINE_CACHE_SAVE_FRAMES */
@@ -328,6 +345,7 @@ typedef struct Renderer {
      * queued: the rest were outside the view. */
     uint32_t stats_drawn;
     uint32_t stats_total;
+    uint32_t stats_occluded; /* of the drawn, those occlusion culling left out (a frame or two ago) */
     uint32_t stats_lights; /* lights that reached the GPU last frame (the rest were out of view) */
     float stats_exposure_stops; /* auto exposure correction a frame or two ago, + = brighter */
     /* GPU time per part, summed over the frames since renderer_take_gpu_times. */

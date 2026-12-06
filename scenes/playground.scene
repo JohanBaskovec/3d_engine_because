@@ -4,7 +4,8 @@
 # tools/playground/make_playground.py, which explains the layout; the Fox is a
 # Khronos sample model (tools/fetch_sample_models.sh), bundled in the APK.
 #
-# WASD (or the left stick) walks, space jumps, P leaves play mode.
+# WASD (or the left stick) walks, space jumps; N leaves play mode (it comes
+# back after the Fox's own animations).
 
 [scene]
 sun = -0.45 0.8 0.4

@@ -107,6 +107,7 @@ set(ENGINE_SOURCES
     src/scene/effect.c
     src/scene/effect_instance.c
     src/scene/entity.c
+    src/scene/scene_edit.c
     src/world.c
     src/render/taa.c
     src/render/postfx.c
@@ -156,7 +157,7 @@ if(NOT ANDROID)
 enable_testing()
 add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c
     src/render/light_clusters.c src/render/texture_cache.c src/render/adaptive_resolution.c src/render/flipbook.c
-    src/scene/effect.c src/scene/entity.c src/core/key_value.c src/render/menu.c src/core/log.c)
+    src/scene/effect.c src/scene/entity.c src/scene/scene_edit.c src/core/key_value.c src/render/menu.c src/core/log.c)
 target_include_directories(animation_test PRIVATE src)
 # Header-only stb_easy_font (the menu measures text with it), as a system header: its warnings aren't ours.
 target_include_directories(animation_test SYSTEM PRIVATE third_party)

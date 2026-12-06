@@ -20,6 +20,7 @@
 #include "scene/character.h"
 #include "scene/effect.h"
 #include "scene/entity.h"
+#include "scene/scene_edit.h"
 
 static int failures = 0;
 
@@ -1813,6 +1814,141 @@ static void test_scenes(void) {
 }
 
 /* The menu's layout and taps; the gyroscope's axes. */
+/* The scene editor: picking rays, dragging into a parent's space, and saving
+ * the moved entities into the file's text. */
+static void test_scene_edit(void) {
+    /* A camera looking down -Z: the middle pixel looks straight ahead, the
+     * top edge's middle up by half the field of view, the right edge's out
+     * by atan(tan(half fov) x aspect). */
+    Vec3 forward = vec3(0.0f, 0.0f, -1.0f);
+    float fov = vm_radians(60.0f);
+    Vec3 d = scene_edit_pixel_ray(forward, fov, 400.0f, 300.0f, 800.0f, 600.0f);
+    check_near("edit: middle ray z", d.z, -1.0f);
+    d = scene_edit_pixel_ray(forward, fov, 400.0f, 0.0f, 800.0f, 600.0f);
+    check_near("edit: top ray angle", atan2f(d.y, -d.z), vm_radians(30.0f));
+    d = scene_edit_pixel_ray(forward, fov, 800.0f, 300.0f, 800.0f, 600.0f);
+    check_near("edit: right ray angle", atan2f(d.x, -d.z), atanf(tanf(vm_radians(30.0f)) * 800.0f / 600.0f));
+    /* Projecting a point on a pixel's ray gives that pixel back, from a
+     * camera turned and tilted. */
+    Vec3 eye = vec3(1.0f, 2.0f, 3.0f), f = vec3_normalize(vec3(0.3f, -0.4f, -1.0f));
+    d = scene_edit_pixel_ray(f, fov, 123.0f, 456.0f, 800.0f, 600.0f);
+    float px = 0.0f, py = 0.0f;
+    bool in_front = scene_edit_project(eye, f, fov, 800.0f, 600.0f, vec3_add(eye, vec3_scale(d, 7.0f)), &px, &py);
+    check(in_front, "edit: projected in front", 0, 0);
+    check(fabsf(px - 123.0f) < 0.01f && fabsf(py - 456.0f) < 0.01f, "edit: project undoes the ray", px, 123.0f);
+    check(!scene_edit_project(eye, f, fov, 800.0f, 600.0f, vec3_sub(eye, f), &px, &py), "edit: behind", 0, 0);
+
+    /* A unit box moved to x = 5 and turned 90 degrees, made 2 long along
+     * its own x (so 2 deep along the world's z once turned). */
+    Mat4 world = mat4_mul(mat4_translate(vec3(5.0f, 0.0f, 0.0f)), mat4_rotate(vec3(0.0f, 1.0f, 0.0f), VM_PI / 2));
+    Vec3 lo = vec3(-1.0f, -0.5f, -0.5f), hi = vec3(1.0f, 0.5f, 0.5f);
+    check_near("edit: box hit from the side", scene_edit_ray_box(vec3(0, 0, 0), vec3(1, 0, 0), world, lo, hi), 4.5f);
+    check_near("edit: box hit along its length",
+               scene_edit_ray_box(vec3(5, 0, 10), vec3(0, 0, -1), world, lo, hi), 9.0f);
+    check(scene_edit_ray_box(vec3(0, 0, 0), vec3(0, 0, -1), world, lo, hi) < 0.0f, "edit: box missed", 0, 0);
+    check(scene_edit_ray_box(vec3(8, 0, 0), vec3(1, 0, 0), world, lo, hi) < 0.0f, "edit: box behind", 0, 0);
+    check_near("edit: box from inside", scene_edit_ray_box(vec3(5, 0, 0), vec3(1, 0, 0), world, lo, hi), 0.0f);
+    check_near("edit: sphere", scene_edit_ray_sphere(vec3(0, 0, 0), vec3(0, 1, 0), vec3(0, 3, 0), 0.5f), 2.5f);
+    check(scene_edit_ray_sphere(vec3(0, 0, 0), vec3(1, 0, 0), vec3(0, 3, 0), 0.5f) < 0.0f, "edit: sphere missed",
+          0, 0);
+    check_near("edit: sphere from inside", scene_edit_ray_sphere(vec3(0, 3, 0), vec3(1, 0, 0), vec3(0, 3, 0), 0.5f),
+               0.0f);
+    check_near("edit: plane", scene_edit_ray_plane(vec3(0, 5, 0), vec3(0, -1, 0), vec3(9, 1, 9), vec3(0, 1, 0)),
+               4.0f);
+
+    /* Dragging a child: a world position goes back through its parent's
+     * matrix, turned, scaled and moved. */
+    SceneDesc desc;
+    char error[256];
+    const char* text = "# a test scene\n"
+                       "[scene]\nsun = 0 1 0\n"
+                       "\n[entity]\nname = table\nmodel = t.glb   # the table\nposition = 1 0 0   # here\n"
+                       "rotation = 90 0 0\nscale = 2\n"
+                       "\n[entity]\nname = cup\nparent = table\nscale = 0.5\n"
+                       "\n[entity]\nlight = point\n";
+    bool ok = scene_desc_parse(text, &desc, error, sizeof(error));
+    check(ok, "edit: scene parses", 0, 0);
+    if (!ok) return;
+    entity_update_transforms(&desc, 0.0f);
+    Vec3 target = vec3(1.0f, 0.5f, -2.0f);
+    desc.entities[1].position = scene_edit_to_parent(&desc, 1, target);
+    entity_update_transforms(&desc, 0.0f);
+    const Mat4* w = &desc.entities[1].world;
+    Vec3 got = vec3(MAT4_AT(*w, 0, 3), MAT4_AT(*w, 1, 3), MAT4_AT(*w, 2, 3));
+    check(vec3_length(vec3_sub(got, target)) < 1e-5f, "edit: child dragged to the point", got.x, target.x);
+    check(vec3_length(vec3_sub(scene_edit_to_parent(&desc, 0, target), target)) < 1e-6f,
+          "edit: a root's position is the world's", 0, 0);
+
+    /* Saving: nothing moved, nothing changes. */
+    entity_update_transforms(&desc, 0.0f);
+    desc.entities[1].position = vec3(0.0f, 0.0f, 0.0f);
+    uint32_t changed = 99;
+    char* saved = scene_edit_text(text, &desc, &changed);
+    check(saved && strcmp(saved, text) == 0 && changed == 0, "edit: unchanged text", (float)changed, 0);
+    free(saved);
+    /* The table moved and turned: its lines get the new numbers, comments
+     * where they were; the cup and the light get lines they didn't have,
+     * after the cup's parent line and the light's [entity] line. */
+    desc.entities[0].position = vec3(1.5f, 0.25f, -0.0000001f);
+    desc.entities[0].rotation = vec3(-45.123f, 0.0f, 0.0f);
+    desc.entities[1].position = vec3(0.0f, 0.75f, 0.0f);
+    desc.entities[2].rotation = vec3(30.0f, -10.0f, 0.0f);
+    saved = scene_edit_text(text, &desc, &changed);
+    const char* want = "# a test scene\n"
+                       "[scene]\nsun = 0 1 0\n"
+                       "\n[entity]\nname = table\nmodel = t.glb   # the table\nposition = 1.5 0.25 0 # here\n"
+                       "rotation = -45.12 0 0\nscale = 2\n"
+                       "\n[entity]\nname = cup\nparent = table\nposition = 0 0.75 0\nscale = 0.5\n"
+                       "\n[entity]\nrotation = 30 -10 0\nlight = point\n";
+    bool right = saved && strcmp(saved, want) == 0;
+    if (!right) printf("  saved:\n%s\n", saved ? saved : "(null)");
+    check(right && changed == 3, "edit: saved text", (float)changed, 3);
+    /* Saving that again changes nothing, and it reads back as the edits. */
+    if (saved) {
+        char* again = scene_edit_text(saved, &desc, &changed);
+        check(again && strcmp(again, saved) == 0 && changed == 0, "edit: saving twice", (float)changed, 0);
+        free(again);
+        SceneDesc back;
+        ok = scene_desc_parse(saved, &back, error, sizeof(error));
+        check(ok && back.count == 3 && back.entities[1].position.y == 0.75f && back.entities[2].rotation.y == -10.0f,
+              "edit: saved text reads back", ok ? back.entities[1].position.y : -1.0f, 0.75f);
+        if (ok) scene_desc_free(&back);
+    }
+    free(saved);
+    /* Windows newlines stay Windows newlines; a last line with none gets one
+     * before what's added after it. */
+    const char* crlf = "[entity]\r\nname = a\r\n";
+    SceneDesc one;
+    if (scene_desc_parse(crlf, &one, error, sizeof(error))) {
+        one.entities[0].position = vec3(1.0f, 2.0f, 3.0f);
+        saved = scene_edit_text(crlf, &one, NULL);
+        check(saved && strcmp(saved, "[entity]\r\nname = a\r\nposition = 1 2 3\r\n") == 0, "edit: CRLF", 0, 0);
+        free(saved);
+        saved = scene_edit_text("[entity]\nname = a", &one, NULL);
+        check(saved && strcmp(saved, "[entity]\nname = a\nposition = 1 2 3\n") == 0, "edit: no last newline", 0, 0);
+        free(saved);
+        scene_desc_free(&one);
+    } else {
+        check(false, "edit: CRLF scene parses", 0, 0);
+    }
+    /* A shorter value keeps its comment in the same column. */
+    const char* aligned = "[entity]\nposition = 10.5 20.5 30.5   # far\n";
+    if (scene_desc_parse(aligned, &one, error, sizeof(error))) {
+        one.entities[0].position = vec3(1.0f, 2.0f, 3.0f);
+        saved = scene_edit_text(aligned, &one, NULL);
+        check(saved && strcmp(saved, "[entity]\nposition = 1 2 3            # far\n") == 0, "edit: comment column",
+              0, 0);
+        free(saved);
+        scene_desc_free(&one);
+    }
+    /* The file changed under the editor (an entity more, or a mistake): not
+     * saved. */
+    check(scene_edit_text("[entity]\n[entity]\n[entity]\n[entity]\n", &desc, NULL) == NULL, "edit: count changed",
+          0, 0);
+    check(scene_edit_text("[entity]\nwhat\n", &desc, NULL) == NULL, "edit: file broken", 0, 0);
+    scene_desc_free(&desc);
+}
+
 static void test_menu_and_gyro(void) {
     Menu m;
     memset(&m, 0, sizeof(m));
@@ -1937,6 +2073,7 @@ int main(void) {
     test_effects();
     test_flipbooks();
     test_scenes();
+    test_scene_edit();
     test_menu_and_gyro();
     if (failures) {
         printf("%d check(s) failed\n", failures);

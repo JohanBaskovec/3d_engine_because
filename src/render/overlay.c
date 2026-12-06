@@ -15,7 +15,7 @@
 /* The text and its background, then the menu: its panel, its lit row, and
  * a page of items (each at most MENU_ITEM_LENGTH characters, so a page is
  * far less than a scratch buffer's worth). */
-#define MAX_QUADS (2 * (FONT_SCRATCH_SIZE / FONT_QUAD_SIZE) + 2)
+#define MAX_QUADS (2 * (FONT_SCRATCH_SIZE / FONT_QUAD_SIZE) + 2 + OVERLAY_LINES_MAX)
 
 /* What we draw: two triangles per quad, as there are no quads in Vulkan. */
 typedef struct OverlayVertex {
@@ -81,6 +81,12 @@ void overlay_set_text(Overlay* overlay, const char* text) {
     overlay->text[n] = '\0';
 }
 
+void overlay_set_lines(Overlay* overlay, const OverlayLine* lines, uint32_t count) {
+    if (count > OVERLAY_LINES_MAX) count = OVERLAY_LINES_MAX;
+    if (count) memcpy(overlay->lines, lines, count * sizeof(OverlayLine));
+    overlay->line_count = count;
+}
+
 void overlay_set_menu(Overlay* overlay, const Menu* menu) {
     if (menu && menu->open) overlay->menu = *menu;
     else overlay->menu.open = false;
@@ -89,6 +95,23 @@ void overlay_set_menu(Overlay* overlay, const Menu* menu) {
 /* Appends the two triangles of an axis-aligned rectangle. */
 static OverlayVertex* push_rect(OverlayVertex* v, float x0, float y0, float x1, float y1, const uint8_t rgba[4]) {
     const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+    for (int i = 0; i < 6; ++i) {
+        v[i].x = corners[i][0];
+        v[i].y = corners[i][1];
+        memcpy(v[i].rgba, rgba, 4);
+    }
+    return v + 6;
+}
+
+/* Appends a segment `width` pixels wide: a long thin rectangle along it,
+ * its corners half the width either side. */
+static OverlayVertex* push_line(OverlayVertex* v, const OverlayLine* l, float width, const uint8_t rgba[4]) {
+    float dx = l->x1 - l->x0, dy = l->y1 - l->y0;
+    float length = sqrtf(dx * dx + dy * dy);
+    if (length < 1e-3f) return v;
+    float nx = -dy / length * 0.5f * width, ny = dx / length * 0.5f * width; /* across it */
+    const float corners[6][2] = {{l->x0 + nx, l->y0 + ny}, {l->x1 + nx, l->y1 + ny}, {l->x1 - nx, l->y1 - ny},
+                                 {l->x0 + nx, l->y0 + ny}, {l->x1 - nx, l->y1 - ny}, {l->x0 - nx, l->y0 - ny}};
     for (int i = 0; i < 6; ++i) {
         v[i].x = corners[i][0];
         v[i].y = corners[i][1];
@@ -115,7 +138,7 @@ static OverlayVertex* push_text(OverlayVertex* v, const OverlayVertex* end, cons
 
 void overlay_record(Overlay* overlay, VkCommandBuffer cmd, uint32_t frame, VkExtent2D extent, Vec2 rotation) {
     const Menu* menu = &overlay->menu;
-    if (!overlay->text[0] && !menu->open) return;
+    if (!overlay->text[0] && !menu->open && overlay->line_count == 0) return;
     /* Lay the text out on the screen as the user holds it: turned a quarter,
      * the image's width is the screen's height. */
     bool quarter = rotation.y != 0.0f;
@@ -127,6 +150,9 @@ void overlay_record(Overlay* overlay, VkCommandBuffer cmd, uint32_t frame, VkExt
     OverlayVertex* v = begin;
     static const uint8_t background[4] = {0, 0, 0, 150};
     static const uint8_t ink[4] = {235, 235, 235, 255};
+    static const uint8_t line_ink[4] = {255, 170, 40, 255};
+    float line_width = fmaxf(1.0f, floorf(short_side / 500.0f));
+    for (uint32_t i = 0; i < overlay->line_count; ++i) v = push_line(v, &overlay->lines[i], line_width, line_ink);
     if (overlay->text[0]) {
         /* About 30 lines fit on the short side, whatever the screen's density;
          * whole pixels per font unit keep the strokes crisp. */

@@ -433,5 +433,7 @@ const char* renderer_gpu_timer_name(GpuTimer timer);
 void renderer_set_overlay_text(Renderer* r, const char* text);
 /* A menu drawn over the picture (copied; NULL or closed: none). */
 void renderer_set_overlay_menu(Renderer* r, const Menu* menu);
+/* Segments drawn over the picture, in pixels (copied; 0 for none). */
+void renderer_set_overlay_lines(Renderer* r, const OverlayLine* lines, uint32_t count);
 
 #endif

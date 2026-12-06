@@ -61,5 +61,8 @@ void world_draw(Renderer* r, World* world);
  * scene still reads well, waits for the GPU and swaps it in, keeping the
  * camera and the models already loaded. True if it did. */
 bool world_reload_if_changed(Renderer* r, World* world, double now);
+/* After the app wrote the scene file itself (the editor's save): what it
+ * wrote is what the world already shows, so hot reload needn't load it. */
+void world_saved(World* world);
 
 #endif

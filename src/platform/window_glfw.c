@@ -169,8 +169,10 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   F                       : volumetric fog on or off
  *   I                       : light probes on or off
  *   T                       : temporal anti-aliasing on or off
+ *   R                       : screen-space reflections on or off
  *   Tab                     : the model menu (arrows and Enter, or click, to choose)
- *   Esc                     : close the menu, or quit
+ *   F2                      : the scene editor (click to select, drag to move, Ctrl+S saves)
+ *   Esc                     : close the menu or the editor, or quit
  */
 void window_read_controls(Window* window, Controls* out) {
     GLFWwindow* handle = handle_of(window);
@@ -185,10 +187,21 @@ void window_read_controls(Window* window, Controls* out) {
     }
     out->speed_steps = (float)in->scroll_dy;
 
-    out->move_forward = (float)key(handle, GLFW_KEY_W) - (float)key(handle, GLFW_KEY_S);
+    /* Ctrl+S and Ctrl+Z are the editor's: S doesn't move back meanwhile (and
+     * with the editor open, Ctrl doesn't fly down while it's held). */
+    bool ctrl = key(handle, GLFW_KEY_LEFT_CONTROL) || key(handle, GLFW_KEY_RIGHT_CONTROL);
+    bool save = ctrl && key(handle, GLFW_KEY_S), undo = ctrl && key(handle, GLFW_KEY_Z);
+    out->save = save && !in->save_key_was_down;
+    out->undo = undo && !in->undo_key_was_down;
+    in->save_key_was_down = save;
+    in->undo_key_was_down = undo;
+    bool editor = key(handle, GLFW_KEY_F2);
+    out->toggle_editor = editor && !in->editor_key_was_down;
+    in->editor_key_was_down = editor;
+    out->move_forward = (float)key(handle, GLFW_KEY_W) - (float)(key(handle, GLFW_KEY_S) && !ctrl);
     out->move_right = (float)key(handle, GLFW_KEY_D) - (float)key(handle, GLFW_KEY_A);
     out->move_up = (float)(key(handle, GLFW_KEY_SPACE) || key(handle, GLFW_KEY_E)) -
-                   (float)(key(handle, GLFW_KEY_LEFT_CONTROL) || key(handle, GLFW_KEY_Q));
+                   (float)((key(handle, GLFW_KEY_LEFT_CONTROL) && !in->editor_open) || key(handle, GLFW_KEY_Q));
     out->fast = key(handle, GLFW_KEY_LEFT_SHIFT) || key(handle, GLFW_KEY_RIGHT_SHIFT);
 
     bool next = key(handle, GLFW_KEY_N);
@@ -234,15 +247,20 @@ void window_read_controls(Window* window, Controls* out) {
     /* A left click, where the cursor is, in framebuffer pixels (the cursor's
      * coordinates are the screen's, which a high-density display scales). */
     bool click = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    if (click && !in->click_was_down && !looking) {
+    {
         double x, y;
         int window_w, window_h, fb_w, fb_h;
         glfwGetCursorPos(handle, &x, &y);
         glfwGetWindowSize(handle, &window_w, &window_h);
         glfwGetFramebufferSize(handle, &fb_w, &fb_h);
+        out->pointer_x = (float)(x * (window_w > 0 ? (double)fb_w / window_w : 1.0));
+        out->pointer_y = (float)(y * (window_h > 0 ? (double)fb_h / window_h : 1.0));
+    }
+    out->pointer_down = click && !looking;
+    if (click && !in->click_was_down && !looking) {
         out->tapped = true;
-        out->tap_x = (float)(x * (window_w > 0 ? (double)fb_w / window_w : 1.0));
-        out->tap_y = (float)(y * (window_h > 0 ? (double)fb_h / window_h : 1.0));
+        out->tap_x = out->pointer_x;
+        out->tap_y = out->pointer_y;
     }
     in->click_was_down = click;
 

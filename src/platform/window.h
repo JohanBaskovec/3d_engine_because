@@ -36,6 +36,13 @@ typedef struct Controls {
     float tap_x, tap_y;
     bool menu_up, menu_down, menu_choose;    /* pressed this frame: the menu by keyboard */
     bool back;                               /* pressed this frame: Esc, Android's back: closes the menu */
+    /* The scene editor (desktop only): F2 opens and closes it; the left
+     * button held (not while looking) at (pointer_x, pointer_y), framebuffer
+     * pixels like tap_x, tap_y; Ctrl+S saves and Ctrl+Z undoes. */
+    bool toggle_editor;
+    bool pointer_down;
+    float pointer_x, pointer_y;
+    bool save, undo;
     /* A file the user chose this frame (dropped on the window, or picked
      * with Android's file picker), or NULL. Valid until the next
      * window_read_controls. */
@@ -91,6 +98,8 @@ typedef struct PlatformInput {
     bool menu_key_was_down;    /* and for Tab */
     bool up_key_was_down, down_key_was_down, enter_key_was_down, escape_key_was_down;
     bool click_was_down;       /* the left mouse button */
+    bool editor_key_was_down, save_key_was_down, undo_key_was_down; /* F2, Ctrl+S, Ctrl+Z */
+    bool editor_open;          /* told by main.c: Ctrl is for the editor's shortcuts, not for flying down */
 } PlatformInput;
 #endif
 

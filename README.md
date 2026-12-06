@@ -109,7 +109,8 @@ Current state:
   command line, a menu (Tab, or holding a finger on a phone) lists them, and a model file
   dropped on the window opens
 - Scene files: a `.scene` text file places entities (a model, a light, an effect, or nothing
-  but a transform) in a hierarchy, with spins and animations, reloaded when saved
+  but a transform) in a hierarchy, with spins and animations, reloaded when saved, and moved
+  in the engine with the mouse (F2), which saves them back into the file, comments and all
   (`scenes/courtyard.scene`, and `scenes/chess.scene`: a game on a table, its chess set modelled
   with [Forma](https://github.com/wrong-nebula/forma) by `tools/chess/make_chess.py`;
   `scenes/chess_blender.scene` is the same set modelled with Blender, to compare)
@@ -282,7 +283,8 @@ Space jumps, the right mouse button turns the camera around it, and the wheel zo
 | M                      | Next model: the demo scene, then those given on the command line |
 | Tab                    | The model menu: click a model, or Up / Down and Enter; Tab or Esc closes it |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
-| Esc                    | Quit (closes the menu first, if it's open) |
+| F2                     | The scene editor, over a scene file: click an entity, drag it (Shift: up and down), wheel while dragging to turn it, Ctrl+Z undoes, Ctrl+S saves |
+| Esc                    | Quit (closes the menu or the editor first, if one is open) |
 
 ## Android
 
@@ -472,6 +474,7 @@ src/scene/
   effect            Effect files: particle emitters as text, and placing them in a scene
   effect_instance   An effect standing in a scene: its particle systems and flipbooks
   entity            Scene files: entities, their parents and parts, and their transforms
+  scene_edit        The scene editor's arithmetic: picking rays, dragging, rewriting the file
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
@@ -633,6 +636,47 @@ Saving the file reloads the entities; the level and character change the next ti
 is shown. A scene with a level and a
 character needs no entities at all; `spawn`, `character_height` and `play` without a
 `character` are mistakes the parser reports.
+
+### The scene editor
+
+F2 over a scene file opens an editor (`update_editor` in `app.c`; the arithmetic in
+`scene_edit.c`, unit-tested): click an entity, drag it, save the file. The camera still flies
+(right drag and WASD).
+
+- **Picking**: a click becomes a ray from the camera through that pixel: the pixel's place
+  on the picture (−1..1 each way) scaled by the field of view's tangent gives a point on a
+  screen one unit in front of the camera, and the ray goes through it. Each entity with a model
+  offers its model's box, in its own space: the ray is taken into that space by the inverse of
+  the entity's matrix, where the box is square to the axes and the slab test applies (the ray
+  is inside the box where it's between all three pairs of planes at once). The direction isn't
+  normalised there, so distances stay the world's and the nearest box wins. A box round the
+  camera (the room it stands in) is skipped, or it would take every click. An entity with no
+  model (a light, an effect, an empty parent) is a small ball round its position. The selected
+  entity's box is drawn over the picture: its 8 corners projected to pixels, 12 edges as thin
+  rectangles in the overlay.
+- **Dragging**: the point grabbed moves over a plane through it, level (with Shift, upright and
+  facing the camera, for up and down only); each frame the ray under the cursor meets the plane,
+  and the entity goes where the grabbed point is now, plus where it was from that point. A ray
+  close to the horizon meets the plane very far away, so hits past 50 times the grab's distance
+  are ignored. The file stores where an entity is in its parent's space, so the new world
+  position goes back through the inverse of the parent's world matrix (a cup on a turned,
+  scaled table moves where the mouse goes, not where the table's axes say). The wheel, while
+  dragging, turns it 15° a notch about its up axis.
+- **Undo**: each drag first keeps the entity's position and turn; Ctrl+Z puts the last back
+  (64 steps). A click that moved nothing keeps nothing.
+- **Saving** (Ctrl+S) rewrites only what moved, leaving the rest of the file as it was written:
+  comments, order, blank lines, and Windows line ends. It parses the file again to compare
+  (`scene_edit_text`): an entity whose position or turn would be written differently from what
+  the file reads gets its `position` and `rotation` lines replaced (a comment after one stays
+  where it was, if there's room), or added after its `name`, `parent` and `model` lines. So
+  saving twice changes nothing, and a float's last bit never rewrites a line. If the file no
+  longer reads, or has a different number of entities (it was edited meanwhile), nothing is
+  saved. It's written to a temporary file and renamed over the scene, so a failed write can't
+  leave half of one, and the world takes the new modification time as its own
+  (`world_saved`): hot reload doesn't load what it already shows. A file changed by something
+  else is reloaded as usual, and moves not yet saved are lost.
+- Limits: desktop only; it moves and turns entities but doesn't add, copy or delete them, or
+  edit their parts; and boxes are coarse (clicking through the gap in an arch picks the arch).
 
 What it isn't, yet: an entity-component system in the data-oriented sense (components in
 arrays of their own, systems running over them), and there is no scripting, no physics bodies,
@@ -2590,7 +2634,10 @@ vertex.
   walking by themselves along paths), entities
   that move along paths or bob, a light's flicker, glTF's own scene graph opened as entities,
   components kept in arrays by type and updated by systems (cache-friendly, and the shape most
-  engines settle on), and an in-engine editor that moves entities and saves the file
+  engines settle on)
+- The scene editor: picking by triangles rather than boxes, handles to drag along one axis
+  (a gizmo), pitch, roll and scale, adding, copying and deleting entities, editing a light's
+  colour or an effect, and touch controls on a phone
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
 - Transparent and transmissive surfaces that cast tinted shadows

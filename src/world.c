@@ -277,3 +277,5 @@ bool world_reload_if_changed(Renderer* r, World* world, double now) {
     LOG_INFO("Scene reloaded: %u entities, %u models", world->desc.count, models_loaded(world));
     return true;
 }
+
+void world_saved(World* world) { world->stamp = files_stamp(world->path, &world->desc); }

@@ -88,7 +88,8 @@ static void print_usage(const char* exe) {
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
            "          P for the next quality preset, F for fog, I for light probes, T for TAA,\n"
            "          M for the next model (the demo scene, then the models given), Tab for a menu\n"
-           "          of them, Esc to quit. Drop a model file on the window to open it.\n");
+           "          of them, F2 to edit a scene file's entities, Esc to quit. Drop a model file on\n"
+           "          the window to open it.\n");
 }
 
 static AppOptions parse_options(int argc, char** argv, long* max_frames) {
@@ -268,9 +269,11 @@ int main(int argc, char** argv) {
 
     while (!window_should_close(&window)) {
         window_poll_events(&window);
+        window.input.editor_open = app->editor.open;
         Controls controls;
         window_read_controls(&window, &controls);
-        if (controls.quit && !app->menu.open) break; /* with the menu open, Esc closes it */
+        /* With the menu or the editor open, Esc closes it. */
+        if (controls.quit && !app->menu.open && !app->editor.open) break;
         /* Shaders rebuilt with `cmake --build` take effect without a restart. */
         renderer_watch_shaders(&app->renderer);
 

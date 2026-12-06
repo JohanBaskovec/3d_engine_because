@@ -271,6 +271,13 @@ works, slowly: the demo runs at about 8 fps.
   band of its step count instead of the result (Sponza's view: mostly under 32).
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
+- **Scene editor** (F2, `update_editor` in `app.c`, `scene_edit.c`): desktop only, over a
+  scene file. Its arithmetic (picking, dragging into a parent's space, rewriting the file's
+  text) is unit-tested; saving must leave every line it didn't move byte-identical. Check it
+  with xdotool on a copy of `scenes/chess_blender.scene` with absolute model paths (never
+  save over the committed scenes in a test): F2, `mousedown 1`, `mousemove_relative`, `mouseup 1`,
+  Ctrl+S, then diff the copy. Esc closes it before it quits (`main.c` tells the window layer
+  it's open, so Ctrl doesn't fly the camera down during Ctrl+S).
 - **Menu** (`menu.c`, `update_menu` in `app.c`): drawn by the overlay; while it's open the app
   hands the frame a quiet `Controls` (only `open_path` kept), so nothing behind it reacts. Esc
   and back close it before they quit (`main.c`, `window_android.c`). Check it on desktop with

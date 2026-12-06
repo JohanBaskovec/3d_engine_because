@@ -13,6 +13,7 @@
 #include "render/gltf_loader.h"
 #include "render/texture_cache.h"
 #include "render/texture_compress.h"
+#include "scene/scene_edit.h"
 
 AppOptions app_default_options(void) {
     return (AppOptions){
@@ -878,6 +879,12 @@ static void scene_unload(App* app) {
     if (app->has_model) model_destroy(renderer, &app->model);
     if (app->has_scene) world_destroy(renderer, &app->scene_world);
     if (!app->has_model && !app->has_scene) demo_scene_destroy(renderer, &app->demo);
+    if (app->editor.open) { /* its entities are gone */
+        if (app->editor.unsaved) app_show_message(app, "The editor's moves weren't saved");
+        app->editor = (Editor){.selected = -1};
+        renderer_set_overlay_lines(renderer, NULL, 0);
+        renderer_set_overlay_text(renderer, "");
+    }
     /* A scene file's level goes with it; the command line's stays. */
     if (app->level_from_scene) unload_level(app);
     if (app->has_smoke) renderer_destroy_particles(renderer, &app->smoke);
@@ -1329,6 +1336,286 @@ static void draw_swarm(App* app, float t) {
     }
 }
 
+/* ---- The scene editor ---- */
+
+/* Where an entity is in the world. */
+static Vec3 entity_world_position(const Entity* e) {
+    return vec3(MAT4_AT(e->world, 0, 3), MAT4_AT(e->world, 1, 3), MAT4_AT(e->world, 2, 3));
+}
+
+/* How big the ball is that stands for an entity with no model (a light, an
+ * effect, an empty parent), for clicking and for its box: small beside the
+ * scene. */
+static float editor_marker_radius(const App* app) {
+    const World* w = &app->scene_world;
+    float size = vec3_length(vec3_sub(w->bounds_max, w->bounds_min));
+    return fmaxf(0.05f, 0.015f * size);
+}
+
+/* What the editor reaches of an entity: its model's box, in its own space,
+ * or a cube round its position for one without. */
+static void editor_entity_box(const App* app, uint32_t i, Mat4* world, Vec3* lo, Vec3* hi) {
+    const World* w = &app->scene_world;
+    const Entity* e = &w->desc.entities[i];
+    int32_t m = w->entities[i].model;
+    if (m >= 0) {
+        *world = e->world;
+        *lo = w->models[m].model.bounds_min;
+        *hi = w->models[m].model.bounds_max;
+    } else {
+        float r = editor_marker_radius(app);
+        *world = mat4_translate(entity_world_position(e));
+        *lo = vec3(-r, -r, -r);
+        *hi = vec3(r, r, r);
+    }
+}
+
+/* The entity under pixel (x, y): the nearest box (or ball) the ray from the
+ * camera enters. -1 for none. */
+static int32_t editor_pick(const App* app, Vec3 o, Vec3 d, float* t_hit) {
+    const World* w = &app->scene_world;
+    int32_t best = -1;
+    float best_t = INFINITY;
+    for (uint32_t i = 0; i < w->desc.count; ++i) {
+        float t;
+        if (w->entities[i].model >= 0) {
+            Mat4 world;
+            Vec3 lo, hi;
+            editor_entity_box(app, i, &world, &lo, &hi);
+            t = scene_edit_ray_box(o, d, world, lo, hi);
+            /* A box round the camera (a room it stands in) would take every
+             * click: what's inside it is what's meant. */
+            if (t == 0.0f) continue;
+        } else {
+            t = scene_edit_ray_sphere(o, d, entity_world_position(&w->desc.entities[i]), editor_marker_radius(app));
+        }
+        if (t >= 0.0f && t < best_t) {
+            best_t = t;
+            best = (int32_t)i;
+        }
+    }
+    *t_hit = best_t;
+    return best;
+}
+
+/* The selected entity's box, edge by edge, as segments for the overlay. */
+static void editor_draw_selection(App* app, Vec3 forward, float width, float height) {
+    Editor* ed = &app->editor;
+    OverlayLine lines[12];
+    uint32_t count = 0;
+    if (ed->selected >= 0) {
+        Mat4 world;
+        Vec3 lo, hi;
+        editor_entity_box(app, (uint32_t)ed->selected, &world, &lo, &hi);
+        /* Corner k has the high x if bit 0 is set, high y for bit 1, high z
+         * for bit 2; an edge joins two corners one bit apart. */
+        float px[8], py[8];
+        bool seen[8];
+        for (int k = 0; k < 8; ++k) {
+            Vec3 c = vec3(k & 1 ? hi.x : lo.x, k & 2 ? hi.y : lo.y, k & 4 ? hi.z : lo.z);
+            Vec4 p = mat4_mul_vec4(world, vec4_from_vec3(c, 1.0f));
+            seen[k] = scene_edit_project(app->camera.position, forward, app->camera.fov_y_radians, width, height,
+                                         vec3(p.x, p.y, p.z), &px[k], &py[k]);
+        }
+        for (int k = 0; k < 8; ++k) {
+            for (int bit = 1; bit < 8; bit <<= 1) {
+                int other = k | bit;
+                if (other == k || !seen[k] || !seen[other]) continue; /* each edge once, both ends in front */
+                lines[count++] = (OverlayLine){px[k], py[k], px[other], py[other]};
+            }
+        }
+    }
+    renderer_set_overlay_lines(&app->renderer, lines, count);
+}
+
+static void editor_close(App* app) {
+    app->editor.open = false;
+    app->editor.dragging = false;
+    renderer_set_overlay_lines(&app->renderer, NULL, 0);
+    renderer_set_overlay_text(&app->renderer, "");
+}
+
+/* Ctrl+S: the file's text with the moved entities' lines rewritten,
+ * through a temporary file so a failed write can't leave half a scene. */
+static void editor_save(App* app) {
+    World* w = &app->scene_world;
+    size_t size = 0;
+    char* bytes = file_read_all(w->path, &size);
+    char* text = bytes ? malloc(size + 1) : NULL; /* file_read_all's bytes end without a '\0' */
+    if (!text) {
+        free(bytes);
+        app_show_message(app, "Couldn't read %s to save it", file_name(w->path));
+        return;
+    }
+    memcpy(text, bytes, size);
+    text[size] = '\0';
+    free(bytes);
+    uint32_t changed = 0;
+    char* saved = scene_edit_text(text, &w->desc, &changed);
+    free(text);
+    if (!saved) {
+        app_show_message(app, "%s changed on disk: not saved", file_name(w->path));
+        return;
+    }
+    if (changed == 0) {
+        app->editor.unsaved = false;
+        app_show_message(app, "Nothing to save");
+        free(saved);
+        return;
+    }
+    char temp[WORLD_PATH_MAX + 8];
+    snprintf(temp, sizeof(temp), "%s.tmp", w->path);
+    FILE* f = fopen(temp, "wb");
+    bool ok = f && fwrite(saved, 1, strlen(saved), f) == strlen(saved);
+    if (f && fclose(f) != 0) ok = false;
+    if (ok && rename(temp, w->path) != 0) ok = false;
+    free(saved);
+    if (!ok) {
+        remove(temp);
+        app_show_message(app, "Couldn't write %s", file_name(w->path));
+        return;
+    }
+    world_saved(w); /* what's on disk is what's shown: no reload */
+    app->editor.unsaved = false;
+    app_show_message(app, "Saved %u entit%s to %s", changed, changed == 1 ? "y" : "ies", file_name(w->path));
+    LOG_INFO("Scene editor: saved %u entities to %s", changed, w->path);
+}
+
+/* A frame of the editor. Returns true if it used the wheel (to turn what
+ * it drags), which then mustn't change the camera's speed too. */
+static bool update_editor(App* app, const Controls* controls) {
+    Editor* ed = &app->editor;
+    bool playing = app->posed && is_play(app, app->animation);
+    if (controls->toggle_editor) {
+        if (ed->open) {
+            editor_close(app);
+        } else if (!app->has_scene) {
+            app_show_message(app, "The editor moves a scene file's entities: open a .scene");
+        } else if (playing) {
+            app_show_message(app, "Leave play mode first (N)");
+        } else {
+            *ed = (Editor){.open = true, .selected = -1};
+            LOG_INFO("Scene editor: open");
+        }
+    }
+    if (!ed->open) return false;
+    if (!app->has_scene || playing) { /* switched away, or into play mode */
+        editor_close(app);
+        return false;
+    }
+    World* w = &app->scene_world;
+    if (ed->selected >= (int32_t)w->desc.count) ed->selected = -1; /* reloaded with fewer */
+    if (controls->back) {
+        if (ed->selected >= 0) ed->selected = -1;
+        else {
+            editor_close(app);
+            return false;
+        }
+    }
+
+    /* The ray under the cursor. */
+    uint32_t width = app->renderer.swapchain.extent.width, height = app->renderer.swapchain.extent.height;
+    if (width == 0 || height == 0) return false;
+    Vec3 forward = fly_camera_forward(&app->camera);
+    Vec3 o = app->camera.position;
+    Vec3 d = scene_edit_pixel_ray(forward, app->camera.fov_y_radians, controls->pointer_x, controls->pointer_y,
+                                  (float)width, (float)height);
+
+    if (controls->tapped) {
+        float t;
+        ed->selected = editor_pick(app, o, d, &t);
+        if (ed->selected >= 0) {
+            Entity* e = &w->desc.entities[ed->selected];
+            /* Undo goes back to how it was before this drag. */
+            if (ed->undo_count == EDITOR_UNDO_MAX) {
+                memmove(ed->undo, ed->undo + 1, (EDITOR_UNDO_MAX - 1) * sizeof(EditorUndo));
+                --ed->undo_count;
+            }
+            ed->undo[ed->undo_count++] = (EditorUndo){(uint32_t)ed->selected, e->position, e->rotation};
+            ed->dragging = true;
+            ed->vertical = controls->fast;
+            ed->grab = vec3_add(o, vec3_scale(d, t));
+            ed->start = entity_world_position(e);
+            ed->grab_offset = vec3_sub(ed->start, ed->grab);
+            /* Level, or upright and square to where the camera looks. */
+            Vec3 flat = vec3(forward.x, 0.0f, forward.z);
+            ed->plane_normal = ed->vertical && vec3_length(flat) > 1e-3f ? vec3_normalize(flat) : vec3(0, 1, 0);
+        }
+    }
+    bool used_wheel = false;
+    if (ed->dragging && controls->pointer_down && ed->selected >= 0) {
+        Entity* e = &w->desc.entities[ed->selected];
+        float t = scene_edit_ray_plane(o, d, ed->grab, ed->plane_normal);
+        /* Not past the horizon: a ray nearly along the plane meets it far
+         * away, and the entity would fly off. */
+        if (t > 0.0f && t < 50.0f * vec3_length(vec3_sub(ed->grab, o)) + 1.0f) {
+            Vec3 p = vec3_add(vec3_add(o, vec3_scale(d, t)), ed->grab_offset);
+            if (ed->vertical) p = vec3(ed->start.x, p.y, ed->start.z);
+            e->position = scene_edit_to_parent(&w->desc, (uint32_t)ed->selected, p);
+        }
+        if (controls->speed_steps != 0.0f) {
+            /* 15 degrees a notch, kept within -180..180. */
+            e->rotation.x = remainderf(e->rotation.x + 15.0f * controls->speed_steps, 360.0f);
+            used_wheel = true;
+        }
+    }
+    if (ed->dragging && !controls->pointer_down) {
+        ed->dragging = false;
+        /* A click that moved nothing leaves nothing to undo. */
+        const EditorUndo* u = &ed->undo[ed->undo_count - 1];
+        const Entity* e = &w->desc.entities[u->entity];
+        if (memcmp(&u->position, &e->position, sizeof(Vec3)) == 0 &&
+            memcmp(&u->rotation, &e->rotation, sizeof(Vec3)) == 0) {
+            --ed->undo_count;
+        } else {
+            ed->unsaved = true;
+        }
+    }
+    if (controls->undo && !ed->dragging) {
+        if (ed->undo_count > 0) {
+            const EditorUndo* u = &ed->undo[--ed->undo_count];
+            if (u->entity < w->desc.count) {
+                w->desc.entities[u->entity].position = u->position;
+                w->desc.entities[u->entity].rotation = u->rotation;
+                ed->selected = (int32_t)u->entity;
+                ed->unsaved = true;
+            }
+        } else {
+            app_show_message(app, "Nothing to undo");
+        }
+    }
+    if (controls->save) editor_save(app);
+    editor_draw_selection(app, forward, (float)width, (float)height);
+    return used_wheel;
+}
+
+/* The editor's lines at the top left, every frame it's open (they replace
+ * the stats overlay's). */
+static void editor_overlay(App* app) {
+    const Editor* ed = &app->editor;
+    const World* w = &app->scene_world;
+    char text[OVERLAY_TEXT_MAX];
+    snprintf(text, sizeof(text),
+             "Scene editor: %.200s%s\n"
+             "  click: select, drag: move (Shift: up and down), wheel while dragging: turn\n"
+             "  Ctrl+Z: undo, Ctrl+S: save, right drag and WASD: look and fly, F2 or Esc: leave",
+             file_name(w->path), ed->unsaved ? " (not saved)" : "");
+    if (ed->selected >= 0 && ed->selected < (int32_t)w->desc.count) {
+        const Entity* e = &w->desc.entities[ed->selected];
+        char name[ENTITY_NAME_MAX + 16];
+        if (e->name[0]) snprintf(name, sizeof(name), "%s", e->name);
+        else snprintf(name, sizeof(name), "entity %d", ed->selected + 1);
+        append(text, sizeof(text), "\n%s: position %.3f %.3f %.3f, yaw %.1f", name, e->position.x, e->position.y,
+               e->position.z, e->rotation.x);
+        if (e->parent >= 0) {
+            const Entity* p = &w->desc.entities[e->parent];
+            append(text, sizeof(text), " (in %s's space)", p->name[0] ? p->name : "its parent's");
+        }
+    }
+    if (app->message[0] && window_time() < app->message_until) append(text, sizeof(text), "\n%s", app->message);
+    renderer_set_overlay_text(&app->renderer, text);
+}
+
 bool app_frame(App* app, const Controls* controls) {
     Renderer* renderer = &app->renderer;
     Model* model = &app->model;
@@ -1345,7 +1632,13 @@ bool app_frame(App* app, const Controls* controls) {
     float t = (float)(now - app->start_time);
 
     reload_effect(app, now);
-    if (app->has_scene) world_reload_if_changed(renderer, &app->scene_world, now);
+    if (app->has_scene && world_reload_if_changed(renderer, &app->scene_world, now)) {
+        /* The file changed on disk: what the editor moved is gone, and its
+         * undo steps may name other entities now. */
+        app->editor.undo_count = 0;
+        app->editor.unsaved = false;
+        app->editor.dragging = false;
+    }
 
     /* A switch asked for last frame, which said so on screen. */
     if (app->pending_model) {
@@ -1363,6 +1656,12 @@ bool app_frame(App* app, const Controls* controls) {
         controls = &quiet;
     }
     renderer_set_overlay_menu(renderer, &app->menu);
+    Controls edited;
+    if (update_editor(app, controls)) {
+        edited = *controls;
+        edited.speed_steps = 0.0f; /* the wheel turned what's dragged, not the camera's speed */
+        controls = &edited;
+    }
     if (app->pending_model != pending && app->opts.stats) {
         update_overlay(app, app->overlay_fps, app->overlay_has_gpu_ms ? app->overlay_gpu_ms : NULL);
     }
@@ -1488,6 +1787,7 @@ bool app_frame(App* app, const Controls* controls) {
     if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
     if (app->effect_placed) effect_instance_draw(renderer, &app->effect_instance);
     draw_swarm(app, t);
+    if (app->editor.open) editor_overlay(app);
     renderer_end_frame(renderer);
 
     ++app->frame_count;

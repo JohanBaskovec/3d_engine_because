@@ -122,6 +122,31 @@ typedef struct AppOptions {
 
 AppOptions app_default_options(void);
 
+/* The scene editor (update_editor in app.c, the arithmetic in
+ * scene_edit.h): F2 opens it over a scene file. A click picks an entity; a
+ * drag moves it over the level plane through the point grabbed (with Shift,
+ * up and down); the wheel while dragging turns it; Ctrl+Z undoes; Ctrl+S
+ * writes the moved entities' positions and turns into the file. */
+#define EDITOR_UNDO_MAX 64
+typedef struct EditorUndo {
+    uint32_t entity;
+    Vec3 position, rotation; /* as they were before the drag */
+} EditorUndo;
+
+typedef struct Editor {
+    bool open;
+    int32_t selected; /* entity index, -1 = none */
+    bool dragging;
+    bool vertical;      /* Shift was held when the drag started: up and down only */
+    Vec3 grab;          /* the point grabbed, in the world */
+    Vec3 grab_offset;   /* from the point grabbed to the entity's world position */
+    Vec3 start;         /* the entity's world position when the drag started */
+    Vec3 plane_normal;  /* of the plane the pointer drags the point over */
+    bool unsaved;       /* moved since the file was last read or saved */
+    EditorUndo undo[EDITOR_UNDO_MAX]; /* the oldest falls off the bottom */
+    uint32_t undo_count;
+} Editor;
+
 typedef struct App {
     AppOptions opts;
     Renderer renderer;
@@ -143,6 +168,7 @@ typedef struct App {
     bool wants_file_picker; /* the menu asked for a file: the platform shows its picker and clears this */
     World scene_world; /* a scene file's entities (see world.h), instead of a model */
     bool has_scene;
+    Editor editor;     /* F2: moving the scene's entities with the mouse */
     ParticleSystem smoke; /* --smoke, in a loaded model */
     bool has_smoke;
     /* --effect: the file's emitters, and the systems made from them in the

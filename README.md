@@ -31,6 +31,10 @@ Current state:
   puts the feet on steps and slopes, and four-legged models tilt to the ground
 - Moving platforms: whatever a level's own glTF animations move (platforms, lifts, turntables)
   collides as it moves and carries the character standing on it
+- Play mode in a scene file: a scene can name a level, the character that walks it, where it
+  starts and how tall it is. `scenes/playground.scene` walks the Fox through a playground
+  modelled with Blender (`tools/playground/make_playground.py`): stairs, ramps, crates, arches,
+  a sliding platform, a lift and a turntable. The APK carries it
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -111,7 +115,7 @@ Current state:
   `scenes/chess_blender.scene` is the same set modelled with Blender, to compare)
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
   on screen and saved to a text file. It starts on the low preset with the stats overlay on.
-  The APK carries a few sample models, and opens `.glb` files with the system's file picker or
+  The APK carries a few sample models and scenes (the playground, the chess game), and opens `.glb` files with the system's file picker or
   from other apps ("Open with", "Share"). The gyroscope can turn the camera
   GitHub Actions builds the APK on every push and publishes it as a release for `v*` tags
 
@@ -163,6 +167,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ./build/engine scenes/courtyard.scene          # a scene file: several models, lights and effects
 ./build/engine scenes/chess.scene              # a chess game on a table (its models are in the repo)
 ./build/engine scenes/chess_blender.scene      # the same, its set modelled with Blender instead
+./build/engine scenes/playground.scene         # play mode: the Fox in a playground (WASD, space)
 ```
 
 The environments come from Khronos'
@@ -285,7 +290,7 @@ The same engine runs on Android as a `NativeActivity`: Android's own activity lo
 `libengine.so` and runs the C code. The one piece of Java, `EngineActivity`, adds the system's
 file picker, files opened from other apps, and the back gesture. It needs Vulkan 1.1 (Android 9
 or newer, and a 64-bit ARM phone). It starts on the demo scene; holding a finger still on the
-right half opens a menu of the models packed in the APK and those already opened, and holding
+right half opens a menu of the scenes and models packed in the APK and those already opened, and holding
 on the left half opens a `.glb` file from the phone (Downloads, Drive, ...). A file manager's
 "Open with" (or "Share") on a `.glb` file offers the engine too, and opens the file in it,
 whether it was running or not.
@@ -308,6 +313,12 @@ models free to redistribute are packed:
 
 CC BY 4.0: <https://creativecommons.org/licenses/by/4.0/>. CC0:
 <https://creativecommons.org/publicdomain/zero/1.0/>.
+
+It also carries the scenes listed in `android/bundled_scenes.txt`, with the models made for
+them (`scenes/NAME.scene` and `scenes/NAME/`, which are in the repository): the playground, where
+the Fox walks, and the chess game modelled with Blender. The APK's files keep the repository's
+layout (`assets/models/Fox.glb`, `scenes/playground.scene`), so a scene's paths, relative to
+the scene file, find the same files on a phone as on a desktop.
 
 ### Getting the APK onto a phone
 
@@ -497,8 +508,9 @@ src/render/
   renderer          Frame loop, synchronization, samplers, draw calls, GPU timing
 tests/              Unit tests (CTest)
 third_party/        cgltf, stb_image and stb_easy_font (single-header libraries)
-tools/              Helper scripts; tools/chess/ models the chess scene's set with Forma and Blender
-android/            Gradle project for the APK (manifest, icon, shader compilation, bundled models)
+tools/              Helper scripts; tools/chess/ models the chess scene's set with Forma and Blender,
+                    tools/playground/ the playground level with Blender
+android/            Gradle project for the APK (manifest, icon, shader compilation, bundled models and scenes)
 .github/workflows/  CI: desktop builds and tests, the APK and its releases
 ```
 
@@ -570,6 +582,17 @@ light = spot                   # or point: shines along the entity's -Z
 effect = ../effects/campfire.effect
 ```
 
+A scene can also be somewhere to play (`scenes/playground.scene`):
+
+```
+[scene]
+level = playground/level.glb    # a level to walk through, as --level
+character = ../assets/models/Fox.glb   # the model play mode walks in it, as a model on the command line
+spawn = 0 0 6 180               # where it starts: x y z and a heading in degrees, as --spawn
+character_height = 0.6          # as --character-height
+play = true                     # start in play mode
+```
+
 Run one like a model (`engine scenes/courtyard.scene`): it takes its turn in M's cycle, the
 lighting, shadows, probes and camera fit around all of its models, and its `[scene]` settings
 come before the command line's, which can still change them. Paths are relative to the scene
@@ -601,9 +624,36 @@ old scene and logs the line (`line 14: no entity named 'tabel' before this one`)
 model's slot stays empty until the next new model takes it: a `Model` never moves, as the
 renderer recognises last frame's draws (for TAA's motion vectors) by its address.
 
+**Play mode in a scene**: with a `character`, the scene is played like a model given with
+`--level`: the character is loaded as the model, scaled to `character_height` and put at
+`spawn`, the level is loaded with its moving platforms (it replaces `--level`'s while the scene
+is shown, and `--level`'s comes back after it), and `play = true` starts play mode. The scene's
+entities are drawn around it, but only the level collides, and the lighting fits the level.
+Saving the file reloads the entities; the level and character change the next time the scene
+is shown. A scene with a level and a
+character needs no entities at all; `spawn`, `character_height` and `play` without a
+`character` are mistakes the parser reports.
+
 What it isn't, yet: an entity-component system in the data-oriented sense (components in
 arrays of their own, systems running over them), and there is no scripting, no physics bodies,
-and play mode's character isn't an entity: play mode is for a single model.
+and the character isn't an entity: it's one model, named by the scene, not placed in its
+hierarchy.
+
+### The playground: a level from a script
+
+`scenes/playground.scene` is a level made to try what the character does (see "Walking through
+a level" below), modelled with Blender by `tools/playground/make_playground.py`
+(`blender -b --factory-startup --python tools/playground/make_playground.py`), which writes
+`scenes/playground/level.glb`. It's 24 m square, laid out for the Fox at 0.6 m: 0.15 m stairs up
+to a deck beside a 0.4 m step it can't climb; a 15° ramp it walks up and a 50° one it slides
+down; crates of 0.3 m to hop onto; an arch it fits under and one too low; and three moving
+platforms: a slider crossing the gap between two decks, a lift up to a tower and a turntable.
+Each moving platform is its own object with its own keyframed animation (linear, the last key
+the same as the first, so it loops without a jump), which the exporter writes as glTF
+animations on their own nodes: the engine turns those into moving bodies. The turntable is
+keyed every quarter turn, because two keys a full turn apart are the same rotation and the
+exporter would see no movement between them. It reuses the chess script's helpers, including
+the ones that make Blender write the same bytes on every run.
 
 ### The chess scene: models from a script
 
@@ -967,11 +1017,13 @@ SSAO projecting its samples) undo the turn first, with `image_to_camera_ndc` and
 `camera_to_image_ndc` in `scene.glsl`; `SceneData.proj` stays unrotated for them. Full-screen
 passes that only look at neighbouring pixels (bloom, tone mapping, FXAA) don't care.
 
-**Files.** Shaders and the bundled models live inside the APK, not on a file system:
+**Files.** Shaders and the bundled models and scenes live inside the APK, not on a file system:
 `file_read_all` reads relative paths through Android's `AAssetManager` (`file.c`), and the
 shader directory is just `shaders`. cgltf reads models through the same function (its file
 callbacks, in `gltf_loader.c`), so a `.gltf` inside the APK finds its `.bin` and textures
-there too. Absolute paths are ordinary files.
+there too. Absolute paths are ordinary files. `AAssetManager` takes paths as they are, without
+folding `..`: a scene's `../assets/models/Fox.glb` must become `assets/models/Fox.glb` before
+it asks (`scene_resolve_path`).
 
 **Opening a file.** A phone's files mostly belong to other apps (Downloads, Drive), and an app
 can't open them by path. It asks the system's file picker, which hands back a *content URI*,
@@ -2339,8 +2391,9 @@ position, heading and speed, and `app.c` turns them into animation.
 
 ### Walking through a level: collision
 
-`--level sponza.gltf fox.glb --play` puts the model in a level, scaled to `--character-height`,
-and play mode walks it through: it stops at walls, climbs steps, follows the floor down and
+`--level sponza.gltf fox.glb --play` (or a scene file naming a level and a character, like
+`scenes/playground.scene`) puts the model in a level, scaled to `--character-height`, and play
+mode walks it through: it stops at walls, climbs steps, follows the floor down and
 falls off ledges. All of it is on the CPU, in `collision.c`, against the level's triangles.
 
 - **The triangles**: the glTF loader can keep a copy of a model's geometry on the CPU
@@ -2533,7 +2586,8 @@ vertex.
   model's nodes (a torch in a hand), curves over a particle's life instead of start and end
   values, motion vectors for flipbook frames (smoother with fewer frames), particles casting shadows (into the shadow maps, as soft shadows), and
   collisions with what's off screen (a height map or a distance field of the scene)
-- Scenes: the character as an entity (play mode in a scene, with a level as another), entities
+- Scenes: the character as an entity in the scene's hierarchy (several characters, others
+  walking by themselves along paths), entities
   that move along paths or bob, a light's flicker, glTF's own scene graph opened as entities,
   components kept in arrays by type and updated by systems (cache-friendly, and the shape most
   engines settle on), and an in-engine editor that moves entities and saves the file

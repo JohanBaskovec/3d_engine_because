@@ -19,6 +19,11 @@
  *   sun_intensity = 3.5
  *   floor = true
  *   night = false
+ *   level = level.glb             # a level to walk through (as --level), with
+ *   character = ../assets/models/Fox.glb  # the model play mode walks in it,
+ *   spawn = 0 0 0 90              # standing there (x y z, heading in degrees),
+ *   character_height = 0.6        # scaled to this height (default: --character-height)
+ *   play = true                   # starting in play mode
  *
  *   [entity]
  *   name = table                  # for children to name as their parent
@@ -84,12 +89,27 @@ typedef struct SceneDesc {
     float sun_intensity; /* < 0: the usual */
     bool floor;
     bool night;
+    /* Play mode in the scene: a level and a character (paths as written, ""
+     * = none), where the character starts, how tall it is (0 = the
+     * command line's) and whether play mode starts at once. */
+    char level[ENTITY_PATH_MAX];
+    char character[ENTITY_PATH_MAX];
+    bool has_spawn;
+    Vec3 spawn;
+    float spawn_heading; /* degrees */
+    float character_height;
+    bool play;
 } SceneDesc;
 
 /* Reads a scene from its text. False, with what's wrong and on which line in
  * `error`, if it can't (nothing to free then). */
 bool scene_desc_parse(const char* text, SceneDesc* out, char* error, size_t error_size);
 void scene_desc_free(SceneDesc* desc);
+
+/* A path written in the scene file, as the program opens it: relative ones
+ * are relative to the scene file's folder, not to where the program
+ * started, with "folder/.." folded away. */
+void scene_resolve_path(const char* scene_path, const char* path, char* out, size_t size);
 
 /* The entity's matrix in its parent's space. */
 Mat4 entity_local_matrix(const Entity* e);

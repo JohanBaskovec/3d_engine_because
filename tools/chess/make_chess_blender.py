@@ -583,4 +583,5 @@ def main():
     print("Done in %.1f s" % (time.time() - start))
 
 
-main()
+if __name__ == "__main__":  # (tools/playground/make_playground.py imports the helpers)
+    main()

@@ -1757,7 +1757,51 @@ static void test_scenes(void) {
         {"[scene]\nsun = 0 0 0\n", "line 2: sun wants a direction x y z"},
         {"[scene]\nsun_intensity = -1\n", "line 2: sun_intensity wants a number, 0 or more"},
         {"[entity]\nname =\n", "line 2: name too long or empty"},
+        {"[scene]\nlevel =\n", "line 2: path too long or empty"},
+        {"[scene]\ncharacter = fox.glb\nspawn = 1 2\n", "line 3: spawn wants x y z, or x y z heading"},
+        {"[scene]\ncharacter = fox.glb\ncharacter_height = 0\n", "line 3: character_height wants a number above 0"},
+        {"[scene]\ncharacter = fox.glb\nplay = yes\n", "line 3: play wants true or false"},
+        {"[scene]\nlevel = a.glb\nplay = true\n", "line 3: play, spawn and character_height need a character"},
     };
+    /* Play mode in a scene: a level and a character are enough, without
+     * entities. */
+    ok = scene_desc_parse("[scene]\nlevel = playground/level.glb\ncharacter = ../models/Fox.glb\n"
+                          "spawn = 1 0.5 -2 90\ncharacter_height = 0.6\nplay = true\n",
+                          &d, error, sizeof(error));
+    check(ok, "scene: play mode, no entities", 0, 1);
+    if (ok) {
+        check(strcmp(d.level, "playground/level.glb") == 0 && strcmp(d.character, "../models/Fox.glb") == 0,
+              "scene: level and character paths", 0, 0);
+        check(d.has_spawn && d.spawn.x == 1.0f && d.spawn.y == 0.5f && d.spawn.z == -2.0f && d.spawn_heading == 90.0f,
+              "scene: spawn", d.spawn_heading, 90);
+        check_near("scene: character height", d.character_height, 0.6f);
+        check(d.play && d.count == 0, "scene: play, no entities", (float)d.count, 0);
+        scene_desc_free(&d);
+    }
+    ok = scene_desc_parse("[scene]\ncharacter = fox.glb\nspawn = 1 2 3\n[entity]\n", &d, error, sizeof(error));
+    check(ok && d.spawn_heading == 0.0f && d.character_height == 0.0f && !d.play && !d.level[0],
+          "scene: spawn without heading, defaults", d.spawn_heading, 0);
+    if (ok) scene_desc_free(&d);
+    /* Paths from a scene file: relative to its folder, "folder/.." folded. */
+    static const struct { const char *scene, *path, *want; } paths[] = {
+        {"scenes/a.scene", "b.glb", "scenes/b.glb"},
+        {"scenes/a.scene", "../models/Fox.glb", "models/Fox.glb"},
+        {"scenes/playground.scene", "../assets/models/Fox.glb", "assets/models/Fox.glb"}, /* in the APK */
+        {"x/scenes/a.scene", "../../models/Fox.glb", "models/Fox.glb"},
+        {"a.scene", "../models/Fox.glb", "../models/Fox.glb"},
+        {"scenes/a.scene", "../../m.glb", "../m.glb"},
+        {"../a.scene", "../m.glb", "../../m.glb"},
+        {"scenes/a.scene", "/abs/m.glb", "/abs/m.glb"},
+        {"/x/scenes/a.scene", "../m.glb", "/x/m.glb"},
+        {"scenes/a.scene", "p/../q/m.glb", "scenes/q/m.glb"},
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        char out[256];
+        scene_resolve_path(paths[i].scene, paths[i].path, out, sizeof(out));
+        bool right = strcmp(out, paths[i].want) == 0;
+        if (!right) printf("  path %zu: \"%s\", want \"%s\"\n", i, out, paths[i].want);
+        check(right, "scene: resolved path", (float)i, (float)i);
+    }
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         bool parsed = scene_desc_parse(bad[i].text, &d, error, sizeof(error));
         bool right = !parsed && strcmp(error, bad[i].error) == 0;

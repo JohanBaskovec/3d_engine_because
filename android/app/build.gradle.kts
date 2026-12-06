@@ -109,9 +109,11 @@ val hostTag = System.getProperty("os.name").lowercase().let {
 val glslcName = if (hostTag.startsWith("windows")) "glslc.exe" else "glslc"
 
 // Sample models, packed into the APK's assets/models, where the app lists
-// them. The names are in ../bundled_models.txt; the files come from
-// assets/models, where tools/fetch_sample_models.sh puts them (CI runs it).
-// Missing ones are left out with a warning: the APK still builds without them.
+// them: the same path as in the repository, so a scene's relative paths
+// (../assets/models/Fox.glb) find them in both. The names are in
+// ../bundled_models.txt; the files come from assets/models, where
+// tools/fetch_sample_models.sh puts them (CI runs it). Missing ones are left
+// out with a warning: the APK still builds without them.
 abstract class BundleModels : DefaultTask() {
     @get:Input
     abstract val names: ListProperty<String>
@@ -127,8 +129,8 @@ abstract class BundleModels : DefaultTask() {
 
     @TaskAction
     fun bundle() {
-        val out = outputDir.get().asFile.resolve("models")
-        out.deleteRecursively()
+        val out = outputDir.get().asFile.resolve("assets/models")
+        outputDir.get().asFile.deleteRecursively()
         out.mkdirs()
         for (name in names.get()) {
             val model = modelsDir.get().asFile.resolve("$name.glb")
@@ -151,6 +153,45 @@ val bundleModels = tasks.register<BundleModels>("bundleModels") {
     models.from(bundledModelNames.map { sampleModelsDir.file("$it.glb") }.filter { it.asFile.isFile })
 }
 
+// Scenes, packed into the APK's scenes folder: scenes/NAME.scene and its own
+// folder, scenes/NAME/, if it has one (the models made for it). The names are
+// in ../bundled_scenes.txt.
+abstract class BundleScenes : DefaultTask() {
+    @get:Input
+    abstract val names: ListProperty<String>
+
+    @get:Internal
+    abstract val scenesDir: DirectoryProperty
+
+    @get:InputFiles
+    abstract val scenes: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun bundle() {
+        val out = outputDir.get().asFile.resolve("scenes")
+        outputDir.get().asFile.deleteRecursively()
+        out.mkdirs()
+        val dir = scenesDir.get().asFile
+        for (name in names.get()) {
+            dir.resolve("$name.scene").copyTo(out.resolve("$name.scene"))
+            val folder = dir.resolve(name)
+            if (folder.isDirectory) folder.copyRecursively(out.resolve(name))
+        }
+    }
+}
+
+val bundledSceneNames = file("../bundled_scenes.txt").readLines()
+    .map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
+val sceneSourceDir = layout.projectDirectory.dir("../../scenes")
+val bundleScenes = tasks.register<BundleScenes>("bundleScenes") {
+    names.set(bundledSceneNames)
+    scenesDir.set(sceneSourceDir)
+    scenes.from(bundledSceneNames.flatMap { listOf(sceneSourceDir.file("$it.scene"), sceneSourceDir.dir(it)) })
+}
+
 val compileShaders = tasks.register<CompileShaders>("compileShaders") {
     sourceDir.set(layout.projectDirectory.dir("../../shaders"))
     glslc.set(androidComponents.sdkComponents.ndkDirectory.map { it.file("shader-tools/$hostTag/$glslcName") })
@@ -160,5 +201,6 @@ androidComponents {
     onVariants { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(compileShaders, CompileShaders::outputDir)
         variant.sources.assets?.addGeneratedSourceDirectory(bundleModels, BundleModels::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(bundleScenes, BundleScenes::outputDir)
     }
 }

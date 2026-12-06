@@ -1,0 +1,16 @@
+# A playground to walk the Fox through in play mode: stairs, ramps, crates to
+# jump onto, arches, and platforms that move (a slider between two decks, a
+# lift up to the tower, a turntable). The level was modelled with Blender by
+# tools/playground/make_playground.py, which explains the layout; the Fox is a
+# Khronos sample model (tools/fetch_sample_models.sh), bundled in the APK.
+#
+# WASD (or the left stick) walks, space jumps, P leaves play mode.
+
+[scene]
+sun = -0.45 0.8 0.4
+sun_intensity = 3.5
+level = playground/level.glb
+character = ../assets/models/Fox.glb
+character_height = 0.6
+spawn = 0 0 6 180               # in front of the crates, looking towards the decks
+play = true

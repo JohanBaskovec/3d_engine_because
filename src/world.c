@@ -11,12 +11,8 @@
 #include "core/log.h"
 #include "render/gltf_loader.h"
 
-/* A path from the scene file, as the program opens it: relative ones are
- * relative to the scene file's folder, not to where the program started. */
 static void resolve(const char* scene_path, const char* path, char* out, size_t size) {
-    const char* slash = strrchr(scene_path, '/');
-    if (path[0] == '/' || !slash) snprintf(out, size, "%s", path);
-    else snprintf(out, size, "%.*s/%s", (int)(slash - scene_path), scene_path, path);
+    scene_resolve_path(scene_path, path, out, size);
 }
 
 /* The scene file's and its effect files' modification times, mixed into one
@@ -164,6 +160,7 @@ static void measure(World* world) {
             hi = vec3(fmaxf(hi.x, w.x), fmaxf(hi.y, w.y), fmaxf(hi.z, w.z));
         }
     }
+    if (world->desc.count == 0) lo = hi = vec3(0.0f, 0.0f, 0.0f); /* only a level and a character */
     world->bounds_min = lo;
     world->bounds_max = hi;
 }

@@ -53,7 +53,7 @@
 #define REPORT_PATH "/sdcard/Download/engine-log.txt"
 /* The log of a run without errors, saved each time the app goes to the background. */
 #define RUN_LOG_PATH "/sdcard/Download/engine-run-log.txt"
-#define MAX_BUNDLED_MODELS 64 /* models packed in the APK's assets/models */
+#define MAX_BUNDLED_MODELS 64 /* scenes and models packed in the APK (scenes/, assets/models/) */
 
 typedef struct AndroidState {
     Window window;
@@ -267,9 +267,14 @@ static void handle_command(struct android_app* android, int32_t command) {
                  * resolution where it must (see adaptive_resolution.h). */
                 opts.target_fps = 30.0f;
                 opts.quality_hint = "tap the left half to change";
-                /* The models packed into the APK, after the demo scene. */
+                /* The scenes and models packed into the APK, after the demo
+                 * scene. They sit where they are in the repository, so a
+                 * scene's relative paths reach the models it names. The
+                 * scenes folder also holds each scene's own folder of
+                 * models, but listing a folder only gives its files. */
                 char* bundled[MAX_BUNDLED_MODELS];
-                uint32_t count = file_list_assets("models", bundled, MAX_BUNDLED_MODELS);
+                uint32_t count = file_list_assets("scenes", bundled, MAX_BUNDLED_MODELS);
+                count += file_list_assets("assets/models", bundled + count, MAX_BUNDLED_MODELS - count);
                 opts.model_paths = (const char* const*)bundled;
                 opts.model_count = count;
                 opts.start_on_demo = true;

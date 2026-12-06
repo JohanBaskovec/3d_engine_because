@@ -315,9 +315,10 @@ static void setup_blending(App* app, bool first) {
             }
         }
     }
-    if (first && opts->play) {
+    bool scene_play = app->has_scene && app->scene_world.desc.play;
+    if ((first && opts->play) || scene_play) {
         if (app->has_gaits) app->animation = count + 1;
-        else app_show_message(app, "--play: this model has no walk and run cycles");
+        else app_show_message(app, "%s: this model has no walk and run cycles", scene_play ? "play" : "--play");
     }
 
     app->additive = first && opts->additive < count ? opts->additive : -1;
@@ -364,10 +365,10 @@ static Mat4 character_model_transform(const App* app) {
  * the spawn point, with a body (for collisions) to fit. Model units become
  * level units: the gaits' speeds, and the sizes the follow camera uses. */
 static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
-    float scale = app->opts.character_height / app->model_height;
+    float scale = app->character_height / app->model_height;
     app->feet_offset = -bounds_min.y;
     app->character.position = app->spawn;
-    app->character.heading = app->opts.spawn_heading;
+    app->character.heading = app->spawn_heading;
     app->character.on_ground = true; /* the spawn point is on the floor */
     app->character.ground_body = -1;
     app->character.scale = scale;
@@ -417,6 +418,21 @@ static void free_level_bodies(App* app) {
     app->level_animated = false;
 }
 
+/* Only once the GPU is done with it. */
+static void unload_level(App* app) {
+    if (!app->has_level) return;
+    free_level_bodies(app);
+    model_destroy(&app->renderer, &app->level);
+    collision_mesh_free(&app->collision);
+    app->has_level = false;
+    app->level_from_scene = false;
+    app->level_time = 0.0f;
+}
+
+/* The level is drawn with a loaded model standing in it, or with the scene
+ * file that brought it. */
+static bool level_shown(const App* app) { return app->has_level && (app->has_model || app->level_from_scene); }
+
 /* The level's animations, at level_time: all of them at once (a file with
  * a platform and a lift often has an animation for each), and the moving
  * bodies follow their nodes. A MIX layer at full weight replaces the whole
@@ -432,7 +448,7 @@ static void animate_level(App* app, float dt) {
     }
 }
 
-/* --level: a model kept for the whole run, with a collision mesh made from
+/* A level (--level, or a scene file's): a model with a collision mesh made from
  * its static, solid surfaces (not what's blended, transmissive or cut out
  * by alpha, like leaves; not what's skinned). Models are placed on its
  * floor at the spawn point. */
@@ -552,7 +568,7 @@ static void load_level(App* app, const char* path) {
      * ray down through the middle of the level. */
     CollisionMesh* m = &app->collision;
     Vec3 center = vec3_scale(vec3_add(m->bounds_min, m->bounds_max), 0.5f);
-    Vec3 above = app->opts.has_spawn ? vec3_add(app->opts.spawn, vec3(0.0f, 0.5f * app->opts.character_height, 0.0f))
+    Vec3 above = app->has_spawn_point ? vec3_add(app->spawn_point, vec3(0.0f, 0.5f * app->character_height, 0.0f))
                                      : vec3(center.x, m->bounds_max.y + 1.0f, center.z);
     float t;
     Vec3 normal;
@@ -560,7 +576,7 @@ static void load_level(App* app, const char* path) {
     if (collision_world_raycast(&app->world, above, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal, NULL)) {
         app->spawn = vec3(above.x, above.y - t, above.z);
     } else {
-        app->spawn = app->opts.has_spawn ? app->opts.spawn : vec3(center.x, m->bounds_min.y, center.z);
+        app->spawn = app->has_spawn_point ? app->spawn_point : vec3(center.x, m->bounds_min.y, center.z);
     }
 }
 
@@ -609,12 +625,49 @@ static void scene_load(App* app, uint32_t index, bool first) {
     app->current = 0;
     app->has_model = false;
     app->has_scene = false;
+    /* The level and character asked for on the command line, unless the
+     * scene file asks for its own. */
+    app->has_spawn_point = opts->has_spawn;
+    app->spawn_point = opts->spawn;
+    app->spawn_heading = opts->spawn_heading;
+    app->character_height = opts->character_height;
+    const char* level_path = opts->level_path;
+    char scene_level[WORLD_PATH_MAX];
     if (index > 0 && index <= app->path_count) {
         const char* path = app->paths[index - 1];
-        if (is_scene_file(path)) app->has_scene = world_load(renderer, path, &app->scene_world);
-        else app->has_model = gltf_load(renderer, path, model);
+        if (is_scene_file(path)) {
+            app->has_scene = world_load(renderer, path, &app->scene_world);
+            const SceneDesc* d = &app->scene_world.desc;
+            if (app->has_scene && d->level[0]) {
+                scene_resolve_path(path, d->level, scene_level, sizeof(scene_level));
+                level_path = scene_level;
+            }
+            if (app->has_scene && d->character[0]) {
+                /* Play mode in the scene: the character is the loaded model,
+                 * and the scene's entities are drawn around it. */
+                char character[WORLD_PATH_MAX];
+                scene_resolve_path(path, d->character, character, sizeof(character));
+                app->has_model = gltf_load(renderer, character, model);
+                if (!app->has_model) app_show_message(app, "Could not load the character %s", file_name(character));
+                if (d->has_spawn) {
+                    app->has_spawn_point = true;
+                    app->spawn_point = d->spawn;
+                    app->spawn_heading = vm_radians(d->spawn_heading);
+                }
+                if (d->character_height > 0.0f) app->character_height = d->character_height;
+            }
+        } else {
+            app->has_model = gltf_load(renderer, path, model);
+        }
         if (app->has_model || app->has_scene) app->current = index;
         else app_show_message(app, "Could not load %s: showing the demo scene", file_name(path));
+    }
+    /* The command line's level stays loaded from one model to the next; a
+     * scene file's comes and goes with it (scene_unload). */
+    if (level_path == scene_level && app->has_level) unload_level(app); /* the command line's: back after */
+    if (level_path && !app->has_level) {
+        load_level(app, level_path);
+        app->level_from_scene = app->has_level && level_path == scene_level;
     }
     /* What the rest is fitted to: a model or a scene file's entities. */
     bool loaded = app->has_model || app->has_scene;
@@ -636,7 +689,7 @@ static void scene_load(App* app, uint32_t index, bool first) {
         bounds_min = app->pose.bounds_min;
         bounds_max = app->pose.bounds_max;
     }
-    if (app->has_scene) {
+    if (app->has_scene && !app->has_model) {
         bounds_min = app->scene_world.bounds_min;
         bounds_max = app->scene_world.bounds_max;
     }
@@ -823,8 +876,10 @@ static void scene_unload(App* app) {
     free(app->additive_mask);
     app->additive_mask = NULL;
     if (app->has_model) model_destroy(renderer, &app->model);
-    else if (app->has_scene) world_destroy(renderer, &app->scene_world);
-    else demo_scene_destroy(renderer, &app->demo);
+    if (app->has_scene) world_destroy(renderer, &app->scene_world);
+    if (!app->has_model && !app->has_scene) demo_scene_destroy(renderer, &app->demo);
+    /* A scene file's level goes with it; the command line's stays. */
+    if (app->level_from_scene) unload_level(app);
     if (app->has_smoke) renderer_destroy_particles(renderer, &app->smoke);
     app->has_smoke = false;
     destroy_effect_systems(app);
@@ -887,7 +942,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
         demo_create_floor(renderer, &app->floor);
         app->floor_created = true;
     }
-    if (opts->level_path) load_level(app, opts->level_path);
+    /* --level is loaded by scene_load, unless the first scene brings its own. */
     if (opts->effect_path) {
         /* A file with a mistake isn't fatal: hot reload picks it up once fixed. */
         app->effect_mtime = file_modified_time(opts->effect_path);
@@ -1361,7 +1416,7 @@ bool app_frame(App* app, const Controls* controls) {
     }
     /* In play mode the controls move the character, and the camera follows;
      * otherwise they fly the camera (from wherever play mode left it). */
-    if (app->has_level && app->has_model) animate_level(app, dt * app->opts.anim_speed);
+    if (level_shown(app)) animate_level(app, dt * app->opts.anim_speed);
     if (app->has_scene) world_update(&app->scene_world, dt * app->opts.anim_speed);
     if (app->posed && is_play(app, app->animation)) play_update(app, controls, dt);
     else fly_camera_update(&app->camera, controls, dt);
@@ -1426,7 +1481,7 @@ bool app_frame(App* app, const Controls* controls) {
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
     else if (!app->has_model && !app->has_scene) demo_scene_draw(renderer, &app->demo, t);
     if (app->has_scene) world_draw(renderer, &app->scene_world);
-    if (app->has_level && app->has_model) {
+    if (level_shown(app)) {
         if (app->level_animated) renderer_draw_model_posed(renderer, &app->level, &app->level_pose, mat4_identity());
         else renderer_draw_model(renderer, &app->level, mat4_identity());
     }
@@ -1480,11 +1535,7 @@ void app_shutdown(App* app) {
     Renderer* renderer = &app->renderer;
     scene_unload(app);
     if (app->floor_created) model_destroy(renderer, &app->floor);
-    if (app->has_level) {
-        free_level_bodies(app);
-        model_destroy(renderer, &app->level);
-        collision_mesh_free(&app->collision);
-    }
+    unload_level(app);
     for (uint32_t i = 0; i < app->path_count; ++i) free(app->paths[i]);
     free(app->paths);
     renderer_shutdown(renderer);

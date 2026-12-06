@@ -21,7 +21,7 @@ struct AAssetManager;
  * the file system, and are read through the activity's asset manager. */
 void file_set_asset_manager(struct AAssetManager* manager);
 /* The files in one of the APK's asset folders, as malloc'd paths that
- * file_read_all takes ("models/Fox.glb"), sorted by name. Returns how many
+ * file_read_all takes ("assets/models/Fox.glb"), sorted by name. Returns how many
  * were put in `out` (at most `max`). */
 uint32_t file_list_assets(const char* folder, char** out, uint32_t max);
 #endif

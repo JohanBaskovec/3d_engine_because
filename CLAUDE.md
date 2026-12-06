@@ -46,9 +46,12 @@ works, slowly: the demo runs at about 8 fps.
   models into `assets/models/` (gitignored, like `assets/environments/`). Never commit downloaded
   assets. The one exception is models we make ourselves, small and deterministic, kept next to
   the scene that uses them (`scenes/chess/` and `scenes/chess_blender/`, made by
-  `tools/chess/make_chess.py` with Forma and `tools/chess/make_chess_blender.py` with Blender).
+  `tools/chess/make_chess.py` with Forma and `tools/chess/make_chess_blender.py` with Blender;
+  `scenes/playground/` by `tools/playground/make_playground.py` with Blender).
   The APK packs those named in `android/bundled_models.txt`: only add models whose license
-  allows redistribution (CC0, CC BY), and credit them in the README's "Models in the APK".
+  allows redistribution (CC0, CC BY), and credit them in the README's "Models in the APK". It
+  also packs the scenes in `android/bundled_scenes.txt` with their folders, keeping the
+  repository's layout (`assets/models/`, `scenes/`) so a scene's relative paths work there.
 - **Switching models**: several model paths on the command line; M cycles (the demo scene
   first). Test a change to scene setup by switching through models under `--validation`:
   `app_show_model` unloads and reloads everything that depends on the model.
@@ -127,8 +130,11 @@ works, slowly: the demo runs at about 8 fps.
   Everything that depends on the model (camera, lighting, sky, floor) is set in `scene_load`
   (`app.c`), which runs again on each switch; one-off setup goes in `app_init`.
 - **Scene files** (`.scene`, `entity.c`, `world.c`): an entry in M's cycle like a model,
-  fitted by its entities' bounds (`loaded` in `scene_load`: a model or a scene); play mode and
-  levels stay single-model. Parsing and transforms are CPU-only and unit-tested. A `Model` in a
+  fitted by its entities' bounds (`loaded` in `scene_load`: a model or a scene). A scene can
+  name a level and a character (`level`, `character`, `spawn`, `character_height`, `play`):
+  the character becomes `app->model` (`has_model` and `has_scene` both true), and the scene's
+  level replaces `--level`'s while it's shown (`level_from_scene`, `unload_level`); paths go
+  through `scene_resolve_path`, which folds `..` (Android's asset manager doesn't). Parsing and transforms are CPU-only and unit-tested. A `Model` in a
   `World` never moves (TAA matches draws by its address): reload frees slots and reuses them.
   Check scene changes with `scenes/courtyard.scene` (it needs `tools/fetch_sample_models.sh`)
   under `--validation`, editing it while it runs and switching with M. `scenes/chess.scene`
@@ -142,8 +148,9 @@ works, slowly: the demo runs at about 8 fps.
   unless `finish` and `canonical_order` fix it: regenerate twice and `cmp` the files after
   touching them. Blender isn't installed here: download it from download.blender.org (allowed)
   into the scratchpad.
-- **Levels** (`--level`, `collision.c`): loaded once in `app_init`, drawn only with a loaded
-  model (not the demo). In a level, `scene_load` scales the model (`Character.scale`, the gaits'
+- **Levels** (`--level`, `collision.c`): loaded by `scene_load` (`--level`'s once, a scene's
+  each time it's shown), drawn only with a loaded model or the scene that named it (not the
+  demo: `level_shown`). In a level, `scene_load` scales the model (`Character.scale`, the gaits'
   speeds, `model_height`/`model_size`) and the lighting fits the level's bounds instead of the
   model's. Without `--level` nothing changes: pixel checks don't use one. Collision code is
   CPU-only and unit-tested in `tests/animation_test.c`; check it in the app with Sponza as the
@@ -151,8 +158,10 @@ works, slowly: the demo runs at about 8 fps.
   (`place_feet`) runs only in a level and must leave flat ground pixel-identical (compare with
   `--no-foot-ik`); check it on steps with a hand-written level and `--spawn X,Y,Z,HEADING`.
   What a level's animations move becomes moving bodies (`CollisionBody`, `animate_level`):
-  test platforms with a hand-written glTF level with animated nodes (a sliding platform, a
-  lift, a turntable). Play mode isn't deterministic (the character's clocks run on real time,
+  test them in `scenes/playground.scene` (a slider, a lift, a turntable; it needs the Fox from
+  `tools/fetch_sample_models.sh`), whose level is made by `tools/playground/make_playground.py`
+  (Blender, as for the chess set: change the script, regenerate twice and `cmp`). Check level
+  changes by switching with M between the playground, a model with `--level` and the demo. Play mode isn't deterministic (the character's clocks run on real time,
   whatever `--anim-speed`), so pixel checks of a level run without `--play`. Jumps, platforms
   and the action clips are unit-tested (`test_jumping`); RobotExpressive has a Jump clip, and
   `--clips` maps other clips to actions.

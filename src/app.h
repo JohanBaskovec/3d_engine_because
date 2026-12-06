@@ -200,9 +200,9 @@ typedef struct App {
     float pin_x, pin_z;    /* where the root stays, for cycles that move it forward (root motion) */
     Mat4 model_transform;  /* where the model is drawn: wherever play mode left it */
 
-    /* A level (--level), loaded once: drawn with every loaded model, which
-     * stands in it, scaled to the character height, and walks through it in
-     * play mode, colliding with it. */
+    /* A level (--level, loaded once, or a scene file's): drawn with every
+     * loaded model, which stands in it, scaled to the character height, and
+     * walks through it in play mode, colliding with it. */
     Model level;
     bool has_level;
     CollisionMesh collision; /* its static surfaces */
@@ -217,6 +217,14 @@ typedef struct App {
     bool level_animated;
     float level_time;
     Vec3 spawn;           /* where models stand, on the level's floor */
+    /* Where the level and its character came from: the command line (kept
+     * for the whole run) or the scene file shown (loaded with it, freed when
+     * switching away). The spawn point and height asked for, from either. */
+    bool level_from_scene;
+    bool has_spawn_point;
+    Vec3 spawn_point;
+    float spawn_heading;    /* radians */
+    float character_height; /* level units */
     float feet_offset;    /* model units from the model's origin up to its feet */
     CharacterShape shape; /* the character's body, sized to the model */
     /* Foot IK, in a level: each leg's foot, raised or lowered by how far the

@@ -1,0 +1,6 @@
+# Scenes packed into the APK (android/app/build.gradle.kts): scenes/NAME.scene
+# and its folder of models. Only scenes made of models we made ourselves or
+# bundle anyway (bundled_models.txt): a missing model leaves a hole, and a
+# missing character a message.
+playground     # play mode with the Fox (a bundled model) in a level made by tools/playground/make_playground.py
+chess_blender  # the chess set modelled with Blender (tools/chess/make_chess_blender.py)

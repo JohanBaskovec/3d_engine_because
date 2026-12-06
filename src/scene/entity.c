@@ -56,6 +56,25 @@ static bool scene_key(SceneDesc* d, const char* key, const char* value, uint32_t
         if (!key_value_bool(value, &d->floor)) return fail(error, size, line, "floor wants true or false");
     } else if (strcmp(key, "night") == 0) {
         if (!key_value_bool(value, &d->night)) return fail(error, size, line, "night wants true or false");
+    } else if (strcmp(key, "level") == 0) {
+        if (!*value || !copy_text(d->level, sizeof(d->level), value)) return fail(error, size, line, "path too long or empty");
+    } else if (strcmp(key, "character") == 0) {
+        if (!*value || !copy_text(d->character, sizeof(d->character), value)) {
+            return fail(error, size, line, "path too long or empty");
+        }
+    } else if (strcmp(key, "spawn") == 0) {
+        float v[4] = {0};
+        int n = key_value_numbers(value, v, 4);
+        if (n != 3 && n != 4) return fail(error, size, line, "spawn wants x y z, or x y z heading");
+        d->spawn = vec3(v[0], v[1], v[2]);
+        d->spawn_heading = v[3];
+        d->has_spawn = true;
+    } else if (strcmp(key, "character_height") == 0) {
+        if (key_value_numbers(value, &d->character_height, 1) != 1 || !(d->character_height > 0.0f)) {
+            return fail(error, size, line, "character_height wants a number above 0");
+        }
+    } else if (strcmp(key, "play") == 0) {
+        if (!key_value_bool(value, &d->play)) return fail(error, size, line, "play wants true or false");
     } else {
         return fail(error, size, line, "unknown key '%s' in [scene]", key);
     }
@@ -158,9 +177,33 @@ bool scene_desc_parse(const char* text, SceneDesc* out, char* error, size_t erro
             ok = fail(error, error_size, r.line, "'%s' before any [scene] or [entity]", r.key);
         }
     }
-    if (ok && out->count == 0) ok = fail(error, error_size, r.line, "no [entity]");
+    /* Something to show: an entity, or a level or character. */
+    if (ok && out->count == 0 && !out->level[0] && !out->character[0]) ok = fail(error, error_size, r.line, "no [entity]");
+    if (ok && (out->play || out->has_spawn || out->character_height > 0.0f) && !out->character[0]) {
+        ok = fail(error, error_size, r.line, "play, spawn and character_height need a character");
+    }
     if (!ok) scene_desc_free(out);
     return ok;
+}
+
+void scene_resolve_path(const char* scene_path, const char* path, char* out, size_t size) {
+    const char* slash = strrchr(scene_path, '/');
+    if (path[0] == '/' || !slash) snprintf(out, size, "%s", path);
+    else snprintf(out, size, "%.*s/%s", (int)(slash - scene_path), scene_path, path);
+    /* Fold "folder/.." away: Android's asset manager opens "scenes/../models/
+     * Fox.glb" as a name, not a path, and doesn't find it. A ".." with no
+     * folder before it to undo stays. */
+    char* p = out;
+    while ((p = strstr(p, "/../")) != NULL) {
+        char* start = p;
+        while (start > out && start[-1] != '/') --start;
+        if (start == p || (p - start == 2 && start[0] == '.' && start[1] == '.')) {
+            p += 3; /* "/../" at the root, or "../..": nothing to undo */
+            continue;
+        }
+        memmove(start, p + 4, strlen(p + 4) + 1);
+        p = start > out ? start - 1 : out;
+    }
 }
 
 void scene_desc_free(SceneDesc* desc) {

@@ -483,6 +483,9 @@ void model_builder_finish(ModelBuilder* b, Renderer* r, Model* out) {
 void model_destroy(Renderer* r, Model* m) {
     GpuContext* ctx = &r->ctx;
     renderer_forget_previous_draws(r);
+    /* A model loaded next may get this one's buffers and addresses: a
+     * cached shadow layer could take its draws for the old ones. */
+    renderer_forget_cached_shadows(r);
     if (m->vertex_buffer.handle) gpu_buffer_destroy(ctx, &m->vertex_buffer);
     if (m->index_buffer.handle) gpu_buffer_destroy(ctx, &m->index_buffer);
     if (m->material_buffer.handle) gpu_buffer_destroy(ctx, &m->material_buffer);

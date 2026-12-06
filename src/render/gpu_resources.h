@@ -54,6 +54,11 @@ void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlag
                            uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags src_stage,
                            VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access,
                            VkImageLayout old_layout, VkImageLayout new_layout);
+/* Same, for layers base_layer .. base_layer + layer_count - 1 only. */
+void gpu_image_barrier_layers(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, uint32_t base_mip,
+                              uint32_t mip_count, uint32_t base_layer, uint32_t layer_count,
+                              VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage,
+                              VkAccessFlags dst_access, VkImageLayout old_layout, VkImageLayout new_layout);
 /* A memory dependency covering every buffer and image: writes made by src_stage
  * become visible to dst_access in dst_stage. */
 void gpu_memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkAccessFlags src_access,

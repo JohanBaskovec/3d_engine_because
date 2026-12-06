@@ -151,6 +151,14 @@ void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlag
                            uint32_t mip_count, uint32_t layer_count, VkPipelineStageFlags src_stage,
                            VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access,
                            VkImageLayout old_layout, VkImageLayout new_layout) {
+    gpu_image_barrier_layers(cmd, image, aspect, base_mip, mip_count, 0, layer_count, src_stage, src_access,
+                             dst_stage, dst_access, old_layout, new_layout);
+}
+
+void gpu_image_barrier_layers(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, uint32_t base_mip,
+                              uint32_t mip_count, uint32_t base_layer, uint32_t layer_count,
+                              VkPipelineStageFlags src_stage, VkAccessFlags src_access, VkPipelineStageFlags dst_stage,
+                              VkAccessFlags dst_access, VkImageLayout old_layout, VkImageLayout new_layout) {
     VkImageMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = src_access,
@@ -163,6 +171,7 @@ void gpu_image_barrier_raw(VkCommandBuffer cmd, VkImage image, VkImageAspectFlag
         .subresourceRange = {.aspectMask = aspect,
                              .baseMipLevel = base_mip,
                              .levelCount = mip_count,
+                             .baseArrayLayer = base_layer,
                              .layerCount = layer_count},
     };
     vkCmdPipelineBarrier(cmd, src_or_top(src_stage), dst_or_bottom(dst_stage), 0, 0, NULL, 0, NULL, 1, &barrier);

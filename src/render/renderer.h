@@ -158,6 +158,7 @@ typedef struct FrameDraw {
     VkBuffer index_buffer;
     int32_t vertex_offset;
     bool mirrored;               /* world has a negative determinant: triangle winding flips */
+    bool deformed;               /* skinned or morphed: its vertices change every frame */
     /* With TAA, for motion vectors: the same draw last frame (see
      * match_previous_draws). Its world matrix, and its vertices: a skinned or
      * morphed primitive's posed ones of last frame, else the same as now. */
@@ -396,6 +397,9 @@ VkSampler renderer_get_sampler(Renderer* r, VkSamplerAddressMode wrap_u, VkSampl
  * it, as they hold the model's buffers, and a model loaded next can get the
  * same address, which is what last frame's draws are matched by. */
 void renderer_forget_previous_draws(Renderer* r);
+/* Forgets the light shadow layers kept from earlier frames (see
+ * shadow_record_local): model_destroy calls it, for the same reason. */
+void renderer_forget_cached_shadows(Renderer* r);
 
 /* Replace the environment (skybox + image-based lighting). The renderer
  * starts with a procedural sky; these swap in another. Not during a frame. */

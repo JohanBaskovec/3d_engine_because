@@ -43,7 +43,8 @@ Current state:
   alpha-masked materials cast cut-out shadows)
 - Any number of point, spot and extra directional lights, from code or from glTF files
   (`KHR_lights_punctual`). The lights that matter most to the view cast shadows too: a
-  perspective shadow map per spot light, six (a cube) per point light
+  perspective shadow map per spot light, six (a cube) per point light, kept from frame to
+  frame while nothing in them moves
 - Clustered light culling: the view is cut into a grid of cells in depth, and each pixel only
   adds up the lights that reach its cell, so hundreds of lights cost about what a handful
   would (`--lights 300 --night` for a swarm of them)
@@ -218,6 +219,7 @@ ctest --test-dir build
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
 | `--no-light-shadows` | Point and spot lights cast no shadows, whatever the preset |
+| `--no-shadow-cache` | Draw every light shadow layer every frame, even where nothing moved (to compare with the cache) |
 | `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
 | `--ao-power X`    | Ambient occlusion strength (default 2)               |
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
@@ -909,7 +911,8 @@ they come.
    0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
       vertices (`skin.comp`).
    1. **Shadows**: one depth-only render per cascade, then one per light shadow layer (a spot
-      light's map, or a point light's cube face) (`shadows.c`).
+      light's map, or a point light's cube face) whose light or casters changed since it was
+      last drawn (`shadows.c`).
    1b. **Light probes** (only while they bake, a few frames after a model loads or the sun
       moves): a batch of probes, each drawn six times into small tiles of an atlas, then a
       compute dispatch sums each into the probe grid, with a map of how far it can see
@@ -1592,6 +1595,21 @@ Point and spot lights get shadow maps too, from a second depth array image of 16
   offset against acne scales with that distance. Four taps half a texel apart, each a
   hardware 2×2 comparison, give soft edges. A light far from any shadow layer costs one
   branch per pixel.
+- **Keeping layers**: a lamp that doesn't move, over furniture that doesn't move, would draw
+  the same depths every frame. Each layer keeps a fingerprint of what it was last drawn with: a
+  64-bit hash (FNV-1a) of its view matrix and, for every caster in it, the primitive, its
+  material, its buffers and its world matrix (`layer_signature`). Next frame, the same
+  fingerprint means the same depths, so the layer isn't drawn: only the ones that changed get
+  a barrier and a render pass, the image staying in the layout the shaders read between
+  frames (it used to be discarded and redrawn whole each frame), and when nothing changed the
+  pass records nothing at all. `--stats` shows how many layers were drawn. A skinned or
+  morphed caster changes its vertices in place, which no fingerprint of the draw sees, so a
+  layer with one is drawn every frame; a model that goes away forgets every layer (the next
+  one may get its buffers and addresses), as does reloading the shaders. Layers are handed out
+  again every frame, so a light that moves to another layer simply finds a fingerprint that
+  isn't its own and draws. The kept depths are exactly the ones a redraw would give, so the
+  picture is the same with `--no-shadow-cache`. The sun's cascades follow the camera, so they
+  are redrawn every frame.
 
 ## How volumetric fog works
 
@@ -2656,8 +2674,10 @@ vertex.
 - Motion matching, or a blend space of start and stop clips by angle, instead of one clip per
   action; clips' root motion driving the character during them
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
-- Caching light shadow maps: a light and casters that haven't moved could keep last frame's
-  map instead of redrawing it
+- Light shadow layers: kept apart for still and moving casters (the still ones drawn once
+  into a cached layer, copied into the frame's before the moving ones are drawn over them), so
+  a walking character doesn't make a lamp redraw the furniture; and the sun's far cascades
+  kept too, redrawn only when the camera has moved a texel's worth
 - Clustered lighting: tighter lists (test each cluster's box against the sphere, not just the
   projected rectangle), building them in a compute shader, and clustering the light probes and
   decals too

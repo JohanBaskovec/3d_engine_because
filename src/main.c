@@ -26,6 +26,7 @@ static void print_usage(const char* exe) {
            "                    (default: fitted to the scene; 0 = no shadows)\n"
            "  --show-cascades   tint each shadow cascade (debug view)\n"
            "  --no-light-shadows  no shadows from spot and point lights\n"
+           "  --no-shadow-cache   draw light shadows every frame, even where nothing moved\n"
            "  --sun X,Y,Z       direction towards the sun\n"
            "  --smoke X,Y,Z     smoke rising from this point of the model (GPU particles)\n"
            "  --effect FILE     particle emitters from an effect file (see effects/), reloaded when it changes\n"
@@ -194,6 +195,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.ssr = true;
         } else if (strcmp(argv[i], "--taa") == 0) {
             opts.taa = true;
+        } else if (strcmp(argv[i], "--no-shadow-cache") == 0) {
+            opts.no_shadow_cache = true;
         } else if (strcmp(argv[i], "--no-light-shadows") == 0) {
             opts.no_light_shadows = true;
         } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {

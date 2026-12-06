@@ -919,6 +919,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     const AppOptions* opts = &app->opts;
     Renderer* renderer = &app->renderer;
     renderer_init(renderer, window, opts->validation);
+    renderer->shadows.local_cache = !opts->no_shadow_cache;
     if (opts->no_texture_compression) renderer->ctx.texture_compression = TEXTURE_COMPRESSION_NONE;
     if (opts->no_texture_cache) texture_cache_close(&renderer->ctx);
     LOG_INFO("Texture compression: %s",
@@ -998,7 +999,10 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     if ((renderer_aspect_ratio(renderer) > 1.0f) != (size.width > size.height)) size = (VkExtent2D){size.height, size.width};
     append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u, ", size.width, size.height,
            100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
-    if (renderer->shadows.local_size) append(text, sizeof(text), "lights %u", renderer->shadows.local_size);
+    if (renderer->shadows.local_size) {
+        /* Layers drawn this frame: the others in use were kept from before. */
+        append(text, sizeof(text), "lights %u (%u drawn)", renderer->shadows.local_size, renderer->shadows.local_drawn);
+    }
     else append(text, sizeof(text), "lights off");
     if (renderer->use_taa) append(text, sizeof(text), ", TAA");
     if (renderer->use_ssr) append(text, sizeof(text), ", SSR");

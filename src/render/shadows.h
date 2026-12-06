@@ -30,6 +30,11 @@ struct Renderer;
  * map", stored as six plain layers). Layers go to the lights that matter
  * most (brightest and closest to the camera) until they run out; the others
  * cast no shadows.
+ *
+ * A layer is kept from one frame to the next when nothing it would draw
+ * changed: the same view from the light, and the same casters in it, at the
+ * same places. Lamps that stand still over furniture that stands still cost
+ * nothing after their first frame. See shadow_record_local.
  */
 #define LOCAL_SHADOW_LAYERS 16       /* must match scene.glsl */
 #define LOCAL_SHADOW_SIZE 1024       /* default, in texels per side */
@@ -82,6 +87,14 @@ typedef struct ShadowMap {
     GpuImage local_image;
     VkImageView local_layer_views[LOCAL_SHADOW_LAYERS];
     VkFramebuffer local_framebuffers[LOCAL_SHADOW_LAYERS];
+    /* The cache: what each layer was last drawn with (a hash of its view and
+     * casters), valid while local_kept[layer]; local_ready once the image
+     * has been put in the layout the shaders read it in. */
+    bool local_cache; /* on unless --no-shadow-cache */
+    bool local_ready;
+    bool local_kept[LOCAL_SHADOW_LAYERS];
+    uint64_t local_signature[LOCAL_SHADOW_LAYERS];
+    uint32_t local_drawn; /* layers drawn last frame (the rest in use were kept) */
 } ShadowMap;
 
 void shadow_map_create(GpuContext* ctx, ShadowMap* out);
@@ -93,6 +106,9 @@ bool shadow_map_set_quality(GpuContext* ctx, ShadowMap* sm, uint32_t cascades, u
 /* The size of each local shadow layer (0 = no local shadows). As above: a
  * new image, so only while the GPU is idle, then rewrite the descriptor. */
 bool shadow_map_set_local_size(GpuContext* ctx, ShadowMap* sm, uint32_t size);
+/* Every local layer is drawn again next frame (a model went away, the
+ * shaders changed). */
+void shadow_map_forget_local(ShadowMap* sm);
 /* Pipelines use the mesh pipelines' descriptor set layouts (set 1 = material). */
 void shadow_map_create_pipelines(GpuContext* ctx, ShadowMap* sm, const VkDescriptorSetLayout set_layouts[2]);
 void shadow_map_destroy_pipelines(GpuContext* ctx, ShadowMap* sm);

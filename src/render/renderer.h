@@ -47,6 +47,9 @@ typedef struct SceneData {
     Vec4 local_shadow;       /* x: 1 / layer size */
     Vec4 oit;                /* x: 1 / how far the scene reaches from the camera (OIT weights) */
     Vec4 fog;                /* x: density (per unit of distance), y: anisotropy, z: march distance, w: steps */
+    Vec4 fog_shape;          /* x: height where the fog starts thinning, y: 1 / its falloff height (0 = even),
+                                z: noise amount (0 = none), w: 1 / the noise texture's size in world units */
+    Vec4 fog_wind;           /* xyz: how far the noise has drifted, in noise texture units */
     Vec4 probe_origin;       /* xyz: the first light probe; w: 1 = shade with the probes (see probes.h) */
     Vec4 probe_cell;         /* xyz: spacing between probes */
     Vec4 probe_dims;         /* xyz: probes along each axis; w: rows per z slice of the grid image */
@@ -125,6 +128,15 @@ typedef struct Lighting {
     float fog_density;
     float fog_anisotropy;
     float fog_distance;
+    /* Height fog: the density above fog_base thins by e every fog_falloff
+     * (0 = the same everywhere). Noise: fog_noise (0..1) of it in patches
+     * fog_noise_size across, drifted by fog_wind (world units, the total so
+     * far: the app moves it with time). */
+    float fog_base;
+    float fog_falloff;
+    float fog_noise;
+    float fog_noise_size;
+    Vec3 fog_wind;
 } Lighting;
 
 /* A renderer_draw_model call, recorded at the end of the frame. */

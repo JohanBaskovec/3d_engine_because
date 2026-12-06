@@ -155,6 +155,8 @@ works, slowly: the demo runs at about 8 fps.
   the point and spot lights' shadows) and composites at the end of the
   lighting pass, so anything that changes the depth buffer or the lighting pass's last draws
   should also be checked with `--fog 1.5` on Sponza (shafts with `--sun 1,0.7,0.1`).
+  Height fog and noise (`--fog-height`, `--fog-noise`, `fog_density` in `fog.comp`) must leave
+  plain fog pixel-identical when off; the noise drifts with time, so compare with `--fog-wind 0`.
 - **Texture compression** (`texture_compress.c`, `texture_encode.comp`): a loaded model's
   textures are block-compressed by default (BC on desktop and lavapipe, ETC2 on phones), so
   its pixels depend on the encoder. It is deterministic, so pixel checks still work; a change to

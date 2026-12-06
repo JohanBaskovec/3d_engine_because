@@ -1158,6 +1158,13 @@ static SceneData build_scene_data(const Renderer* r, const Camera* camera, const
                                                             : camera->far_z;
     s.fog = vec4(lighting->fog_density, fmaxf(-0.95f, fminf(0.95f, lighting->fog_anisotropy)), fog_distance,
                  (float)r->fog_steps);
+    float noise_scale = lighting->fog_noise_size > 0.0f ? 1.0f / lighting->fog_noise_size : 0.0f;
+    s.fog_shape = vec4(lighting->fog_base, lighting->fog_falloff > 0.0f ? 1.0f / lighting->fog_falloff : 0.0f,
+                       noise_scale > 0.0f ? fmaxf(0.0f, fminf(1.0f, lighting->fog_noise)) : 0.0f, noise_scale);
+    /* The noise texture repeats every unit: only the fraction matters, and
+     * keeping it small keeps the shader's coordinates precise. */
+    Vec3 wind = vec3_scale(lighting->fog_wind, noise_scale);
+    s.fog_wind = vec4(wind.x - floorf(wind.x), wind.y - floorf(wind.y), wind.z - floorf(wind.z), 0.0f);
     set_probe_data(&s, &r->probes, probes_in_use(&r->probes));
     return s;
 }

@@ -39,6 +39,8 @@ void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t mip_lev
                             VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out);
 void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, VkFormat format,
                            VkImageUsageFlags usage, GpuImage* out);
+/* A size x size x size volume, one mip, viewed as VK_IMAGE_VIEW_TYPE_3D. */
+void gpu_image_create_3d(GpuContext* ctx, uint32_t size, VkFormat format, VkImageUsageFlags usage, GpuImage* out);
 void gpu_image_destroy(GpuContext* ctx, GpuImage* image);
 
 /* Records a layout transition / memory dependency for a range of mips (all layers).

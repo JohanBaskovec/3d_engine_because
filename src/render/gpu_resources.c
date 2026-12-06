@@ -69,8 +69,8 @@ void gpu_buffer_create_device_local(GpuContext* ctx, const void* data, VkDeviceS
     gpu_buffer_destroy(ctx, &staging);
 }
 
-static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, uint32_t layers, bool cube,
-                         VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
+static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t depth, uint32_t mip_levels, uint32_t layers,
+                         bool cube, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
     memset(out, 0, sizeof(*out));
     out->format = format;
     out->extent = extent;
@@ -80,9 +80,9 @@ static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
-        .imageType = VK_IMAGE_TYPE_2D,
+        .imageType = depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
         .format = format,
-        .extent = {extent.width, extent.height, 1},
+        .extent = {extent.width, extent.height, depth},
         .mipLevels = mip_levels,
         .arrayLayers = layers,
         .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -106,7 +106,10 @@ static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels
     VkImageViewCreateInfo view_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = out->handle,
-        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = depth > 1  ? VK_IMAGE_VIEW_TYPE_3D
+                    : cube     ? VK_IMAGE_VIEW_TYPE_CUBE
+                    : layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                               : VK_IMAGE_VIEW_TYPE_2D,
         .format = format,
         .subresourceRange = {.aspectMask = aspect, .levelCount = mip_levels, .layerCount = layers},
     };
@@ -115,17 +118,21 @@ static void image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels
 
 void gpu_image_create(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, VkFormat format,
                       VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
-    image_create(ctx, extent, mip_levels, 1, false, format, usage, aspect, out);
+    image_create(ctx, extent, 1, mip_levels, 1, false, format, usage, aspect, out);
 }
 
 void gpu_image_create_array(GpuContext* ctx, VkExtent2D extent, uint32_t mip_levels, uint32_t layers, VkFormat format,
                             VkImageUsageFlags usage, VkImageAspectFlags aspect, GpuImage* out) {
-    image_create(ctx, extent, mip_levels, layers, false, format, usage, aspect, out);
+    image_create(ctx, extent, 1, mip_levels, layers, false, format, usage, aspect, out);
 }
 
 void gpu_image_create_cube(GpuContext* ctx, uint32_t size, uint32_t mip_levels, VkFormat format,
                            VkImageUsageFlags usage, GpuImage* out) {
-    image_create(ctx, (VkExtent2D){size, size}, mip_levels, 6, true, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, out);
+    image_create(ctx, (VkExtent2D){size, size}, 1, mip_levels, 6, true, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, out);
+}
+
+void gpu_image_create_3d(GpuContext* ctx, uint32_t size, VkFormat format, VkImageUsageFlags usage, GpuImage* out) {
+    image_create(ctx, (VkExtent2D){size, size}, size, 1, 1, false, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, out);
 }
 
 /* Vulkan 1.0 barriers take one source and one destination stage mask for the

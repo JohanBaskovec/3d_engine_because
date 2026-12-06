@@ -73,6 +73,10 @@ typedef struct AppOptions {
     float fog;              /* volumetric fog to start with: about how many times light dims by e over the
                                shadow distance (0 = off; F or a two-finger tap turns it on at 1) */
     float fog_anisotropy;   /* how much the fog scatters forwards, -1..1 */
+    float fog_height;       /* height fog: thins by e every fog_height x the scene's height above its
+                               ground (0 = the same everywhere) */
+    float fog_noise;        /* how patchy the fog is, 0..1 (0 = even) */
+    float fog_wind;         /* how fast the patches drift (1 = their size in 20 s; 0 = still) */
     bool no_probes;         /* light the scene from the environment map only, without light probes */
     bool no_texture_compression; /* keep material textures RGBA8 */
     bool no_texture_cache;       /* compress them on every load */
@@ -192,6 +196,8 @@ typedef struct App {
 
     Quality quality;
     float fog;     /* the amount shown (see AppOptions.fog); 0 = off */
+    float fog_ground, fog_scene_height; /* what the height fog is relative to (scene_load) */
+    Vec3 fog_drift; /* how far the wind has moved the fog's noise, in its patches' sizes */
     bool probes;   /* light probes on (I toggles; the low preset has none) */
 
     double start_time, last_time;

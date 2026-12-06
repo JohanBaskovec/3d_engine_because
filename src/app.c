@@ -34,6 +34,7 @@ AppOptions app_default_options(void) {
         .blend_weight = -1.0f,
         .additive = -1,
         .fog_anisotropy = 0.6f,
+        .fog_wind = 1.0f,
         .character_height = 1.2f,
     };
 }
@@ -486,6 +487,10 @@ static void scene_load(App* app, uint32_t index, bool first) {
     Vec3 scene_min = in_level ? app->level.bounds_min : bounds_min;
     Vec3 scene_max = in_level ? app->level.bounds_max : bounds_max;
     float scene_radius = bounds_radius(scene_min, scene_max);
+    /* Height fog settles on the scene's ground (the demo's floor, under
+     * boxes about 3 m high). */
+    app->fog_ground = app->has_model ? scene_min.y : 0.0f;
+    app->fog_scene_height = app->has_model ? fmaxf(scene_max.y - scene_min.y, 1e-3f) : 3.0f;
     /* The swarm of lights: over the model (or level), or the demo's floor. */
     app->swarm_min = app->has_model ? scene_min : vec3(-12.0f, 0.0f, -12.0f);
     app->swarm_max = app->has_model ? scene_max : vec3(12.0f, 3.0f, 12.0f);
@@ -934,6 +939,12 @@ bool app_frame(App* app, const Controls* controls) {
     double now = window_time();
     float dt = (float)(now - app->last_time);
     if (dt > 0.1f) dt = 0.1f; /* don't teleport after a hitch */
+    /* The fog's patches drift their own size in 20 s (kept small: only the
+     * fraction counts, as the noise repeats). */
+    Vec3 wind = vec3_scale(vec3(0.9f, 0.15f, 0.4f), app->opts.fog_wind * dt / 20.0f);
+    app->fog_drift = vec3_add(app->fog_drift, wind);
+    app->fog_drift = vec3(app->fog_drift.x - floorf(app->fog_drift.x), app->fog_drift.y - floorf(app->fog_drift.y),
+                          app->fog_drift.z - floorf(app->fog_drift.z));
     app->last_time = now;
     float t = (float)(now - app->start_time);
 
@@ -1043,6 +1054,14 @@ bool app_frame(App* app, const Controls* controls) {
      * scene: the same amount looks about as thick in a room as in a valley. */
     lighting.fog_density = lighting.shadow_distance > 0.0f ? app->fog / lighting.shadow_distance : 0.0f;
     lighting.fog_anisotropy = app->opts.fog_anisotropy;
+    lighting.fog_base = app->fog_ground;
+    lighting.fog_falloff = app->opts.fog_height * app->fog_scene_height;
+    /* Patches a quarter of the fog's reach across, drifting mostly
+     * sideways and a little upwards: moving through the 3D noise, not just
+     * across it, makes the patches change shape as they go. */
+    lighting.fog_noise = app->opts.fog_noise;
+    lighting.fog_noise_size = 1.0f * (lighting.shadow_distance > 0.0f ? lighting.shadow_distance : 40.0f);
+    lighting.fog_wind = vec3_scale(app->fog_drift, lighting.fog_noise_size);
     if (!renderer_begin_frame(renderer, &view, &lighting)) return false;
     if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, app->model_transform);
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());

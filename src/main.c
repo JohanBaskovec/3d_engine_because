@@ -56,9 +56,14 @@ static void print_usage(const char* exe) {
            "  --blend-weight X  how much of B, 0 to 1 (default: sweeps back and forth)\n"
            "  --additive N      add animation N on top, as a change from its first frame\n"
            "  --additive-node S only on node S and those below it\n"
-           "  --fog AMOUNT      volumetric fog, about how many times light dims by e over\n"
+           , exe);
+    printf("  --fog AMOUNT      volumetric fog, about how many times light dims by e over\n"
            "                    the shadow distance (1: haze, 3: thick); F toggles it\n"
            "  --fog-anisotropy G  how much it scatters forwards, -1..1 (default 0.6)\n"
+           "  --fog-height H    height fog: it thins by e every H times the scene's height\n"
+           "                    above its ground (default 0: the same everywhere)\n"
+           "  --fog-noise A     patchy fog, 0 to 1 (default 0: even)\n"
+           "  --fog-wind S      how fast the patches drift (default 1; 0: still)\n"
            "  --no-probes       no light probes: indirect light from the environment map\n"
            "                    only (I toggles them)\n"
            "  --no-texture-compression  keep material textures RGBA8 instead of\n"
@@ -66,9 +71,8 @@ static void print_usage(const char* exe) {
            "  --no-texture-cache  compress textures every time instead of keeping them\n"
            "                    on disk for the next load\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
-           "                    run cycles; N reaches it after the blend)\n",
-           exe);
-    /* In two parts: C compilers need only take string literals up to 4095 characters. */
+           "                    run cycles; N reaches it after the blend)\n");
+    /* In parts: C compilers need only take string literals up to 4095 characters. */
     printf("  --level FILE      a level (a glTF model) for the models to stand in and walk\n"
            "                    through in play mode, colliding with its walls and floors\n"
            "  --character-height H  in a level, scale models to this height (default 1.2)\n"
@@ -143,6 +147,12 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.fog = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--fog-anisotropy") == 0 && i + 1 < argc) {
             opts.fog_anisotropy = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--fog-height") == 0 && i + 1 < argc) {
+            opts.fog_height = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--fog-noise") == 0 && i + 1 < argc) {
+            opts.fog_noise = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--fog-wind") == 0 && i + 1 < argc) {
+            opts.fog_wind = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--play") == 0) {
             opts.play = true;
         } else if (strcmp(argv[i], "--no-foot-ik") == 0) {

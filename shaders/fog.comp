@@ -4,10 +4,11 @@
 // Volumetric fog, step 1 (see fog.h): at half or quarter resolution, march
 // each pixel's ray through the air in front of its surface.
 //
-// The air is a uniform medium: per unit of distance, a fraction
-// sigma = scene.fog.x of the light passing through it is taken out of the
-// ray, and here all of it is scattered (none absorbed): the same amount of
-// light from the sun, the lights and the sky is scattered into the ray.
+// Per unit of distance, a fraction sigma of the light passing through the
+// air is taken out of the ray, and here all of it is scattered (none
+// absorbed): the same amount of light from the sun, the lights and the sky is
+// scattered into the ray. sigma is scene.fog.x, the same everywhere, unless
+// the fog is shaped (see fog_density): thinning with height, and patchy.
 // Marching from the camera, each step adds the light scattered towards the
 // camera in it, dimmed by the air between it and the camera (the
 // transmittance T so far), then dims T by the step's own air.
@@ -26,6 +27,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D fog_out;      // rgb: scattered light; a: transmittance
 layout(set = 1, binding = 2, r32f) uniform writeonly image2D distance_out;   // view distance (-z) of the texel's surface
+layout(set = 1, binding = 6) uniform sampler3D fog_noise; // 0..1, repeats every unit (see fog.c's create_noise)
 layout(push_constant) uniform Fog {
     int scale; // a texel covers scale x scale pixels of the render resolution (2 or 4)
 } pc;
@@ -38,6 +40,25 @@ float bayer4(ivec2 q) {
     int fine = (((x ^ y) & 1) << 1) | (y & 1);         // 2x2 pattern of the low bits
     int coarse = ((((x ^ y) >> 1) & 1) << 1) | (y >> 1); // and of the high bits
     return float(fine * 4 + coarse);
+}
+
+// The fog's density (sigma) at `p`.
+// - Height fog: real mist and haze sit low, settling in valleys and over
+//   water, and thin out with height roughly exponentially. Above
+//   fog_shape.x the density falls by e every 1 / fog_shape.y.
+// - Noise: some of it (fog_shape.z) is moved around in patches, from a
+//   repeating 3D noise texture fog_shape.w per world unit, sliding with the
+//   wind (fog_wind). The remapping keeps the average density the same: the
+//   noise's middle values stretched out to 0 and 2 make clear gaps and
+//   thicker billows rather than a faint mottling.
+// With both off it is sigma itself, as for an even fog.
+float fog_density(vec3 p) {
+    float sigma = scene.fog.x * exp(-max(p.y - scene.fog_shape.x, 0.0) * scene.fog_shape.y);
+    if (scene.fog_shape.z > 0.0) {
+        float n = textureLod(fog_noise, p * scene.fog_shape.w + scene.fog_wind.xyz, 0.0).r;
+        sigma *= mix(1.0, 2.0 * smoothstep(0.35, 0.65, n), scene.fog_shape.z);
+    }
+    return sigma;
 }
 
 void main() {
@@ -62,17 +83,11 @@ void main() {
     int steps = int(scene.fog.w);
     float step_length = march / float(steps);
 
-    float sigma = scene.fog.x;
     float g = scene.fog.y;
     // The sky's light, scattered evenly.
     vec3 sky = sky_in_scattering();
     vec3 sun = scene.sun_color.rgb * henyey_greenstein(dot(normalize(scene.sun_direction.xyz), dir), g);
 
-    // Each step's air lets exp(-sigma * length) through. Integrated exactly
-    // over the step (Hillaire, 2015), constant light L scattered by it adds
-    // L * (1 - that) to the ray: right however thick the step is.
-    float step_transmittance = exp(-sigma * step_length);
-    float step_scattering = 1.0 - step_transmittance;
     // A step that happens to land right next to a light would count it at
     // the 1 / d^2 of that point for the whole step: a huge, spotty value.
     // Steps can't tell distances shorter than about half their length, so
@@ -94,7 +109,12 @@ void main() {
         for (uint k = 0u; k < count; ++k) {
             light += light_in_scattering(light_buffer.clusters[first + k], p, dir, g, nearest);
         }
-        scattered += transmittance * step_scattering * light;
+        // Each step's air lets exp(-sigma * length) through. Integrated
+        // exactly over the step (Hillaire, 2015), constant light L scattered
+        // by it adds L * (1 - that) to the ray: right however thick the step
+        // is. sigma is taken at the step's point, as if constant over it.
+        float step_transmittance = exp(-fog_density(p) * step_length);
+        scattered += transmittance * (1.0 - step_transmittance) * light;
         transmittance *= step_transmittance;
     }
     imageStore(fog_out, q, vec4(scattered, transmittance));

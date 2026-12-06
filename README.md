@@ -84,7 +84,8 @@ Current state:
   light doesn't leak through walls (on medium and high; I or `--no-probes` to compare)
 - Volumetric fog: the air scatters light from the sun, the lights and the sky towards the
   camera, and the shadow maps leave the air behind objects dark, which draws light shafts
-  (`--fog`, or F, or a two-finger tap on a phone)
+  (`--fog`, or F, or a two-finger tap on a phone); it can settle near the ground (height fog)
+  and drift in patches (a 3D noise texture moved by the wind)
 - GPU particles: simulated, lit (by the sun and the lights through their shadow maps, and the
   sky or the light probes) and drawn without leaving the GPU, blended without sorting through
   OIT, fading softly into surfaces, and bouncing off what the depth buffer shows. Smoke and
@@ -204,6 +205,9 @@ ctest --test-dir build
 | `--no-texture-compression` | Keep a model's textures RGBA8 instead of block-compressing them as they load |
 | `--no-texture-cache` | Compress a model's textures on every load instead of keeping them on disk for the next |
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
+| `--fog-height H`  | Height fog: the fog thins by e every H times the scene's height above its ground (default 0: the same everywhere) |
+| `--fog-noise A`   | Patchy fog, 0 to 1: that much of it moves into drifting patches (default 0: even) |
+| `--fog-wind S`    | How fast the patches drift (default 1: their size in 20 s; 0 holds them still, for pixel checks) |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
 | `--target-fps N`  | Adaptive resolution: lower the render scale (down to half the preset's, or `--render-scale`'s) while the GPU takes longer than 1/N s per frame, and raise it again when there's room (off by default on desktop; 30 on Android) |
@@ -1329,9 +1333,29 @@ little too much fog on them, which is hard to see since fog changes slowly with 
 goes into the HDR target before auto exposure and bloom, so the bright haze is measured and
 glows like everything else.
 
+**Height and patches** (`fog_density` in `fog.comp`). Real mist sits low: it settles in valleys
+and over water, and thins out with height roughly exponentially. With `--fog-height H` the
+density above the scene's ground falls by e every H times the scene's height:
+`σ(p) = σ · e^(−max(y − ground, 0) / falloff)`. And fog is rarely even: `--fog-noise A` moves
+part of it into patches, read from a 32³ noise texture that repeats seamlessly (`fog.c`'s
+`create_noise`: value noise, random values on a lattice blended smoothly in between, three
+octaves of it, made once on the CPU), stretched over the fog's reach so a patch is a few metres
+across in Sponza. The noise's middle values are stretched out to 0 and 2
+(`mix(1, 2 · smoothstep(0.35, 0.65, n), A)`), which keeps the average the same but makes clear
+gaps and thick billows instead of a faint mottling: a ray through dozens of patches averages
+most of the variation away, so it has to be strong to show. The wind slides the texture along,
+mostly sideways and a little upwards, so the patches also change shape as they move through
+the noise's third dimension. The step's density is then taken at its point, as if constant over
+the step. With both off, `σ(p)` is σ itself and the picture is the same as before they existed.
+One trilinear read per step costs less than working the noise out in the shader, which a phone
+would feel at every step of every ray; on lavapipe the height and the noise each add about a
+fifth to the march.
+
 Try `--fog 1.5 --sun 0.2,0.2,-1` on the demo scene (looking towards a low sun), or on Sponza
 `--fog 1.5 --camera -9,1.6,-0.3,95,8 --sun 1,0.7,0.1`. On the LightsPunctualLamp test model,
 `--fog 0.1 --night` is plenty: its studio lights are very bright and right by the camera.
+Sponza with `--fog 3 --fog-height 0.15 --fog-noise 1` fills the floor with drifting mist under
+clear air.
 
 ## How particles work
 
@@ -2109,9 +2133,9 @@ vertex.
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed
   where the scene is rather than on a regular grid
-- Fog that varies: denser near the ground (height fog), or a 3D noise that drifts; and a
-  froxel grid (fog stored in cells of the view frustum), which transparent surfaces could read
-  too
+- A froxel grid for the fog (stored in cells of the view frustum), which transparent surfaces
+  could read too; local fog volumes (a box of mist in a doorway); steps spent where the fog is
+  (with height fog, most of a ray looking up is in clear air)
 - Reusing last frame's fog (temporal reprojection) to take fewer steps
 - Particles: flipbook textures (an animated puff or flame), emitters and effects described in
   data rather than code, sorting them on the GPU for the low preset (a bitonic sort), light

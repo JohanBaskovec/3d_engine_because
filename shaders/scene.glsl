@@ -21,6 +21,9 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 local_shadow;               // x: 1 / layer size
     vec4 oit;                        // x: 1 / how far the scene reaches from the camera (see mesh.glsl's write_oit)
     vec4 fog;                        // x: density (per unit of distance), y: anisotropy, z: march distance, w: steps (fog.comp)
+    vec4 fog_shape;                  // x: height where it starts thinning, y: 1 / falloff height (0 = even),
+                                     // z: noise amount (0 = none), w: 1 / noise texture size in world units
+    vec4 fog_wind;                   // xyz: how far the noise has drifted (noise texture units)
     // Light probes (see probes.h and mesh.glsl's probe_irradiance).
     vec4 probe_origin;               // xyz: the first probe's position; w: 1 = shade with the probes
     vec4 probe_cell;                 // xyz: spacing between probes

@@ -47,6 +47,8 @@ typedef struct Fog {
     GpuImage distance; /* R32F, 1/scale resolution: each texel's view distance, for the upsample */
     GpuImage result;   /* RGBA16F, full resolution */
     uint32_t scale;    /* the march's resolution: 1/2 or 1/4 of the render resolution */
+    GpuImage noise;    /* R8, 32^3, repeating: where the fog is thicker (see create_noise) */
+    VkSampler noise_sampler; /* trilinear, repeat */
 } Fog;
 
 void fog_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Fog* out);

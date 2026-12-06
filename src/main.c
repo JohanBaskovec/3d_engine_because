@@ -7,7 +7,7 @@
 #include "core/log.h"
 
 static void print_usage(const char* exe) {
-    printf("Usage: %s [options] [model.gltf | model.glb]...\n"
+    printf("Usage: %s [options] [model.gltf | model.glb | scene.scene]...\n"
            "  --validation      enable Vulkan validation layers (default in Debug builds)\n"
            "  --no-validation   disable them\n"
            "  --frames N        exit after N frames (useful for smoke tests)\n"

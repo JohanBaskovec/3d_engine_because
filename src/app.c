@@ -10,11 +10,9 @@
 #include "core/array.h"
 #include "core/file.h"
 #include "core/log.h"
-#include "render/flipbook.h"
 #include "render/gltf_loader.h"
 #include "render/texture_cache.h"
 #include "render/texture_compress.h"
-#include "stb/stb_image.h"
 
 AppOptions app_default_options(void) {
     return (AppOptions){
@@ -156,6 +154,12 @@ void app_show_message(App* app, const char* format, ...) {
 }
 
 /* "models/Fox.glb" -> "Fox.glb" */
+/* A scene file (see entity.h) rather than a model: by its extension. */
+static bool is_scene_file(const char* path) {
+    size_t n = strlen(path);
+    return n >= 6 && strcmp(path + n - 6, ".scene") == 0;
+}
+
 static const char* file_name(const char* path) {
     const char* slash = strrchr(path, '/');
     return slash ? slash + 1 : path;
@@ -553,92 +557,17 @@ static void load_level(App* app, const char* path) {
 
 /* ---- Effects (--effect): particle emitters from a text file ---- */
 
-/* Reads and parses the effect file into `out`; logs why if it can't. */
-static bool read_effect(const char* path, Effect* out) {
-    size_t size = 0;
-    char* bytes = file_read_all(path, &size);
-    if (!bytes) {
-        LOG_WARN("Could not read the effect %s", path);
-        return false;
-    }
-    /* effect_parse wants a string: copy with a terminating zero. */
-    char* text = malloc(size + 1);
-    if (!text) {
-        free(bytes);
-        return false;
-    }
-    memcpy(text, bytes, size);
-    text[size] = '\0';
-    free(bytes);
-    char error[256];
-    bool ok = effect_parse(text, out, error, sizeof(error));
-    free(text);
-    if (!ok) LOG_WARN("%s: %s", path, error);
-    return ok;
-}
-
-/* An emitter's flipbook: one the engine draws (smoke, fire), or a picture,
- * found next to the effect file unless its path is absolute. False (and the
- * particles stay soft discs) if the picture can't be read. */
-static bool make_effect_flipbook(App* app, const EffectEmitter* e, ParticleFlipbook* out) {
-    GpuContext* ctx = &app->renderer.ctx;
-    FlipbookKind kind = flipbook_kind_from_name(e->flipbook);
-    if (kind != FLIPBOOK_NONE) {
-        uint32_t w, h;
-        uint8_t* pixels = flipbook_make(kind, &w, &h);
-        if (!pixels) return false;
-        particle_flipbook_create(ctx, pixels, w, h, FLIPBOOK_COLUMNS, FLIPBOOK_ROWS, out);
-        free(pixels);
-        return true;
-    }
-    char path[1024];
-    const char* slash = strrchr(app->opts.effect_path, '/');
-    if (e->flipbook[0] == '/' || !slash) snprintf(path, sizeof(path), "%s", e->flipbook);
-    else snprintf(path, sizeof(path), "%.*s/%s", (int)(slash - app->opts.effect_path), app->opts.effect_path, e->flipbook);
-    size_t size = 0;
-    uint8_t* file = file_read_all(path, &size);
-    int w = 0, h = 0, channels = 0;
-    uint8_t* pixels = file ? stbi_load_from_memory(file, (int)size, &w, &h, &channels, STBI_rgb_alpha) : NULL;
-    free(file);
-    if (!pixels) {
-        LOG_WARN("Could not load the flipbook %s", path);
-        return false;
-    }
-    particle_flipbook_create(ctx, pixels, (uint32_t)w, (uint32_t)h, e->columns, e->rows, out);
-    stbi_image_free(pixels);
-    return true;
-}
-
 /* The effect's particle systems, placed at app->effect_origin. */
 static void create_effect_systems(App* app) {
-    for (uint32_t i = 0; i < app->effect.count; ++i) {
-        const EffectEmitter* e = &app->effect.emitters[i];
-        ParticleEmitter emitter = effect_place(e, app->effect_origin.x, app->effect_origin.y, app->effect_origin.z,
-                                               app->effect_scale);
-        if (e->flipbook[0]) {
-            /* Emitters with the same flipbook share one texture. */
-            for (uint32_t j = 0; j < i && !emitter.flipbook; ++j) {
-                if (strcmp(app->effect.emitters[j].flipbook, e->flipbook) == 0 &&
-                    app->effect_flipbooks[j].image.handle) {
-                    emitter.flipbook = &app->effect_flipbooks[j];
-                }
-            }
-            if (!emitter.flipbook && make_effect_flipbook(app, e, &app->effect_flipbooks[i])) {
-                emitter.flipbook = &app->effect_flipbooks[i];
-            }
-        }
-        renderer_create_particles(&app->renderer, &emitter, &app->effect_systems[i]);
-    }
-    app->effect_system_count = app->effect.count;
+    effect_instance_create(&app->renderer, &app->effect, app->opts.effect_path, app->effect_origin, app->effect_scale,
+                           &app->effect_instance);
+    app->effect_placed = true;
 }
 
 /* Only once the GPU is done with them. */
 static void destroy_effect_systems(App* app) {
-    for (uint32_t i = 0; i < app->effect_system_count; ++i) {
-        renderer_destroy_particles(&app->renderer, &app->effect_systems[i]);
-        particle_flipbook_destroy(&app->renderer.ctx, &app->effect_flipbooks[i]);
-    }
-    app->effect_system_count = 0;
+    if (app->effect_placed) effect_instance_destroy(&app->renderer, &app->effect_instance);
+    app->effect_placed = false;
 }
 
 /* Hot reload: once a second, looks whether the file changed, and if it reads
@@ -651,7 +580,7 @@ static void reload_effect(App* app, double now) {
     if (mtime == app->effect_mtime) return;
     app->effect_mtime = mtime;
     Effect effect;
-    if (!read_effect(app->opts.effect_path, &effect)) return;
+    if (!effect_read_file(app->opts.effect_path, &effect)) return;
     vkDeviceWaitIdle(app->renderer.ctx.device); /* frames in flight may still draw the old systems */
     destroy_effect_systems(app);
     app->effect = effect;
@@ -670,16 +599,18 @@ static void scene_load(App* app, uint32_t index, bool first) {
 
     app->current = 0;
     app->has_model = false;
+    app->has_scene = false;
     if (index > 0 && index <= app->path_count) {
         const char* path = app->paths[index - 1];
-        app->has_model = gltf_load(renderer, path, model);
-        if (app->has_model) app->current = index;
+        if (is_scene_file(path)) app->has_scene = world_load(renderer, path, &app->scene_world);
+        else app->has_model = gltf_load(renderer, path, model);
+        if (app->has_model || app->has_scene) app->current = index;
         else app_show_message(app, "Could not load %s: showing the demo scene", file_name(path));
     }
-    if (!app->has_model) {
-        memset(model, 0, sizeof(*model));
-        demo_scene_create(renderer, &app->demo);
-    }
+    /* What the rest is fitted to: a model or a scene file's entities. */
+    bool loaded = app->has_model || app->has_scene;
+    if (!app->has_model) memset(model, 0, sizeof(*model));
+    if (!loaded) demo_scene_create(renderer, &app->demo);
 
     app->posed = app->has_model && (model->skin_count > 0 || model->animation_count > 0 || model->weight_count > 0);
     int animation = first ? opts->animation : 0;
@@ -695,6 +626,10 @@ static void scene_load(App* app, uint32_t index, bool first) {
         model_pose_update(model, &app->pose, app->animation, app->anim_time);
         bounds_min = app->pose.bounds_min;
         bounds_max = app->pose.bounds_max;
+    }
+    if (app->has_scene) {
+        bounds_min = app->scene_world.bounds_min;
+        bounds_max = app->scene_world.bounds_max;
     }
     app->model_transform = mat4_identity();
     app->model_height = fmaxf(bounds_max.y - bounds_min.y, 1e-3f);
@@ -735,17 +670,17 @@ static void scene_load(App* app, uint32_t index, bool first) {
     float scene_radius = bounds_radius(scene_min, scene_max);
     /* Height fog settles on the scene's ground (the demo's floor, under
      * boxes about 3 m high). */
-    app->fog_ground = app->has_model ? scene_min.y : 0.0f;
-    app->fog_scene_height = app->has_model ? fmaxf(scene_max.y - scene_min.y, 1e-3f) : 3.0f;
+    app->fog_ground = loaded ? scene_min.y : 0.0f;
+    app->fog_scene_height = loaded ? fmaxf(scene_max.y - scene_min.y, 1e-3f) : 3.0f;
     /* The swarm of lights: over the model (or level), or the demo's floor. */
-    app->swarm_min = app->has_model ? scene_min : vec3(-12.0f, 0.0f, -12.0f);
-    app->swarm_max = app->has_model ? scene_max : vec3(12.0f, 3.0f, 12.0f);
+    app->swarm_min = loaded ? scene_min : vec3(-12.0f, 0.0f, -12.0f);
+    app->swarm_max = loaded ? scene_max : vec3(12.0f, 3.0f, 12.0f);
     /* Light probes fill the model's box (the demo scene is out in the open,
      * where the environment map is right). */
-    if (app->has_model) probes_set_volume(&renderer->probes, scene_min, scene_max);
+    if (loaded) probes_set_volume(&renderer->probes, scene_min, scene_max);
     else probes_clear_volume(&renderer->probes);
     /* Smoke sized to the model: the demo's is for a scene about 20 m across. */
-    app->has_smoke = app->has_model && opts->has_smoke;
+    app->has_smoke = loaded && opts->has_smoke;
     if (app->has_smoke) {
         ParticleEmitter smoke = demo_smoke_emitter(opts->smoke_position, radius / 10.0f);
         renderer_create_particles(renderer, &smoke, &app->smoke);
@@ -761,7 +696,7 @@ static void scene_load(App* app, uint32_t index, bool first) {
         if (opts->has_effect_at) {
             app->effect_origin = opts->effect_at;
             app->effect_scale = opts->effect_scale;
-        } else if (app->has_model) {
+        } else if (loaded) {
             Vec3 c = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
             app->effect_scale = in_level ? 1.0f : radius / 10.0f;
             app->effect_origin = vec3(bounds_max.x + 2.0f * app->effect_scale, bounds_min.y, c.z);
@@ -783,13 +718,23 @@ static void scene_load(App* app, uint32_t index, bool first) {
         frame_model(&app->camera, vec3_sub(feet, half), vec3_add(vec3_add(feet, half), vec3(0, app->model_height, 0)));
         app->camera.far_z = fmaxf(app->camera.far_z, 4.0f * scene_radius);
         keep_camera_in_view(app, vec3_add(feet, vec3(0.0f, 0.5f * app->model_height, 0.0f)));
-    } else if (app->has_model) {
+    } else if (loaded) {
         frame_model(&app->camera, bounds_min, bounds_max);
+    }
+    const SceneDesc* desc = &app->scene_world.desc;
+    if (app->has_scene && desc->has_camera) {
+        app->camera.position = vec3(desc->camera[0], desc->camera[1], desc->camera[2]);
+        app->camera.yaw = vm_radians(desc->camera[3]);
+        app->camera.pitch = vm_radians(desc->camera[4]);
     }
 
     /* Optional floor under the model, about ten times its size (a level
      * brings its own). */
-    app->has_floor = app->has_model && app->floor_created && !in_level;
+    if (app->has_scene && desc->floor && !app->floor_created) {
+        demo_create_floor(renderer, &app->floor);
+        app->floor_created = true;
+    }
+    app->has_floor = loaded && app->floor_created && !in_level && (opts->floor || (app->has_scene && desc->floor));
     app->floor_transform = mat4_identity();
     if (app->has_floor) {
         Vec3 center = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
@@ -826,10 +771,10 @@ static void scene_load(App* app, uint32_t index, bool first) {
         .exposure = opts->exposure,
         .auto_exposure = !opts->no_auto_exposure,
         /* Shadows reach about as far as the scene is big (the demo floor is 40 m). */
-        .shadow_distance = app->has_model ? 3.0f * scene_radius : 30.0f,
+        .shadow_distance = loaded ? 3.0f * scene_radius : 30.0f,
         /* Ambient occlusion looks for blockers within about a metre in
          * room-sized scenes (Sponza's radius is about 17 m). */
-        .ao_radius = app->has_model ? 0.06f * scene_radius : 1.0f,
+        .ao_radius = loaded ? 0.06f * scene_radius : 1.0f,
         .ao_power = opts->ao_power,
         .bloom_strength = opts->bloom,
     };
@@ -843,10 +788,13 @@ static void scene_load(App* app, uint32_t index, bool first) {
         lighting->sun_intensity = 0.0f;
     }
     if (app->has_model) take_model_sun(model, lighting);
-    if (opts->night) {
+    /* A scene file's sky, which the command line can still change. */
+    if (app->has_scene && desc->has_sun) lighting->sun_direction = desc->sun;
+    if (opts->night || (app->has_scene && desc->night)) {
         lighting->sun_intensity = 0.0f;
         lighting->environment_intensity = 0.05f * opts->env_intensity;
     }
+    if (app->has_scene && desc->sun_intensity >= 0.0f && !opts->night) lighting->sun_intensity = desc->sun_intensity;
     if (opts->has_sun) lighting->sun_direction = opts->sun_direction;
     if (opts->sun_intensity >= 0.0f) lighting->sun_intensity = opts->sun_intensity;
     /* The procedural sky's glow follows the sun. Baking it takes a moment,
@@ -866,11 +814,13 @@ static void scene_unload(App* app) {
     free(app->additive_mask);
     app->additive_mask = NULL;
     if (app->has_model) model_destroy(renderer, &app->model);
+    else if (app->has_scene) world_destroy(renderer, &app->scene_world);
     else demo_scene_destroy(renderer, &app->demo);
     if (app->has_smoke) renderer_destroy_particles(renderer, &app->smoke);
     app->has_smoke = false;
     destroy_effect_systems(app);
     app->has_model = false;
+    app->has_scene = false;
 }
 
 void app_show_model(App* app, uint32_t index) {
@@ -932,7 +882,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     if (opts->effect_path) {
         /* A file with a mistake isn't fatal: hot reload picks it up once fixed. */
         app->effect_mtime = file_modified_time(opts->effect_path);
-        app->has_effect = read_effect(opts->effect_path, &app->effect);
+        app->has_effect = effect_read_file(opts->effect_path, &app->effect);
         if (app->has_effect) LOG_INFO("Effect %s: %u emitters", opts->effect_path, app->effect.count);
     }
     scene_load(app, app->path_count > 0 && !opts->start_on_demo ? 1 : 0, true);
@@ -1246,6 +1196,7 @@ bool app_frame(App* app, const Controls* controls) {
     float t = (float)(now - app->start_time);
 
     reload_effect(app, now);
+    if (app->has_scene) world_reload_if_changed(renderer, &app->scene_world, now);
 
     /* A switch asked for last frame, which said so on screen. */
     if (app->pending_model) {
@@ -1305,6 +1256,7 @@ bool app_frame(App* app, const Controls* controls) {
     /* In play mode the controls move the character, and the camera follows;
      * otherwise they fly the camera (from wherever play mode left it). */
     if (app->has_level && app->has_model) animate_level(app, dt * app->opts.anim_speed);
+    if (app->has_scene) world_update(&app->scene_world, dt * app->opts.anim_speed);
     if (app->posed && is_play(app, app->animation)) play_update(app, controls, dt);
     else fly_camera_update(&app->camera, controls, dt);
     if (app->posed) {
@@ -1366,13 +1318,14 @@ bool app_frame(App* app, const Controls* controls) {
     if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, app->model_transform);
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
-    else if (!app->has_model) demo_scene_draw(renderer, &app->demo, t);
+    else if (!app->has_model && !app->has_scene) demo_scene_draw(renderer, &app->demo, t);
+    if (app->has_scene) world_draw(renderer, &app->scene_world);
     if (app->has_level && app->has_model) {
         if (app->level_animated) renderer_draw_model_posed(renderer, &app->level, &app->level_pose, mat4_identity());
         else renderer_draw_model(renderer, &app->level, mat4_identity());
     }
     if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
-    for (uint32_t i = 0; i < app->effect_system_count; ++i) renderer_draw_particles(renderer, &app->effect_systems[i]);
+    if (app->effect_placed) effect_instance_draw(renderer, &app->effect_instance);
     draw_swarm(app, t);
     renderer_end_frame(renderer);
 

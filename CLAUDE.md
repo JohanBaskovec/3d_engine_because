@@ -20,7 +20,8 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
-  texture cache, adaptive resolution, effect files, the built-in flipbooks). Add tests there for new CPU-side math.
+  texture cache, adaptive resolution, effect files, the built-in flipbooks, scene files and
+  entity transforms). Add tests there for new CPU-side math.
 
 ## Running without a display
 
@@ -119,9 +120,15 @@ works, slowly: the demo runs at about 8 fps.
 - **Frame flow**: `renderer_draw_model` and `renderer_draw_light` only queue. `renderer_end_frame`
   resolves the queue into `FrameDraw`s, which the shadow, prepass and lighting passes all share,
   then records every pass.
-- **Demo scene**: it is only created and drawn when no model is loaded. Everything that
-  depends on the model (camera, lighting, sky, floor) is set in `scene_load` (`app.c`), which
-  runs again on each switch; one-off setup goes in `app_init`.
+- **Demo scene**: it is only created and drawn when no model or scene file is loaded.
+  Everything that depends on the model (camera, lighting, sky, floor) is set in `scene_load`
+  (`app.c`), which runs again on each switch; one-off setup goes in `app_init`.
+- **Scene files** (`.scene`, `entity.c`, `world.c`): an entry in M's cycle like a model,
+  fitted by its entities' bounds (`loaded` in `scene_load`: a model or a scene); play mode and
+  levels stay single-model. Parsing and transforms are CPU-only and unit-tested. A `Model` in a
+  `World` never moves (TAA matches draws by its address): reload frees slots and reuses them.
+  Check scene changes with `scenes/courtyard.scene` (it needs `tools/fetch_sample_models.sh`)
+  under `--validation`, editing it while it runs and switching with M.
 - **Levels** (`--level`, `collision.c`): loaded once in `app_init`, drawn only with a loaded
   model (not the demo). In a level, `scene_load` scales the model (`Character.scale`, the gaits'
   speeds, `model_height`/`model_size`) and the lighting fits the level's bounds instead of the

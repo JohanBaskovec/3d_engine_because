@@ -17,6 +17,7 @@
 #include "render/texture_cache.h"
 #include "scene/character.h"
 #include "scene/effect.h"
+#include "scene/entity.h"
 
 static int failures = 0;
 
@@ -1598,6 +1599,155 @@ static void test_flipbooks(void) {
     }
 }
 
+static void check_vec3(const char* what, Vec3 got, Vec3 want) {
+    bool ok = fabsf(got.x - want.x) < 1e-4f && fabsf(got.y - want.y) < 1e-4f && fabsf(got.z - want.z) < 1e-4f;
+    if (!ok) printf("  %s: got (%f, %f, %f), want (%f, %f, %f)\n", what, got.x, got.y, got.z, want.x, want.y, want.z);
+    check(ok, what, 0, 0);
+}
+
+static Vec3 world_position(const Entity* e) {
+    return vec3(MAT4_AT(e->world, 0, 3), MAT4_AT(e->world, 1, 3), MAT4_AT(e->world, 2, 3));
+}
+
+/* Scene files: keys, defaults, parents, mistakes; and the transforms. */
+static void test_scenes(void) {
+    SceneDesc d;
+    char error[256];
+    const char* text = "[scene]\n"
+                       "camera = 0 1.6 6 0 -5\n"
+                       "sun = 0.4 1 0.6\n"
+                       "sun_intensity = 1.5\n"
+                       "floor = true\n"
+                       "\n"
+                       "[entity]   # a turntable\n"
+                       "name = table\n"
+                       "position = 1 0 0\n"
+                       "rotation = 90 0 0\n"
+                       "scale = 2\n"
+                       "spin = 45\n"
+                       "model = models/Table.glb\n"
+                       "[entity]\n"
+                       "name = lamp\n"
+                       "parent = table\n"
+                       "position = 0 0 -1\n"
+                       "light = spot\n"
+                       "color = 1 0.5 0.25\n"
+                       "intensity = 20\n"
+                       "cone = 10 40\n"
+                       "shadow = false\n"
+                       "effect = ../effects/campfire.effect\n"
+                       "[entity]\n"
+                       "scale = 1 2 3\n"
+                       "animation = Walk\n"
+                       "anim_speed = 0.5\n";
+    bool ok = scene_desc_parse(text, &d, error, sizeof(error));
+    check(ok, "scene: parses", ok, 1);
+    if (!ok) {
+        printf("  %s\n", error);
+        return;
+    }
+    check(d.count == 3, "scene: entities", (float)d.count, 3);
+    check(d.has_camera && d.camera[1] == 1.6f && d.camera[4] == -5.0f, "scene: camera", d.camera[1], 1.6f);
+    check(d.has_sun && d.sun.y == 1.0f, "scene: sun", d.sun.y, 1);
+    check_near("scene: sun intensity", d.sun_intensity, 1.5f);
+    check(d.floor && !d.night, "scene: floor", d.floor, 1);
+    const Entity* table = &d.entities[0];
+    const Entity* lamp = &d.entities[1];
+    const Entity* third = &d.entities[2];
+    check(strcmp(table->name, "table") == 0 && table->parent == -1, "scene: table", (float)table->parent, -1);
+    check_vec3("scene: uniform scale", table->scale, vec3(2.0f, 2.0f, 2.0f));
+    check(strcmp(table->model, "models/Table.glb") == 0, "scene: model path", 0, 0);
+    check_near("scene: spin", table->spin, 45.0f);
+    check(lamp->parent == 0, "scene: parent by name", (float)lamp->parent, 0);
+    check(lamp->has_light && lamp->light.type == LIGHT_SPOT, "scene: spot light", lamp->has_light, 1);
+    check_vec3("scene: light colour", lamp->light.color, vec3(1.0f, 0.5f, 0.25f));
+    check_near("scene: intensity", lamp->light.intensity, 20.0f);
+    check_near("scene: inner cone", lamp->light.inner_cone, vm_radians(10.0f));
+    check_near("scene: outer cone", lamp->light.outer_cone, vm_radians(40.0f));
+    check(lamp->light.no_shadow, "scene: no shadow", lamp->light.no_shadow, 1);
+    check(strcmp(lamp->effect, "../effects/campfire.effect") == 0, "scene: effect path", 0, 0);
+    check(!table->has_light && !third->model[0], "scene: no light or model unless said", 0, 0);
+    check_vec3("scene: x y z scale", third->scale, vec3(1.0f, 2.0f, 3.0f));
+    check(strcmp(third->animation, "Walk") == 0, "scene: animation", 0, 0);
+    check_near("scene: anim speed", third->anim_speed, 0.5f);
+    check(third->parent == -1, "scene: no parent", (float)third->parent, -1);
+    check_near("scene: default anim speed", table->anim_speed, 1.0f);
+    check(!lamp->light.no_shadow || !table->light.no_shadow, "scene: shadows by default", table->light.no_shadow, 0);
+
+    /* The table stands at (1, 0, 0) turned a quarter left, twice as big;
+     * the lamp a metre in front of it in its space: -Z turned a quarter
+     * about Y is -X, times 2: the world's origin minus... (1 - 2, 0, 0). */
+    entity_update_transforms(&d, 0.0f);
+    check_vec3("scene: table position", world_position(table), vec3(1.0f, 0.0f, 0.0f));
+    check_vec3("scene: child through its parent", world_position(lamp), vec3(-1.0f, 0.0f, 0.0f));
+    check_near("scene: child's scale", entity_world_scale(lamp), 2.0f);
+    Light l = entity_light(lamp);
+    check_vec3("scene: light at the entity", l.position, vec3(-1.0f, 0.0f, 0.0f));
+    check_vec3("scene: spot along -Z", l.direction, vec3(-1.0f, 0.0f, 0.0f));
+    /* Two seconds of 45 degrees a second: turned 180 degrees, carrying the lamp. */
+    entity_update_transforms(&d, 2.0f);
+    check_near("scene: spun", table->spun, 90.0f);
+    check_vec3("scene: spinning parent carries its child", world_position(lamp), vec3(1.0f, 0.0f, 2.0f));
+    check_vec3("scene: the child's light turns too", entity_light(lamp).direction, vec3(0.0f, 0.0f, 1.0f));
+    scene_desc_free(&d);
+
+    /* Yaw, then pitch: pitching up 90 degrees points -Z at the sky, whatever the yaw. */
+    ok = scene_desc_parse("[entity]\nrotation = 90 90 0\nlight = spot\n", &d, error, sizeof(error));
+    check(d.sun_intensity < 0.0f, "scene: the usual sun unless said", d.sun_intensity, -1);
+    entity_update_transforms(&d, 0.0f);
+    check(ok && d.entities[0].has_light, "scene: one spot", ok, 1);
+    check_vec3("scene: yaw then pitch", entity_light(&d.entities[0]).direction, vec3(0.0f, 1.0f, 0.0f));
+    /* Roll last: it turns about the entity's own -Z, which stays put. */
+    scene_desc_free(&d);
+    ok = scene_desc_parse("[entity]\nrotation = 0 0 90\nlight = spot\n", &d, error, sizeof(error));
+    entity_update_transforms(&d, 0.0f);
+    check_vec3("scene: roll keeps the axis", entity_light(&d.entities[0]).direction, vec3(0.0f, 0.0f, -1.0f));
+    Mat4 m = d.entities[0].world;
+    check_vec3("scene: roll turns X to Y", vec3(MAT4_AT(m, 0, 0), MAT4_AT(m, 1, 0), MAT4_AT(m, 2, 0)), vec3(0.0f, 1.0f, 0.0f));
+    scene_desc_free(&d);
+    /* Pitch, then roll inside it: X rolls to Y, which the pitch then lifts to Z. */
+    ok = scene_desc_parse("[entity]\nrotation = 0 90 90\n", &d, error, sizeof(error));
+    entity_update_transforms(&d, 0.0f);
+    m = d.entities[0].world;
+    check_vec3("scene: pitch then roll", vec3(MAT4_AT(m, 0, 0), MAT4_AT(m, 1, 0), MAT4_AT(m, 2, 0)), vec3(0.0f, 0.0f, 1.0f));
+    scene_desc_free(&d);
+
+    struct {
+        const char* text;
+        const char* error;
+    } bad[] = {
+        {"", "line 0: no [entity]"},
+        {"[scene]\nfloor = true\n", "line 2: no [entity]"},
+        {"name = a\n", "line 1: 'name' before any [scene] or [entity]"},
+        {"[entity]\n[room]\n", "line 2: unknown section [room]"},
+        {"[entity\n", "line 1: expected [section]"},
+        {"[entity]\ncolour = 1 1 1\n", "line 2: unknown key 'colour' in [entity]"},
+        {"[scene]\nfog = 1\n", "line 2: unknown key 'fog' in [scene]"},
+        {"[entity]\nparent = table\n", "line 2: no entity named 'table' before this one"},
+        {"[entity]\nparent = lamp\n[entity]\nname = lamp\n", "line 2: no entity named 'lamp' before this one"},
+        {"[entity]\nname = lamp\nparent = lamp\n", "line 3: no entity named 'lamp' before this one"},
+        {"[entity]\nname = a\n[entity]\nname = a\n", "line 4: a second entity named 'a'"},
+        {"[entity]\nscale = 1 2\n", "line 2: scale wants one number or x y z"},
+        {"[entity]\nposition = 1 2\n", "line 2: position wants x y z"},
+        {"[entity]\nlight = area\n", "line 2: light wants point or spot"},
+        {"[entity]\ncone = 40 10\n", "line 2: cone wants inner and outer angles, 0 <= inner <= outer < 90"},
+        {"[entity]\ncone = 10 90\n", "line 2: cone wants inner and outer angles, 0 <= inner <= outer < 90"},
+        {"[entity]\nshadow = yes\n", "line 2: shadow wants true or false"},
+        {"[scene]\ncamera = 0 1 2\n", "line 2: camera wants x y z yaw pitch"},
+        {"[scene]\nsun = 0 0 0\n", "line 2: sun wants a direction x y z"},
+        {"[scene]\nsun_intensity = -1\n", "line 2: sun_intensity wants a number, 0 or more"},
+        {"[entity]\nname =\n", "line 2: name too long or empty"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        bool parsed = scene_desc_parse(bad[i].text, &d, error, sizeof(error));
+        bool right = !parsed && strcmp(error, bad[i].error) == 0;
+        if (!right) printf("  scene error %zu: \"%s\", want \"%s\"\n", i, parsed ? "(parsed)" : error, bad[i].error);
+        check(right, "scene: error and line", (float)i, (float)i);
+        check(d.entities == NULL, "scene: nothing to free after an error", 0, 0);
+        if (parsed) scene_desc_free(&d);
+    }
+}
+
 int main(void) {
     test_adaptive_resolution();
     test_texture_cache();
@@ -1622,6 +1772,7 @@ int main(void) {
     test_light_clusters();
     test_effects();
     test_flipbooks();
+    test_scenes();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

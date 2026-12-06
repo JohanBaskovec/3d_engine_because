@@ -9,8 +9,9 @@
 #include "render/renderer.h"
 #include "scene/character.h"
 #include "scene/demo_scene.h"
-#include "scene/effect.h"
+#include "scene/effect_instance.h"
 #include "scene/fly_camera.h"
+#include "world.h"
 
 /*
  * The "game": what is shown and how it moves, shared by every platform. The
@@ -135,15 +136,16 @@ typedef struct App {
     DemoScene demo;
     Model model;
     bool has_model;
+    World scene_world; /* a scene file's entities (see world.h), instead of a model */
+    bool has_scene;
     ParticleSystem smoke; /* --smoke, in a loaded model */
     bool has_smoke;
     /* --effect: the file's emitters, and the systems made from them in the
-     * current scene, each with the flipbook it made (or shares an earlier one's). */
+     * current scene. */
     Effect effect;
-    bool has_effect; /* the file was read at least once */
-    ParticleSystem effect_systems[EFFECT_EMITTERS_MAX];
-    ParticleFlipbook effect_flipbooks[EFFECT_EMITTERS_MAX];
-    uint32_t effect_system_count;
+    bool has_effect;    /* the file was read at least once */
+    EffectInstance effect_instance;
+    bool effect_placed; /* effect_instance exists */
     Vec3 effect_origin;
     float effect_scale;
     int64_t effect_mtime; /* the file's, when it was read */

@@ -1,12 +1,12 @@
 #include "scene/effect.h"
 
-#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "core/array.h"
+#include "core/key_value.h"
 
 /* The keys whose values are numbers: where they go in ParticleEmitter, and
  * how many (life and size are two floats side by side, as are a Vec3's). */
@@ -40,51 +40,17 @@ static bool fail(char* error, size_t size, uint32_t line, const char* format, ..
     return false;
 }
 
-/* Reads up to `max` numbers from text; returns how many, or -1 if
- * something else is there. */
-static int read_numbers(const char* text, float* out, int max) {
-    int n = 0;
-    for (;;) {
-        while (*text == ' ' || *text == '\t') ++text;
-        if (*text == '\0') return n;
-        char* end;
-        float v = strtof(text, &end);
-        if (end == text || n == max) return -1;
-        out[n++] = v;
-        text = end;
-    }
-}
-
-static char* trim(char* s) {
-    while (isspace((unsigned char)*s)) ++s;
-    char* end = s + strlen(s);
-    while (end > s && isspace((unsigned char)end[-1])) --end;
-    *end = '\0';
-    return s;
-}
-
 bool effect_parse(const char* text, Effect* out, char* error, size_t error_size) {
     memset(out, 0, sizeof(*out));
     if (error_size) error[0] = '\0';
     EffectEmitter* current = NULL;
-    uint32_t line = 0;
-    const char* p = text;
-    while (*p) {
-        ++line;
-        const char* end = strchr(p, '\n');
-        size_t length = end ? (size_t)(end - p) : strlen(p);
-        char buffer[512];
-        if (length >= sizeof(buffer)) return fail(error, error_size, line, "too long");
-        memcpy(buffer, p, length);
-        buffer[length] = '\0';
-        p += length + (end ? 1 : 0);
-        char* hash = strchr(buffer, '#');
-        if (hash) *hash = '\0';
-        char* s = trim(buffer);
-        if (*s == '\0') continue;
-
-        if (*s == '[') {
-            if (strcmp(s, "[emitter]") != 0) return fail(error, error_size, line, "unknown section %s", s);
+    KeyValueReader r;
+    key_value_begin(&r, text);
+    for (KeyValueKind kind; (kind = key_value_next(&r)) != KEY_VALUE_END;) {
+        uint32_t line = r.line;
+        if (kind == KEY_VALUE_ERROR) return fail(error, error_size, line, "%s", r.error);
+        if (kind == KEY_VALUE_SECTION) {
+            if (strcmp(r.section, "emitter") != 0) return fail(error, error_size, line, "unknown section [%s]", r.section);
             if (out->count == EFFECT_EMITTERS_MAX) {
                 return fail(error, error_size, line, "more than %d emitters", EFFECT_EMITTERS_MAX);
             }
@@ -92,16 +58,13 @@ bool effect_parse(const char* text, Effect* out, char* error, size_t error_size)
             current->emitter = particle_emitter_default();
             continue;
         }
-        char* equals = strchr(s, '=');
-        if (!equals) return fail(error, error_size, line, "expected key = value");
-        *equals = '\0';
-        char* key = trim(s);
-        char* value = trim(equals + 1);
+        const char* key = r.key;
+        const char* value = r.value;
         if (!current) return fail(error, error_size, line, "'%s' before any [emitter]", key);
 
         if (strcmp(key, "count") == 0) {
             float v;
-            if (read_numbers(value, &v, 1) != 1 || v < 1.0f || v > (float)PARTICLE_COUNT_MAX) {
+            if (key_value_numbers(value, &v, 1) != 1 || v < 1.0f || v > (float)PARTICLE_COUNT_MAX) {
                 return fail(error, error_size, line, "count wants a number from 1 to %d", PARTICLE_COUNT_MAX);
             }
             current->emitter.count = (uint32_t)v;
@@ -128,12 +91,12 @@ bool effect_parse(const char* text, Effect* out, char* error, size_t error_size)
         }
         if (!k) return fail(error, error_size, line, "unknown key '%s'", key);
         float values[4];
-        if (read_numbers(value, values, 4) != (int)k->count) {
+        if (key_value_numbers(value, values, 4) != (int)k->count) {
             return fail(error, error_size, line, "'%s' wants %u number%s", key, k->count, k->count > 1 ? "s" : "");
         }
         memcpy((char*)&current->emitter + k->offset, values, sizeof(float) * k->count);
     }
-    if (out->count == 0) return fail(error, error_size, line, "no [emitter]");
+    if (out->count == 0) return fail(error, error_size, r.line, "no [emitter]");
     return true;
 }
 

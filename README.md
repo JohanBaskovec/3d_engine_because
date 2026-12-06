@@ -102,6 +102,9 @@ Current state:
   coloured lights (try `--night`), smoke, and sparks thrown off one of the lights
 - Switching models while running: M cycles through the demo scene and the models given on the
   command line, and a model file dropped on the window opens
+- Scene files: a `.scene` text file places entities (a model, a light, an effect, or nothing
+  but a transform) in a hierarchy, with spins and animations, reloaded when saved
+  (`scenes/courtyard.scene`)
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
   on screen and saved to a text file. It starts on the low preset with the stats overlay on.
   The APK carries a few sample models, and opens `.glb` files with the system's file picker.
@@ -152,6 +155,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ./build/engine assets/models/Sponza/Sponza.gltf --camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15
 ./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
 ./build/engine --floor assets/models/Fox.glb   # press N to switch between its animations
+./build/engine scenes/courtyard.scene          # a scene file: several models, lights and effects
 ```
 
 The environments come from Khronos'
@@ -418,11 +422,13 @@ adb logcat -s engine
 
 ```
 shaders/            GLSL, compiled to SPIR-V by CMake into build/shaders/ (by Gradle on Android)
-src/app.c           The "game", shared by every platform: demo scene or model, animation, a frame
+src/app.c           The "game", shared by every platform: demo scene, model or scene file, animation, a frame
+src/world.c         A scene file brought to life: its models, poses, lights and effects, hot reload
 src/main.c          Desktop entry point: command line and main loop
 android/app/src/main/java/.../EngineActivity.java
                     The Android activity: NativeActivity plus the file picker
-src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O (from the APK on Android)
+src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O (from the APK on Android),
+                    reading the key = value text files (effects, scenes)
 src/math/vmath.h    Header-only vectors, matrices and quaternions
 src/platform/
   window.h          What the engine needs from a platform: a surface, its size, time, Controls
@@ -438,6 +444,8 @@ src/scene/
   collision         Collision with a level: a grid of its triangles, raycasts, the character's body, moving bodies
   demo_scene        The built-in demo scene
   effect            Effect files: particle emitters as text, and placing them in a scene
+  effect_instance   An effect standing in a scene: its particle systems and flipbooks
+  entity            Scene files: entities, their parents and parts, and their transforms
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
@@ -514,6 +522,72 @@ it has the classic limit: it sorts whole primitives, so two that cross each othe
 concave transparent mesh seen through itself) can't be put in the right order. So by default
 blended primitives go through weighted blended order-independent transparency instead (see
 "How transparency works"); `--no-oit` and the low preset go back to sorting.
+
+## How scenes work
+
+A model file is one thing; a scene is many, each placed somewhere: a helmet on a pedestal that
+turns, a fox walking round it, three ducks, a campfire with the light it throws. A **scene
+file** (`entity.c`, `world.c`) lists them as **entities**: an entity is a transform (where it
+is, which way it's turned, how big it is) and whatever parts it has: a model, a light, an
+effect, or none at all. An entity with nothing is still useful: as a parent.
+
+```
+[scene]
+camera = 0 2.2 6.5 0 -14       # x y z yaw pitch, as --camera
+sun = 0.8 0.45 0.3
+sun_intensity = 1.2
+floor = true
+
+[entity]
+name = turntable               # nothing but a spin
+spin = 20                      # degrees a second about its up axis
+
+[entity]
+name = helmet
+parent = turntable             # placed in the turntable's space: it turns with it
+model = ../assets/models/DamagedHelmet.glb
+position = 0 1.3 0
+rotation = 0 0 0               # yaw, pitch, roll (degrees)
+scale = 0.4                    # or x y z
+animation = Walk               # a model's: the first by default, "none", a number or a name
+light = spot                   # or point: shines along the entity's -Z
+effect = ../effects/campfire.effect
+```
+
+Run one like a model (`engine scenes/courtyard.scene`): it takes its turn in M's cycle, the
+lighting, shadows, probes and camera fit around all of its models, and its `[scene]` settings
+come before the command line's, which can still change them. Paths are relative to the scene
+file.
+
+**The hierarchy**: each entity's matrix in its parent's space is translate × yaw × pitch × roll ×
+scale (read right to left: scaled first, then turned, then moved), and its world matrix is its
+parent's world matrix times that. A parent must come before its children in the file, so one
+pass in file order works every world matrix out, parents always first; the parser refuses a
+parent it hasn't seen yet, which also rules out loops. Everything about a parent passes down:
+a spinning arm carries a fox round a circle, and a squashed pedestal would squash what stands
+on it, which is why the helmet's parent is the turntable, not the pedestal. Spin adds to yaw,
+kept within a turn so the angle never grows large enough to lose precision.
+
+**Parts**: a light is placed where its entity is, a spot pointing along its entity's −Z (the
+way glTF's lights and cameras look), so turning the entity aims it; an effect is born at its
+entity's position, scaled by its entity's size, and follows it (the emitter moves; particles
+already in the air carry on). A model is loaded once however many entities show it: the three
+ducks are one `Model` drawn three times, each with its own matrix. An animated model gets a
+pose per entity, so two foxes can walk out of step: the renderer skins each queued draw on its
+own.
+
+**Hot reload**: once a second the scene file's and its effect files' modification times are
+checked. When one changed and the file still reads, the engine waits for the GPU, keeps the
+models the new version still uses, loads the new ones, drops the rest, and makes the poses and
+effects again; entities that kept their name keep their spin and animation time, so the scene
+doesn't jump back to its start. The camera stays where it is. A file with a mistake keeps the
+old scene and logs the line (`line 14: no entity named 'tabel' before this one`). A dropped
+model's slot stays empty until the next new model takes it: a `Model` never moves, as the
+renderer recognises last frame's draws (for TAA's motion vectors) by its address.
+
+What it isn't, yet: an entity-component system in the data-oriented sense (components in
+arrays of their own, systems running over them), and there is no scripting, no physics bodies,
+and play mode's character isn't an entity: play mode is for a single model.
 
 ## How compressed textures work
 
@@ -2339,6 +2413,10 @@ vertex.
   model's nodes (a torch in a hand), curves over a particle's life instead of start and end
   values, motion vectors for flipbook frames (smoother with fewer frames), particles casting shadows (into the shadow maps, as soft shadows), and
   collisions with what's off screen (a height map or a distance field of the scene)
+- Scenes: the character as an entity (play mode in a scene, with a level as another), entities
+  that move along paths or bob, a light's flicker, glTF's own scene graph opened as entities,
+  components kept in arrays by type and updated by systems (cache-friendly, and the shape most
+  engines settle on), and an in-engine editor that moves entities and saves the file
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
 - Transparent and transmissive surfaces that cast tinted shadows
@@ -2361,7 +2439,6 @@ vertex.
 - Clustered lighting: tighter lists (test each cluster's box against the sphere, not just the
   projected rectangle), building them in a compute shader, and clustering the light probes and
   decals too
-- A scene/entity system
 - SSR: several rays per pixel for rough surfaces, spread over the GGX lobe and averaged over
   frames with TAA (instead of one blurred hit), at half resolution; and normal maps' detail in
   the ray's direction

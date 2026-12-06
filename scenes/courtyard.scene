@@ -1,0 +1,100 @@
+# A little courtyard: what a scene file can do. Run it with
+#   engine scenes/courtyard.scene
+# (the models come from tools/fetch_sample_models.sh). Edit and save it while
+# the engine runs: it's reloaded, keeping the models already loaded.
+# Paths are relative to this file; units are metres and degrees.
+
+[scene]
+camera = 0 2.2 6.5 0 -14       # x y z yaw pitch
+sun = 0.8 0.45 0.3             # low: late afternoon...
+sun_intensity = 1.2           # ...and dimmer, so the scene's own lights show
+floor = true
+
+# A turntable: an entity with nothing but a spin. What's under it turns with it.
+[entity]
+name = turntable
+spin = 20                     # degrees a second
+
+[entity]
+name = pedestal
+parent = turntable
+model = ../assets/models/BoxTextured.glb
+position = 0 0.4 0
+scale = 1 0.8 1
+
+# The helmet's parent is the turntable, not the pedestal: the pedestal's
+# squashed scale would squash the helmet too.
+[entity]
+name = helmet
+parent = turntable
+model = ../assets/models/DamagedHelmet.glb
+position = 0 1.3 0
+scale = 0.4
+
+# A fox walking round in a circle: it stands 3 m out on an arm that turns.
+[entity]
+name = path
+spin = 25
+
+[entity]
+name = fox
+parent = path
+model = ../assets/models/Fox.glb
+position = 3 0 0
+rotation = 180 0 0            # facing the way the arm carries it
+scale = 0.012
+animation = Walk
+
+# Three ducks share one model: it's loaded once.
+[entity]
+name = duck1
+model = ../assets/models/Duck.glb
+position = -3.2 0 1.2
+rotation = 40 0 0
+scale = 0.35
+
+[entity]
+name = duck2
+model = ../assets/models/Duck.glb
+position = -2.6 0 1.8
+rotation = 60 0 0
+scale = 0.3
+
+[entity]
+name = duck3
+model = ../assets/models/Duck.glb
+position = -2.1 0 2.3
+rotation = 80 0 0
+scale = 0.25
+
+# A campfire, with the warm light it throws.
+[entity]
+name = campfire
+position = -2.5 0 -2
+effect = ../effects/campfire.effect
+
+[entity]
+name = firelight
+parent = campfire
+position = 0 0.5 0
+light = point
+color = 1 0.55 0.25
+intensity = 4
+
+# A chair, by the fire.
+[entity]
+name = chair
+model = ../assets/models/SheenChair.glb
+position = -1.4 0 -2.6
+rotation = -60 0 0
+scale = 1.3
+
+# A spot light above the turntable, pitched down at it.
+[entity]
+name = spot
+position = 0 4.5 3
+rotation = 0 -55 0            # -Z, the way it shines, pitched 55 degrees down
+light = spot
+color = 0.6 0.8 1
+intensity = 60
+cone = 12 20

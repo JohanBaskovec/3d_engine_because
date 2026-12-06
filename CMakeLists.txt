@@ -74,6 +74,7 @@ set(ENGINE_SOURCES
     src/app.c
     src/core/log.c
     src/core/file.c
+    src/core/key_value.c
     src/platform/window_common.c
     src/scene/demo_scene.c
     src/scene/fly_camera.c
@@ -104,6 +105,9 @@ set(ENGINE_SOURCES
     src/render/particles.c
     src/render/flipbook.c
     src/scene/effect.c
+    src/scene/effect_instance.c
+    src/scene/entity.c
+    src/world.c
     src/render/taa.c
     src/render/postfx.c
     src/render/overlay.c
@@ -151,7 +155,7 @@ if(NOT ANDROID)
 enable_testing()
 add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c
     src/render/light_clusters.c src/render/texture_cache.c src/render/adaptive_resolution.c src/render/flipbook.c
-    src/scene/effect.c src/core/log.c)
+    src/scene/effect.c src/scene/entity.c src/core/key_value.c src/core/log.c)
 target_include_directories(animation_test PRIVATE src)
 # Headers only (model.h pulls in Vulkan types); nothing is called.
 target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)

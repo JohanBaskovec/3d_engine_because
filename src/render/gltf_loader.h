@@ -26,8 +26,8 @@ struct Renderer;
  * also animatable, are loaded too.
  *
  * Not yet: texture coordinate and colour morph targets, cameras, a second UV
- * set or joint set, other material extensions (specular, iridescence,
- * anisotropy), and compressed geometry/textures (Draco, meshopt, KTX2/Basis).
+ * set or joint set, other material extensions (specular, dispersion,
+ * diffuse transmission), and compressed geometry/textures (Draco, meshopt, KTX2/Basis).
  *
  * Returns false (and logs why) if the file cannot be loaded.
  */

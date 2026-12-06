@@ -3,6 +3,8 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include "platform/window_android.h"
 
+#include "platform/gyro.h"
+
 #include <android/input.h>
 #include <android/native_window.h>
 #include <math.h>
@@ -20,8 +22,10 @@
  *   quick tap   right half: next animation (after the model's own, a blend
  *               of its walk and run, then play mode: the stick walks the
  *               model around); left half: next quality preset
- *   hold still  right half: next model; left half: open a file (the system's
- *               file picker), once the finger lifts
+ *   hold still  right half: the model menu (tap a row to choose, outside it
+ *               or the back button to close); left half: open a file (the
+ *               system's file picker), once the finger lifts
+ *   turning the phone  turns the camera, once gyroscope look is on (in the menu)
  *
  * The camera flies where it looks, so look up and push forward to climb.
  */
@@ -37,7 +41,8 @@ static ANativeWindow* native_of(const Window* window) { return (ANativeWindow*)w
 
 void window_android_set_native(Window* window, ANativeWindow* native) {
     window->native = native;
-    window->input = (PlatformInput){0}; /* fingers down before the switch don't count */
+    bool menu_open = window->input.menu_open;
+    window->input = (PlatformInput){.menu_open = menu_open}; /* fingers down before the switch don't count */
     window->resized = true;
 }
 
@@ -120,7 +125,12 @@ static void touch_up(Window* window, int32_t id) {
     if (in->move_stick.active && in->move_stick.id == id) {
         TouchPointer* p = &in->move_stick;
         double held_for = window_time() - p->down_time;
-        if (!p->moved && held_for < TAP_SECONDS) in->tapped_left = true;
+        if (!p->moved && held_for < TAP_SECONDS) {
+            in->tapped_left = true;
+            in->tapped_anywhere = true;
+            in->tap_x = p->x;
+            in->tap_y = p->y;
+        }
         if (!p->moved && held_for >= HOLD_SECONDS) in->held_left = true;
         p->active = false;
     }
@@ -132,7 +142,12 @@ static void touch_up(Window* window, int32_t id) {
     if (in->look_drag.active && in->look_drag.id == id) {
         TouchPointer* p = &in->look_drag;
         double held_for = window_time() - p->down_time;
-        if (!p->moved && held_for < TAP_SECONDS) in->tapped = true;
+        if (!p->moved && held_for < TAP_SECONDS) {
+            in->tapped = true;
+            in->tapped_anywhere = true;
+            in->tap_x = p->x;
+            in->tap_y = p->y;
+        }
         if (!p->moved && held_for >= HOLD_SECONDS) in->held = true;
         float width, height;
         screen_size(window, &width, &height);
@@ -143,6 +158,15 @@ static void touch_up(Window* window, int32_t id) {
 }
 
 bool window_android_handle_input(Window* window, const AInputEvent* event) {
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+        /* The back button closes the menu while it's open; otherwise it's
+         * left to Android, which closes the app. (From Android 13 on, back
+         * comes through EngineActivity's callback instead: see
+         * window_android_back.) */
+        if (AKeyEvent_getKeyCode(event) != AKEYCODE_BACK || !window->input.menu_open) return false;
+        if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP) window->input.back = true;
+        return true;
+    }
     if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return false;
     int32_t action = AMotionEvent_getAction(event);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
@@ -203,7 +227,13 @@ void window_read_controls(Window* window, Controls* out) {
     out->look_pitch = -in->look_dy * radians_per_pixel;
     out->next_animation = in->tapped;
     out->next_quality = in->tapped_left;
-    out->next_model = in->held;
+    out->toggle_menu = in->held;
+    out->tapped = in->tapped_anywhere;
+    out->tap_x = in->tap_x;
+    out->tap_y = in->tap_y;
+    out->back = in->back;
+    out->look_yaw += in->gyro_yaw;
+    out->look_pitch += in->gyro_pitch;
     out->toggle_fog = in->tapped_two;
     out->jump = in->flicked_up;
     if (window->opened_path[0]) {
@@ -219,6 +249,18 @@ void window_read_controls(Window* window, Controls* out) {
     in->held = false;
     in->tapped_two = false;
     in->flicked_up = false;
+    in->tapped_anywhere = false;
+    in->back = false;
+    in->gyro_yaw = 0.0f;
+    in->gyro_pitch = 0.0f;
+}
+
+void window_android_back(Window* window) {
+    if (window->input.menu_open) window->input.back = true;
+}
+
+void window_android_add_gyro(Window* window, int rotation, float gx, float gy, float dt) {
+    gyro_to_look(rotation, gx, gy, dt, &window->input.gyro_yaw, &window->input.gyro_pitch);
 }
 
 bool window_android_take_picker_request(Window* window) {

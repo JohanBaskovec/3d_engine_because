@@ -986,6 +986,91 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     renderer_set_overlay_text(renderer, text);
 }
 
+/* ---- The model menu ---- */
+
+/* The rows after the models. */
+enum { MENU_ROW_OPEN, MENU_ROW_GYRO, MENU_ROW_CLOSE };
+
+/* Fills the menu: the demo scene and the models (the one shown lit), then
+ * what the platform can do, then a way out. */
+static void build_menu(App* app) {
+    Menu* m = &app->menu;
+    uint32_t first = m->first;
+    menu_clear(m);
+    menu_add(m, "Demo scene");
+    for (uint32_t i = 0; i < app->path_count && m->count < MENU_ITEMS_MAX - 3; ++i) menu_add(m, file_name(app->paths[i]));
+    if (app->opts.can_open_files) menu_add(m, "Open a file...");
+    if (app->opts.has_gyroscope) menu_add(m, app->gyro_look ? "Gyroscope look: on" : "Gyroscope look: off");
+    menu_add(m, "Close");
+    m->highlight = (int32_t)app->current;
+    m->first = first;
+}
+
+/* Which kind of row an item is. */
+static int menu_row(const App* app, int32_t item, uint32_t* model) {
+    uint32_t models = app->menu.count - 1 - (app->opts.can_open_files ? 1 : 0) - (app->opts.has_gyroscope ? 1 : 0);
+    if ((uint32_t)item < models) {
+        *model = (uint32_t)item;
+        return -1;
+    }
+    uint32_t extra = (uint32_t)item - models;
+    if (app->opts.can_open_files && extra-- == 0) return MENU_ROW_OPEN;
+    if (app->opts.has_gyroscope && extra-- == 0) return MENU_ROW_GYRO;
+    return MENU_ROW_CLOSE;
+}
+
+static void choose_menu_item(App* app, int32_t item) {
+    uint32_t model = 0;
+    switch (menu_row(app, item, &model)) {
+        case MENU_ROW_OPEN:
+            app->wants_file_picker = true;
+            app->menu.open = false;
+            break;
+        case MENU_ROW_GYRO:
+            app->gyro_look = !app->gyro_look;
+            LOG_INFO("Gyroscope look: %s", app->gyro_look ? "on" : "off");
+            build_menu(app); /* stays open, showing the new state */
+            app->menu.highlight = item;
+            break;
+        case MENU_ROW_CLOSE: app->menu.open = false; break;
+        default:
+            /* Loaded next frame, after the overlay says so (as M does). */
+            if (model != app->current) app->pending_model = model + 1;
+            app->menu.open = false;
+            break;
+    }
+}
+
+/* Opens, closes and drives the menu. True while it takes the controls (the
+ * frame it closes included, so the tap that closed it does nothing else). */
+static bool update_menu(App* app, const Controls* controls) {
+    Menu* m = &app->menu;
+    bool was_open = m->open;
+    if (controls->toggle_menu) {
+        m->open = !m->open;
+        if (m->open) {
+            m->first = 0;
+            build_menu(app);
+        }
+    }
+    if (!m->open) return was_open;
+    uint32_t w, h;
+    window_framebuffer_size(app->renderer.window, &w, &h);
+    MenuLayout layout = menu_layout(m, (float)w, (float)h);
+    if (controls->toggle_menu) menu_show_highlight(m, &layout);
+    if (controls->back || controls->quit) m->open = false;
+    if (controls->menu_up) menu_move(m, &layout, -1);
+    if (controls->menu_down) menu_move(m, &layout, 1);
+    if (controls->menu_choose && m->highlight >= 0) choose_menu_item(app, m->highlight);
+    if (controls->tapped && m->open) {
+        int32_t hit = menu_hit(m, &layout, controls->tap_x, controls->tap_y);
+        if (hit == MENU_OUTSIDE) m->open = false;
+        else if (hit == MENU_MORE) menu_next_page(m, &layout);
+        else choose_menu_item(app, hit);
+    }
+    return true;
+}
+
 /* The camera in play mode: it orbits a point above the character's
  * position, at follow_distance. */
 #define FOLLOW_LOOK_HEIGHT 0.7f            /* times the model's height */
@@ -1204,6 +1289,18 @@ bool app_frame(App* app, const Controls* controls) {
         app->pending_model = 0;
         app_show_model(app, index);
         now = app->last_time;
+    }
+    /* While the menu is open, it takes the taps and keys, and nothing moves.
+     * A model it chose loads next frame, after the overlay says so. */
+    uint32_t pending = app->pending_model;
+    Controls quiet;
+    if (update_menu(app, controls)) {
+        quiet = (Controls){.open_path = controls->open_path};
+        controls = &quiet;
+    }
+    renderer_set_overlay_menu(renderer, &app->menu);
+    if (app->pending_model != pending && app->opts.stats) {
+        update_overlay(app, app->overlay_fps, app->overlay_has_gpu_ms ? app->overlay_gpu_ms : NULL);
     }
     uint32_t requested = 0;
     if (controls->open_path) {

@@ -20,8 +20,8 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
-  texture cache, adaptive resolution, effect files, the built-in flipbooks, scene files and
-  entity transforms). Add tests there for new CPU-side math.
+  texture cache, adaptive resolution, effect files, the built-in flipbooks, scene files,
+  entity transforms, the menu's layout and the gyroscope's axes). Add tests there for new CPU-side math.
 
 ## Running without a display
 
@@ -249,6 +249,10 @@ works, slowly: the demo runs at about 8 fps.
   band of its step count instead of the result (Sponza's view: mostly under 32).
 - **Overlay**: `postfx_record` leaves the final render pass open; the renderer draws the overlay
   and ends it. Anything else drawn over the picture goes there too.
+- **Menu** (`menu.c`, `update_menu` in `app.c`): drawn by the overlay; while it's open the app
+  hands the frame a quiet `Controls` (only `open_path` kept), so nothing behind it reacts. Esc
+  and back close it before they quit (`main.c`, `window_android.c`). Check it on desktop with
+  Tab, the arrows, Enter and clicks under `--validation`, at a small window size too.
 - **Exposure calibration**: the auto exposure key is calibrated on the demo scene, which should
   read about 0 EV in the title (Sponza: about +5 with light probes, +1.5 with `--no-probes`).
   Recheck after changing how bright things are.
@@ -258,10 +262,14 @@ works, slowly: the demo runs at about 8 fps.
 - **Platforms**: `app.c` (scene, animation, a frame) is shared. Platform code sits behind
   `platform/window.h`: `window_glfw.c` on desktop, `window_android.c` and `android_main.c` on
   Android. New input goes into `Controls`, not straight into GLFW calls from the app.
-- **Java (Android)**: `EngineActivity.java` only does what native code can't (the file
-  picker). Native code calls it through JNI; it calls back into `nativeFileOpened`, which is
-  registered with `RegisterNatives` and runs on Android's UI thread, so it only stores the path
-  under a mutex. Keep the Java side that small.
+- **Java (Android)**: `EngineActivity.java` only does what native code can't: the file
+  picker, files opened with the engine (intents), the back gesture while the menu is open
+  (`OnBackInvokedCallback`, Android 13+) and the display's rotation. Native code calls it
+  through JNI (`call_activity`); it calls back into `nativeFileOpened` and `nativeBack`, which
+  are registered with `RegisterNatives` and run on Java's threads, so they only set state under
+  a mutex and wake the looper. A file that starts the app waits in Java until `nativeReady`.
+  Keep the Java side that small. Gyroscope look uses the NDK's sensor API on the looper
+  (`LOOPER_ID_USER`), only while it's on and the app is on screen.
 - **Surface loss (Android)**: the surface and swapchain can disappear at any time
   (`renderer_release_surface`), and `renderer_begin_frame` returns false until one comes back.
   Everything else must survive that.
@@ -272,7 +280,7 @@ works, slowly: the demo runs at about 8 fps.
   (never commit it), and compare the image turned upright with an unrotated render.
 - **Android can't be run here**: there's no device or emulator. Check it builds with zero
   warnings and lint is clean, and ask the user to try changes that touch the lifecycle, touch
-  input or rotation on their phone. Without a computer, the user gets errors from the error
+  input, intents, back, sensors or rotation on their phone. Without a computer, the user gets errors from the error
   screen or `Download/engine-log.txt`; crash offsets resolve with `llvm-addr2line` on the
   `libengine-symbols` artifact of the same CI run. `error_screen.c` and `crash_report.c` are
   plain C/POSIX: test changes to them on desktop with a small harness.

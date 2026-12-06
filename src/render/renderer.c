@@ -113,6 +113,7 @@ const char* renderer_gpu_timer_name(GpuTimer timer) {
 }
 
 void renderer_set_overlay_text(Renderer* r, const char* text) { overlay_set_text(&r->overlay, text); }
+void renderer_set_overlay_menu(Renderer* r, const Menu* menu) { overlay_set_menu(&r->overlay, menu); }
 
 /* postfx_record's steps, timed as they're recorded. */
 static void postfx_step_done(void* user, PostFxStep step) {

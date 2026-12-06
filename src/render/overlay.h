@@ -3,6 +3,7 @@
 
 #include "math/vmath.h"
 #include "render/gpu_resources.h"
+#include "render/menu.h"
 #include "render/pipeline.h"
 
 /*
@@ -22,6 +23,7 @@ typedef struct Overlay {
     Pipeline pipeline;
     GpuBuffer vertices[OVERLAY_FRAMES]; /* persistently mapped */
     char text[OVERLAY_TEXT_MAX];        /* "" = nothing drawn */
+    Menu menu;                          /* drawn over everything while open */
 } Overlay;
 
 void overlay_create(GpuContext* ctx, Overlay* overlay);
@@ -32,8 +34,11 @@ void overlay_create_pipeline(GpuContext* ctx, Overlay* overlay, VkRenderPass pas
 void overlay_destroy_pipeline(GpuContext* ctx, Overlay* overlay);
 
 void overlay_set_text(Overlay* overlay, const char* text);
+/* The menu to draw (copied), or NULL for none. */
+void overlay_set_menu(Overlay* overlay, const Menu* menu);
 
-/* Draws the text at the top left of the screen, as the user sees it, inside
+/* Draws the text at the top left of the screen, as the user sees it, and the
+ * menu in the middle (laid out by menu_layout), inside
  * a render pass that's already begun on a swapchain image of `extent`.
  * `rotation` is the cos and sin of the pre-rotation drawn into the image
  * (see swapchain.h): the text is turned with the rest of the picture. */

@@ -1,5 +1,6 @@
 #include "render/overlay.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,7 +12,10 @@
 #define FONT_VERTEX_SIZE (3 * sizeof(float) + 4)
 #define FONT_QUAD_SIZE (4 * FONT_VERTEX_SIZE)
 #define FONT_SCRATCH_SIZE (OVERLAY_TEXT_MAX * 300)
-#define MAX_QUADS (FONT_SCRATCH_SIZE / FONT_QUAD_SIZE + 1) /* the text, plus the background */
+/* The text and its background, then the menu: its panel, its lit row, and
+ * a page of items (each at most MENU_ITEM_LENGTH characters, so a page is
+ * far less than a scratch buffer's worth). */
+#define MAX_QUADS (2 * (FONT_SCRATCH_SIZE / FONT_QUAD_SIZE) + 2)
 
 /* What we draw: two triangles per quad, as there are no quads in Vulkan. */
 typedef struct OverlayVertex {
@@ -77,6 +81,11 @@ void overlay_set_text(Overlay* overlay, const char* text) {
     overlay->text[n] = '\0';
 }
 
+void overlay_set_menu(Overlay* overlay, const Menu* menu) {
+    if (menu && menu->open) overlay->menu = *menu;
+    else overlay->menu.open = false;
+}
+
 /* Appends the two triangles of an axis-aligned rectangle. */
 static OverlayVertex* push_rect(OverlayVertex* v, float x0, float y0, float x1, float y1, const uint8_t rgba[4]) {
     const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
@@ -88,42 +97,68 @@ static OverlayVertex* push_rect(OverlayVertex* v, float x0, float y0, float x1, 
     return v + 6;
 }
 
-void overlay_record(Overlay* overlay, VkCommandBuffer cmd, uint32_t frame, VkExtent2D extent, Vec2 rotation) {
-    if (!overlay->text[0]) return;
+/* Appends `text`'s strokes with their top left at (x, y), `scale` pixels per
+ * font unit, without going past `end`. */
+static OverlayVertex* push_text(OverlayVertex* v, const OverlayVertex* end, const char* text, float x, float y,
+                                float scale, const uint8_t rgba[4]) {
+    int quads = stb_easy_font_print(0.0f, 0.0f, (char*)text, NULL, g_scratch, FONT_SCRATCH_SIZE);
+    for (int q = 0; q < quads && v + 6 <= end; ++q) {
+        /* Each of stb's quads is a rectangle: its first and third corners
+         * are opposite. */
+        float a[2], c[2];
+        memcpy(a, g_scratch + (size_t)q * FONT_QUAD_SIZE, sizeof(a));
+        memcpy(c, g_scratch + (size_t)q * FONT_QUAD_SIZE + 2 * FONT_VERTEX_SIZE, sizeof(c));
+        v = push_rect(v, x + a[0] * scale, y + a[1] * scale, x + c[0] * scale, y + c[1] * scale, rgba);
+    }
+    return v;
+}
 
+void overlay_record(Overlay* overlay, VkCommandBuffer cmd, uint32_t frame, VkExtent2D extent, Vec2 rotation) {
+    const Menu* menu = &overlay->menu;
+    if (!overlay->text[0] && !menu->open) return;
     /* Lay the text out on the screen as the user holds it: turned a quarter,
      * the image's width is the screen's height. */
     bool quarter = rotation.y != 0.0f;
     float width = (float)(quarter ? extent.height : extent.width);
     float height = (float)(quarter ? extent.width : extent.height);
     float short_side = width < height ? width : height;
-    /* About 30 lines fit on the short side, whatever the screen's density;
-     * whole pixels per font unit keep the strokes crisp. */
-    float scale = (float)(int)(short_side / 360.0f);
-    if (scale < 1.0f) scale = 1.0f;
-    /* Away from the rounded corners of phone screens. */
-    float margin = short_side * 0.04f;
-    float pad = 3.0f * scale;
-
-    int quads = stb_easy_font_print(0.0f, 0.0f, overlay->text, NULL, g_scratch, FONT_SCRATCH_SIZE);
-    float text_w = (float)stb_easy_font_width(overlay->text) * scale;
-    float text_h = (float)stb_easy_font_height(overlay->text) * scale;
-
     OverlayVertex* begin = overlay->vertices[frame].mapped;
+    const OverlayVertex* end = begin + MAX_QUADS * 6;
     OverlayVertex* v = begin;
     static const uint8_t background[4] = {0, 0, 0, 150};
     static const uint8_t ink[4] = {235, 235, 235, 255};
-    v = push_rect(v, margin, margin, margin + text_w + 2.0f * pad, margin + text_h + 2.0f * pad, background);
-    float ox = margin + pad, oy = margin + pad;
-    for (int q = 0; q < quads && q < (int)MAX_QUADS - 1; ++q) {
-        /* Each of stb's quads is a rectangle: its first and third corners
-         * are opposite. */
-        float a[2], c[2];
-        memcpy(a, g_scratch + (size_t)q * FONT_QUAD_SIZE, sizeof(a));
-        memcpy(c, g_scratch + (size_t)q * FONT_QUAD_SIZE + 2 * FONT_VERTEX_SIZE, sizeof(c));
-        v = push_rect(v, ox + a[0] * scale, oy + a[1] * scale, ox + c[0] * scale, oy + c[1] * scale, ink);
+    if (overlay->text[0]) {
+        /* About 30 lines fit on the short side, whatever the screen's density;
+         * whole pixels per font unit keep the strokes crisp. */
+        float scale = (float)(int)(short_side / 360.0f);
+        if (scale < 1.0f) scale = 1.0f;
+        /* Away from the rounded corners of phone screens. */
+        float margin = short_side * 0.04f;
+        float pad = 3.0f * scale;
+        float text_w = (float)stb_easy_font_width(overlay->text) * scale;
+        float text_h = (float)stb_easy_font_height(overlay->text) * scale;
+        v = push_rect(v, margin, margin, margin + text_w + 2.0f * pad, margin + text_h + 2.0f * pad, background);
+        v = push_text(v, end, overlay->text, margin + pad, margin + pad, scale, ink);
     }
-
+    if (menu->open) {
+        static const uint8_t panel[4] = {20, 22, 26, 225};
+        static const uint8_t lit[4] = {70, 110, 170, 235};
+        static const uint8_t dim[4] = {170, 175, 185, 255};
+        MenuLayout l = menu_layout(menu, width, height);
+        v = push_rect(v, l.x, l.y, l.x + l.width, l.y + (float)l.rows * l.row_height, panel);
+        for (uint32_t row = 0; row < l.rows; ++row) {
+            float y = l.y + (float)row * l.row_height;
+            bool more = l.more && row == l.rows - 1;
+            uint32_t item = menu->first + row;
+            if (!more && item >= menu->count) break;
+            if (!more && (int32_t)item == menu->highlight) {
+                v = push_rect(v, l.x, y, l.x + l.width, y + l.row_height, lit);
+            }
+            /* Capitals are 7 units tall: centred in the row. */
+            float text_y = floorf(y + 0.5f * (l.row_height - 7.0f * l.scale));
+            v = push_text(v, end, more ? "more..." : menu->items[item], l.x + l.pad, text_y, l.scale, more ? dim : ink);
+        }
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay->pipeline.handle);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &overlay->vertices[frame].handle, &offset);

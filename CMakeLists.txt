@@ -111,6 +111,7 @@ set(ENGINE_SOURCES
     src/render/taa.c
     src/render/postfx.c
     src/render/overlay.c
+    src/render/menu.c
     src/render/skinning.c
     src/render/animation.c
     src/render/renderer.c
@@ -155,8 +156,10 @@ if(NOT ANDROID)
 enable_testing()
 add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c
     src/render/light_clusters.c src/render/texture_cache.c src/render/adaptive_resolution.c src/render/flipbook.c
-    src/scene/effect.c src/scene/entity.c src/core/key_value.c src/core/log.c)
+    src/scene/effect.c src/scene/entity.c src/core/key_value.c src/render/menu.c src/core/log.c)
 target_include_directories(animation_test PRIVATE src)
+# Header-only stb_easy_font (the menu measures text with it), as a system header: its warnings aren't ours.
+target_include_directories(animation_test SYSTEM PRIVATE third_party)
 # Headers only (model.h pulls in Vulkan types); nothing is called.
 target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)
 if(UNIX)

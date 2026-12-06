@@ -431,5 +431,7 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]);
 const char* renderer_gpu_timer_name(GpuTimer timer);
 /* Text drawn over the top left of the picture; NULL or "" for none. */
 void renderer_set_overlay_text(Renderer* r, const char* text);
+/* A menu drawn over the picture (copied; NULL or closed: none). */
+void renderer_set_overlay_menu(Renderer* r, const Menu* menu);
 
 #endif

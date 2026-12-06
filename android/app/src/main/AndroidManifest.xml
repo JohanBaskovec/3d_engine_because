@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Vulkan 1.1 (0x00401000): app stores hide the app from devices without it. -->
     <uses-feature
@@ -8,20 +9,27 @@
         android:required="true" />
 
     <!-- EngineActivity is Android's NativeActivity, which loads libengine.so
-         (lib_name below) and calls into it, plus the file picker, the one
-         thing native code can't show by itself (see EngineActivity.java). -->
+         (lib_name below) and calls into it, plus the few things native code
+         can't do by itself: files and the back gesture (see EngineActivity.java).
+         enableOnBackInvokedCallback: back goes to the app only while it asks
+         (the engine's menu is open), so the system can animate leaving it. -->
     <application
         android:label="Engine"
+        android:enableOnBackInvokedCallback="true"
+        tools:targetApi="33"
         android:icon="@mipmap/ic_launcher"
         android:appCategory="game"
         android:isGame="true">
 
         <!-- Landscape either way up. The configChanges list keeps Android from
              restarting the activity when the screen turns or the keyboard
-             changes: the engine just sees a window resize instead. -->
+             changes: the engine just sees a window resize instead.
+             singleTask: a file opened with the engine while it runs goes to
+             the running engine (onNewIntent), not a second one. -->
         <activity
             android:name=".EngineActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:theme="@style/EngineTheme">
@@ -31,6 +39,25 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- "Open with" and "Share" for glTF files. Few file managers know
+                 .glb's own MIME type and call it application/octet-stream,
+                 so the engine is offered for any unknown binary file too:
+                 the price of it being offered for .glb files at all. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="model/gltf-binary" />
+                <data android:mimeType="model/gltf+json" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="model/gltf-binary" />
+                <data android:mimeType="model/gltf+json" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
     </application>

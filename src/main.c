@@ -87,9 +87,8 @@ static void print_usage(const char* exe) {
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
            "          P for the next quality preset, F for fog, I for light probes, T for TAA,\n"
-           "          M for the next model (the demo scene,\n"
-           "          then the models given), Esc to quit. Drop a model file on the window\n"
-           "          to open it.\n");
+           "          M for the next model (the demo scene, then the models given), Tab for a menu\n"
+           "          of them, Esc to quit. Drop a model file on the window to open it.\n");
 }
 
 static AppOptions parse_options(int argc, char** argv, long* max_frames) {
@@ -259,7 +258,7 @@ int main(int argc, char** argv) {
     long max_frames = 0;
     AppOptions opts = parse_options(argc, argv, &max_frames);
     opts.play_hint = "WASD: walk, Shift: run, Space: jump, mouse: look, wheel: zoom";
-    opts.model_hint = opts.model_count > 0 ? "M: next model, or drop a file on the window" : NULL;
+    opts.model_hint = opts.model_count > 0 ? "M: next model, Tab: menu, or drop a file on the window" : NULL;
 
     Window window;
     window_init(&window, "engine", 1280, 720);
@@ -271,7 +270,7 @@ int main(int argc, char** argv) {
         window_poll_events(&window);
         Controls controls;
         window_read_controls(&window, &controls);
-        if (controls.quit) break;
+        if (controls.quit && !app->menu.open) break; /* with the menu open, Esc closes it */
         /* Shaders rebuilt with `cmake --build` take effect without a restart. */
         renderer_watch_shaders(&app->renderer);
 

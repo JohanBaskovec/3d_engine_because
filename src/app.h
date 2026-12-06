@@ -89,6 +89,8 @@ typedef struct AppOptions {
     bool stats;             /* frame rate and GPU times over the picture */
     const char* quality_hint; /* how to change the preset, for the overlay */
     const char* model_hint;   /* how to change the model, for the overlay */
+    bool can_open_files;      /* the platform has a file picker: the menu offers it (see wants_file_picker) */
+    bool has_gyroscope;       /* the platform can turn the camera with the gyroscope: the menu offers it */
     bool floor;             /* put a floor under the model */
     int animation;          /* which of the model's animations plays; -1 = rest pose */
     float anim_time;        /* start this many seconds into it */
@@ -136,6 +138,9 @@ typedef struct App {
     DemoScene demo;
     Model model;
     bool has_model;
+    Menu menu;              /* the model menu (Tab, or holding the right half of a phone's screen) */
+    bool gyro_look;         /* the user turned gyroscope look on (the platform reads it) */
+    bool wants_file_picker; /* the menu asked for a file: the platform shows its picker and clears this */
     World scene_world; /* a scene file's entities (see world.h), instead of a model */
     bool has_scene;
     ParticleSystem smoke; /* --smoke, in a loaded model */

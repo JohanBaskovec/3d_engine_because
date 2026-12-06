@@ -101,13 +101,15 @@ Current state:
   spheres showing how metallic and roughness change a material, overlapping tinted glass,
   coloured lights (try `--night`), smoke, and sparks thrown off one of the lights
 - Switching models while running: M cycles through the demo scene and the models given on the
-  command line, and a model file dropped on the window opens
+  command line, a menu (Tab, or holding a finger on a phone) lists them, and a model file
+  dropped on the window opens
 - Scene files: a `.scene` text file places entities (a model, a light, an effect, or nothing
   but a transform) in a hierarchy, with spins and animations, reloaded when saved
   (`scenes/courtyard.scene`)
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
   on screen and saved to a text file. It starts on the low preset with the stats overlay on.
-  The APK carries a few sample models, and opens `.glb` files with the system's file picker.
+  The APK carries a few sample models, and opens `.glb` files with the system's file picker or
+  from other apps ("Open with", "Share"). The gyroscope can turn the camera
   GitHub Actions builds the APK on every push and publishes it as a release for `v*` tags
 
 ## Building
@@ -268,16 +270,20 @@ Space jumps, the right mouse button turns the camera around it, and the wheel zo
 | T                      | Temporal anti-aliasing on or off (instead of FXAA) |
 | R                      | Screen-space reflections on or off |
 | M                      | Next model: the demo scene, then those given on the command line |
+| Tab                    | The model menu: click a model, or Up / Down and Enter; Tab or Esc closes it |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
-| Esc                    | Quit                        |
+| Esc                    | Quit (closes the menu first, if it's open) |
 
 ## Android
 
 The same engine runs on Android as a `NativeActivity`: Android's own activity loads
 `libengine.so` and runs the C code. The one piece of Java, `EngineActivity`, adds the system's
-file picker. It needs Vulkan 1.1 (Android 9 or newer, and a 64-bit ARM phone). It starts on the
-demo scene; holding a finger still on the right half switches to the next model packed in the
-APK, and holding on the left half opens a `.glb` file from the phone (Downloads, Drive, ...).
+file picker, files opened from other apps, and the back gesture. It needs Vulkan 1.1 (Android 9
+or newer, and a 64-bit ARM phone). It starts on the demo scene; holding a finger still on the
+right half opens a menu of the models packed in the APK and those already opened, and holding
+on the left half opens a `.glb` file from the phone (Downloads, Drive, ...). A file manager's
+"Open with" (or "Share") on a `.glb` file offers the engine too, and opens the file in it,
+whether it was running or not.
 
 ### Models in the APK
 
@@ -378,10 +384,13 @@ Hold the phone sideways.
 | Right half: quick tap      | Cross-fade to the next animation (then a walk/run blend, then play mode) |
 | Left half: quick tap       | Next quality preset (low, medium, high)        |
 | Right half: two-finger tap | Volumetric fog on or off (not on the low preset) |
-| Right half: hold still, lift | Next model: the demo scene, then the models in the APK, then files opened |
+| Right half: hold still, lift | The model menu: tap a model, "Open a file...", or "Gyroscope look"; back or a tap outside closes it |
 | Left half: hold still, lift  | Open a model file with the system's file picker (`.glb`) |
+| Turn the phone (gyroscope look on) | Look around, as if the screen were a window into the scene |
 
-The camera flies where it looks: look up and push forward to climb. In play mode the left
+The camera flies where it looks: look up and push forward to climb. Gyroscope look is off until
+turned on in the menu (phones without a gyroscope don't show the row), and dragging still
+works with it on. In play mode the left
 stick walks the model instead (pushed farther, it runs) and dragging on the right half turns
 the camera around it.
 
@@ -426,7 +435,7 @@ src/app.c           The "game", shared by every platform: demo scene, model or s
 src/world.c         A scene file brought to life: its models, poses, lights and effects, hot reload
 src/main.c          Desktop entry point: command line and main loop
 android/app/src/main/java/.../EngineActivity.java
-                    The Android activity: NativeActivity plus the file picker
+                    The Android activity: NativeActivity plus files (picker, Open with) and back
 src/core/           Logging, fatal-error helpers (VK_CHECK), file I/O (from the APK on Android),
                     reading the key = value text files (effects, scenes)
 src/math/vmath.h    Header-only vectors, matrices and quaternions
@@ -435,7 +444,8 @@ src/platform/
   window_common     What both platforms share (files the user opened)
   window_glfw       Desktop: GLFW window, keyboard and mouse
   window_android    Android: the activity's window and touch controls
-  android_main      Android entry point: the activity lifecycle and main loop
+  android_main      Android entry point: the activity lifecycle, main loop, gyroscope and back
+  gyro.h            Turning the gyroscope's rates into camera turns, whichever way the screen is up
   crash_report      Error reports saved to a text file, also from a crash (signal handlers)
   error_screen      The error screen, drawn by the CPU (text from stb_easy_font)
 src/scene/
@@ -470,7 +480,8 @@ src/render/
   light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
   adaptive_resolution  The render scale that keeps the GPU's time under a target (CPU)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
-  overlay           Text over the picture (the stats), drawn in the final pass
+  overlay           Text over the picture (the stats, the menu), drawn in the final pass
+  menu              The model menu's rows, pages and hit tests (drawn by the overlay)
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
   animation         Playing animations: keyframe interpolation, layers (mix, additive, masks),
                     synchronised cycles, node and joint matrices (ModelPose)
@@ -905,6 +916,39 @@ app's cache folder and calls `nativeFileOpened(path)`, a C function registered w
 wakes `android_main`'s thread, which hands it to the app as `Controls.open_path`, like a file
 dropped on a desktop window. Only single-file models work this way: a `.gltf` whose textures
 are separate files arrives without them.
+
+**Opening with the engine.** Other apps open a file with the engine by sending the activity an
+*intent*: `ACTION_VIEW` for "Open with", `ACTION_SEND` for "Share", with a content URI in it.
+The manifest's intent filters say which kinds of file it takes, by MIME type. `.glb` has one
+(`model/gltf-binary`), but few file managers know it and call the file
+`application/octet-stream`, "some bytes", so the engine has to accept that too and is offered
+for any file the phone can't name: the price of being offered for `.glb` files at all.
+`launchMode="singleTask"` keeps one engine: a file opened while it runs arrives in
+`onNewIntent` instead of starting a second copy. A file can also be what starts the app, before
+native code has registered `nativeFileOpened`; `EngineActivity` copies it and holds the path
+until native code calls its `nativeReady()`.
+
+**The menu and the back gesture.** The model menu is the engine's own, drawn by the overlay
+(`menu.c`), so it looks and works the same on both platforms: rows an eighth of the screen's
+short side tall (a finger's width on a phone), pages with a "more..." row when the list is
+longer than fits, and a tap, a click or the arrow keys to choose. While it's open, the app
+swallows the other controls, so tapping a row doesn't also turn the camera. Back should close
+it. Before Android 13, back reaches native code as a key (`AKEYCODE_BACK`), which
+`window_android.c` takes only while the menu is open, leaving it to Android otherwise. From 13
+on, back is a gesture the system animates (the app shrinks to show what's behind it), so it
+must know beforehand whether the app wants it: an app asks with an `OnBackInvokedCallback`.
+Native code tells `EngineActivity.setMenuOpen` when the menu opens and closes; Java registers
+the callback only while it's open, and the callback calls `nativeBack`.
+
+**Gyroscope look.** A gyroscope measures how fast the phone turns, about its own axes, in
+radians a second. Multiplying by the time between readings gives how far it turned, which
+goes straight onto the camera's yaw and pitch: turn the phone left and the camera turns left,
+as if the screen were a window into the scene. The axes are the phone's in its natural
+orientation (portrait), so held sideways they're swapped and negated by how the screen is
+turned (`displayRotation()`, from Java; `gyro.h` has the table, unit-tested). Rolling the phone
+is ignored, as the camera doesn't roll. The NDK's sensor API delivers readings on
+`android_main`'s own looper (as `LOOPER_ID_USER`), 60 a second, and only while gyroscope look
+is on and the app is on screen: a running sensor costs battery.
 
 **Errors.** On a desktop, a fatal error prints to the terminal. A phone has no terminal, and
 the app would just vanish, so on Android the log also keeps its last 64 messages in memory and
@@ -2460,7 +2504,8 @@ vertex.
   filter and sharpening)
 - `mediump` in the lighting shader, where it's safe (colours, not positions or the GGX
   distribution, whose tiny values at low roughness don't fit in 16 bits)
-- Opening `.glb` files from Android's Files app directly ("Open with"), and a menu of models
-- Gyroscope look on phones, and gamepad support on both platforms
+- Gamepad support on both platforms; the menu growing into a settings screen (the quality
+  preset, fog, TAA, render scale) with sliders as well as rows
+- `.gltf` files with separate textures opened on Android (a folder picker, or a zip)
 - Subpasses for tile-based mobile GPUs: e.g. the lighting pass reading the prepass's results
   straight from on-chip memory instead of storing and reloading them

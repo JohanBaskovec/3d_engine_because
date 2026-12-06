@@ -28,6 +28,14 @@ typedef struct Controls {
     bool toggle_probes;                      /* pressed this frame: light probes on or off */
     bool toggle_taa;                         /* pressed this frame: temporal anti-aliasing on or off */
     bool toggle_ssr;                         /* pressed this frame: screen-space reflections on or off */
+    bool toggle_menu;                        /* pressed this frame: the model menu opens or closes */
+    /* A tap (a click on desktops) this frame, at (tap_x, tap_y) in pixels
+     * of the screen as the user holds it, origin top left: what the menu
+     * reads. */
+    bool tapped;
+    float tap_x, tap_y;
+    bool menu_up, menu_down, menu_choose;    /* pressed this frame: the menu by keyboard */
+    bool back;                               /* pressed this frame: Esc, Android's back: closes the menu */
     /* A file the user chose this frame (dropped on the window, or picked
      * with Android's file picker), or NULL. Valid until the next
      * window_read_controls. */
@@ -59,6 +67,11 @@ typedef struct PlatformInput {
     bool held_left;          /* and on the left half (window_android_take_picker_request) */
     bool tapped_two;         /* a quick tap with two fingers on the right half */
     bool flicked_up;         /* a quick upward flick on the right half */
+    bool tapped_anywhere;    /* any quick tap, at tap_x, tap_y (for the menu) */
+    float tap_x, tap_y;
+    bool back;               /* the back button or gesture, while the menu is open */
+    bool menu_open;          /* told by android_main: the back button closes it instead of the app */
+    float gyro_yaw, gyro_pitch; /* turning from the gyroscope since the last window_read_controls, radians */
 } PlatformInput;
 #else
 typedef struct PlatformInput {
@@ -75,6 +88,9 @@ typedef struct PlatformInput {
     bool taa_key_was_down;     /* and for T */
     bool ssr_key_was_down;     /* and for R */
     bool jump_key_was_down;    /* and for Space */
+    bool menu_key_was_down;    /* and for Tab */
+    bool up_key_was_down, down_key_was_down, enter_key_was_down, escape_key_was_down;
+    bool click_was_down;       /* the left mouse button */
 } PlatformInput;
 #endif
 

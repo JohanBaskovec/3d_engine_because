@@ -16,8 +16,19 @@
  * code asks it to show the picker (open_file_picker); it copies the chosen
  * file into the app's cache folder and calls nativeFileOpened with the path,
  * from Android's UI thread, which hands it over to android_main's thread.
+ * A file another app opens with the engine ("Open with", or shared to it)
+ * arrives the same way; EngineActivity holds it until native code says it's
+ * ready (nativeReady), as the app may only just be starting.
+ *
+ * The model menu is the engine's own (menu.h); Java only lends it the back
+ * gesture while it's open (setMenuOpen, then nativeBack), as from Android 13
+ * on back no longer reaches native code as a key.
+ *
+ * Gyroscope look reads the gyroscope through the NDK's sensor API, on this
+ * thread's looper, while the user has it on and the app is on screen.
  */
 #include <android/native_window.h>
+#include <android/sensor.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
@@ -29,6 +40,7 @@
 #include <sys/system_properties.h>
 
 #include "app.h"
+#include "core/array.h"
 #include "core/file.h"
 #include "core/log.h"
 #include "platform/crash_report.h"
@@ -47,6 +59,13 @@ typedef struct AndroidState {
     Window window;
     App* app; /* created when the first window arrives */
     bool focused;
+    bool menu_open;   /* what EngineActivity was last told */
+    int rotation;     /* quarter turns of the screen from the device's natural orientation */
+    ASensorManager* sensors;
+    const ASensor* gyroscope; /* NULL: the device has none */
+    ASensorEventQueue* sensor_queue;
+    bool gyro_on;
+    int64_t gyro_last_ns;     /* the last reading's time stamp; 0 = none yet */
     double last_status_log;
     bool error_redraw; /* the error screen needs drawing again */
 } AndroidState;
@@ -62,6 +81,7 @@ static struct android_app* g_android;
 static pthread_mutex_t g_opened_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_opened_path[WINDOW_PATH_MAX];
 static bool g_opened, g_open_failed;
+static bool g_back; /* the back gesture, while the menu is open */
 
 static void JNICALL native_file_opened(JNIEnv* env, jclass cls, jstring path) {
     (void)cls;
@@ -77,6 +97,15 @@ static void JNICALL native_file_opened(JNIEnv* env, jclass cls, jstring path) {
     if (chars) (*env)->ReleaseStringUTFChars(env, path, chars);
     /* android_main may be asleep (the app was in the background while the
      * picker was up): wake it. */
+    if (g_android) ALooper_wake(g_android->looper);
+}
+
+static void JNICALL native_back(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&g_opened_lock);
+    g_back = true;
+    pthread_mutex_unlock(&g_opened_lock);
     if (g_android) ALooper_wake(g_android->looper);
 }
 
@@ -102,36 +131,107 @@ static bool java_failed(JNIEnv* env) {
     return true;
 }
 
-/* Tells Java which C function nativeFileOpened is. (The alternative, a
- * function named Java_dev_because_engine_EngineActivity_nativeFileOpened,
- * is only found in libraries Java loaded itself, and NativeActivity loads
- * ours its own way.) */
+/* Calls one of EngineActivity's methods (void, or returning an int into
+ * *result). False if it can't (an older or missing EngineActivity). */
+static bool call_activity(struct android_app* android, const char* name, const char* signature, const jvalue* args,
+                          jint* result) {
+    JNIEnv* env = attach_java(android);
+    if (!env) return false;
+    jclass cls = (*env)->GetObjectClass(env, android->activity->clazz);
+    jmethodID method = (*env)->GetMethodID(env, cls, name, signature);
+    bool ok = method && !java_failed(env);
+    if (ok && result) *result = (*env)->CallIntMethodA(env, android->activity->clazz, method, args);
+    else if (ok) (*env)->CallVoidMethodA(env, android->activity->clazz, method, args);
+    if (ok) ok = !java_failed(env);
+    else java_failed(env);
+    (*env)->DeleteLocalRef(env, cls);
+    detach_java(android);
+    return ok;
+}
+
+/* Tells Java which C functions nativeFileOpened and nativeBack are. (The
+ * alternative, functions named Java_dev_because_engine_EngineActivity_...,
+ * are only found in libraries Java loaded itself, and NativeActivity loads
+ * ours its own way.) Then that they're ready: a file opened with the engine
+ * may be waiting. */
 static void register_natives(struct android_app* android) {
     JNIEnv* env = attach_java(android);
     if (!env) return;
     jclass cls = (*env)->GetObjectClass(env, android->activity->clazz);
-    JNINativeMethod method = {"nativeFileOpened", "(Ljava/lang/String;)V", (void*)native_file_opened};
-    if ((*env)->RegisterNatives(env, cls, &method, 1) != JNI_OK || java_failed(env)) {
-        LOG_WARN("Opening files is unavailable (no EngineActivity)");
-    }
+    JNINativeMethod methods[] = {
+        {"nativeFileOpened", "(Ljava/lang/String;)V", (void*)native_file_opened},
+        {"nativeBack", "()V", (void*)native_back},
+    };
+    bool ok = (*env)->RegisterNatives(env, cls, methods, (jint)ARRAY_COUNT(methods)) == JNI_OK && !java_failed(env);
     (*env)->DeleteLocalRef(env, cls);
     detach_java(android);
+    if (!ok) {
+        LOG_WARN("Opening files is unavailable (no EngineActivity)");
+        return;
+    }
+    call_activity(android, "nativeReady", "()V", NULL, NULL);
 }
 
 static void open_file_picker(struct android_app* android) {
-    JNIEnv* env = attach_java(android);
-    if (!env) return;
-    jclass cls = (*env)->GetObjectClass(env, android->activity->clazz);
-    jmethodID method = (*env)->GetMethodID(env, cls, "openModelFile", "()V");
-    if (method && !java_failed(env)) {
-        (*env)->CallVoidMethod(env, android->activity->clazz, method);
-        java_failed(env);
-    } else {
-        java_failed(env);
+    if (!call_activity(android, "openModelFile", "()V", NULL, NULL)) {
         LOG_WARN("Opening files is unavailable (no EngineActivity)");
     }
-    (*env)->DeleteLocalRef(env, cls);
-    detach_java(android);
+}
+
+/* How the screen is turned (Surface.ROTATION_*), for the gyroscope. */
+static int display_rotation(struct android_app* android) {
+    jint rotation = 0;
+    return call_activity(android, "displayRotation", "()I", NULL, &rotation) ? (int)rotation : 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Gyroscope look (see gyro.h)
+ * ------------------------------------------------------------------------- */
+
+static void gyro_init(AndroidState* s, struct android_app* android) {
+    s->sensors = ASensorManager_getInstanceForPackage("dev.because.engine");
+    if (!s->sensors) return;
+    s->gyroscope = ASensorManager_getDefaultSensor(s->sensors, ASENSOR_TYPE_GYROSCOPE);
+    if (!s->gyroscope) return;
+    /* Readings wake this thread's looper with LOOPER_ID_USER. */
+    s->sensor_queue = ASensorManager_createEventQueue(s->sensors, android->looper, LOOPER_ID_USER, NULL, NULL);
+    if (!s->sensor_queue) s->gyroscope = NULL;
+}
+
+/* On only while it's wanted and the app is on screen: the sensor costs
+ * battery. */
+static void gyro_enable(AndroidState* s, bool on) {
+    if (!s->gyroscope || on == s->gyro_on) return;
+    if (on) {
+        /* 60 readings a second, delivered as they come (no batching). */
+        if (ASensorEventQueue_registerSensor(s->sensor_queue, s->gyroscope, 1000000 / 60, 0) < 0) return;
+        s->gyro_last_ns = 0;
+    } else {
+        ASensorEventQueue_disableSensor(s->sensor_queue, s->gyroscope);
+    }
+    s->gyro_on = on;
+}
+
+static void gyro_read(AndroidState* s) {
+    if (!s->sensor_queue) return;
+    ASensorEvent events[16];
+    ssize_t n;
+    while ((n = ASensorEventQueue_getEvents(s->sensor_queue, events, ARRAY_COUNT(events))) > 0) {
+        for (ssize_t i = 0; i < n; ++i) {
+            const ASensorEvent* e = &events[i];
+            if (e->type != ASENSOR_TYPE_GYROSCOPE || !s->gyro_on) continue;
+            /* Rate times the time since the last reading: how far it turned.
+             * The first reading has nothing before it; a long gap (the app
+             * was paused) counts as a tenth of a second at most. */
+            if (s->gyro_last_ns) {
+                float dt = (float)((double)(e->timestamp - s->gyro_last_ns) * 1e-9);
+                if (dt > 0.0f) {
+                    window_android_add_gyro(&s->window, s->rotation, e->gyro.x, e->gyro.y, dt > 0.1f ? 0.1f : dt);
+                }
+            }
+            s->gyro_last_ns = e->timestamp;
+        }
+    }
 }
 
 /* Hands a file the UI thread opened to the app's controls. */
@@ -140,6 +240,8 @@ static void take_opened_file(AndroidState* s) {
     if (g_opened) window_file_opened(&s->window, g_opened_path);
     bool failed = g_open_failed;
     g_opened = g_open_failed = false;
+    if (g_back) window_android_back(&s->window);
+    g_back = false;
     pthread_mutex_unlock(&g_opened_lock);
     if (failed && s->app) app_show_message(s->app, "Could not open that file");
 }
@@ -151,6 +253,7 @@ static void handle_command(struct android_app* android, int32_t command) {
     switch (command) {
         case APP_CMD_INIT_WINDOW:
             window_android_set_native(&s->window, android->window);
+            s->rotation = display_rotation(android);
             if (!s->app) {
                 /* Zeroed, so the error screen can tell what was created if
                  * app_init fails halfway. */
@@ -171,7 +274,9 @@ static void handle_command(struct android_app* android, int32_t command) {
                 opts.model_count = count;
                 opts.start_on_demo = true;
                 opts.floor = true;
-                opts.model_hint = "hold right: next model, hold left: open a .glb file";
+                opts.model_hint = "hold right: menu, hold left: open a .glb file";
+                opts.can_open_files = true;
+                opts.has_gyroscope = s->gyroscope != NULL;
                 opts.play_hint = "left: walk (push far to run), right: look, flick up: jump";
                 app_init(s->app, &s->window, &opts);
                 for (uint32_t i = 0; i < count; ++i) free(bundled[i]); /* the app keeps copies */
@@ -188,6 +293,7 @@ static void handle_command(struct android_app* android, int32_t command) {
         case APP_CMD_CONTENT_RECT_CHANGED:
         case APP_CMD_CONFIG_CHANGED:
             s->window.resized = true;
+            s->rotation = display_rotation(android); /* turned the other way up, say */
             break;
         case APP_CMD_GAINED_FOCUS: s->focused = true; break;
         case APP_CMD_LOST_FOCUS: s->focused = false; break;
@@ -321,6 +427,7 @@ void android_main(struct android_app* android) {
     g_android = android;
     log_set_fatal_handler(show_fatal_error);
     register_natives(android);
+    gyro_init(&state, android);
     /* A demo is watched, not touched all the time: don't let the screen dim. */
     ANativeActivity_setWindowFlags(android->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
     LOG_INFO("Starting on %s", device);
@@ -332,13 +439,26 @@ void android_main(struct android_app* android) {
             struct android_poll_source* source = NULL;
             int ident = ALooper_pollOnce(can_render(&state) ? 0 : -1, NULL, NULL, (void**)&source);
             if (ident < 0) break; /* timed out (nothing left), woken up, or an error */
-            if (source) source->process(android, source);
+            if (ident == LOOPER_ID_USER) gyro_read(&state);
+            else if (source) source->process(android, source);
             if (android->destroyRequested) break;
         }
+        gyro_enable(&state, can_render(&state) && state.app->gyro_look);
         if (android->destroyRequested || !can_render(&state)) continue;
 
         take_opened_file(&state);
         if (window_android_take_picker_request(&state.window)) open_file_picker(android);
+        if (state.app->wants_file_picker) {
+            state.app->wants_file_picker = false;
+            open_file_picker(android);
+        }
+        /* The menu takes the back button while it's open (see the top). */
+        if (state.app->menu.open != state.menu_open) {
+            state.menu_open = state.app->menu.open;
+            state.window.input.menu_open = state.menu_open;
+            jvalue open = {.z = state.menu_open ? JNI_TRUE : JNI_FALSE};
+            call_activity(android, "setMenuOpen", "(Z)V", &open, NULL);
+        }
         Controls controls;
         window_read_controls(&state.window, &controls);
         app_frame(state.app, &controls);
@@ -352,6 +472,8 @@ void android_main(struct android_app* android) {
         }
     }
 
+    gyro_enable(&state, false);
+    if (state.sensor_queue) ASensorManager_destroyEventQueue(state.sensors, state.sensor_queue);
     if (state.app) {
         app_shutdown(state.app);
         free(state.app);

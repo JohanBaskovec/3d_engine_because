@@ -169,7 +169,8 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   F                       : volumetric fog on or off
  *   I                       : light probes on or off
  *   T                       : temporal anti-aliasing on or off
- *   Esc                     : quit
+ *   Tab                     : the model menu (arrows and Enter, or click, to choose)
+ *   Esc                     : close the menu, or quit
  */
 void window_read_controls(Window* window, Controls* out) {
     GLFWwindow* handle = handle_of(window);
@@ -214,7 +215,36 @@ void window_read_controls(Window* window, Controls* out) {
     bool jump = key(handle, GLFW_KEY_SPACE);
     out->jump = jump && !in->jump_key_was_down;
     in->jump_key_was_down = jump;
-    out->quit = key(handle, GLFW_KEY_ESCAPE);
+    bool menu = key(handle, GLFW_KEY_TAB);
+    out->toggle_menu = menu && !in->menu_key_was_down;
+    in->menu_key_was_down = menu;
+    bool up = key(handle, GLFW_KEY_UP), down = key(handle, GLFW_KEY_DOWN);
+    bool enter = key(handle, GLFW_KEY_ENTER) || key(handle, GLFW_KEY_KP_ENTER);
+    out->menu_up = up && !in->up_key_was_down;
+    out->menu_down = down && !in->down_key_was_down;
+    out->menu_choose = enter && !in->enter_key_was_down;
+    in->up_key_was_down = up;
+    in->down_key_was_down = down;
+    in->enter_key_was_down = enter;
+    /* One press: closes the menu if it's open (the app says), else quits. */
+    bool escape = key(handle, GLFW_KEY_ESCAPE);
+    out->back = escape && !in->escape_key_was_down;
+    out->quit = out->back;
+    in->escape_key_was_down = escape;
+    /* A left click, where the cursor is, in framebuffer pixels (the cursor's
+     * coordinates are the screen's, which a high-density display scales). */
+    bool click = glfwGetMouseButton(handle, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    if (click && !in->click_was_down && !looking) {
+        double x, y;
+        int window_w, window_h, fb_w, fb_h;
+        glfwGetCursorPos(handle, &x, &y);
+        glfwGetWindowSize(handle, &window_w, &window_h);
+        glfwGetFramebufferSize(handle, &fb_w, &fb_h);
+        out->tapped = true;
+        out->tap_x = (float)(x * (window_w > 0 ? (double)fb_w / window_w : 1.0));
+        out->tap_y = (float)(y * (window_h > 0 ? (double)fb_h / window_h : 1.0));
+    }
+    in->click_was_down = click;
 
     if (window->opened_path[0]) {
         memcpy(window->open_path, window->opened_path, sizeof(window->open_path));

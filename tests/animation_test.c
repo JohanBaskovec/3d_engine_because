@@ -12,7 +12,9 @@
 
 #include "render/adaptive_resolution.h"
 #include "render/animation.h"
+#include "platform/gyro.h"
 #include "render/flipbook.h"
+#include "render/menu.h"
 #include "render/light_clusters.h"
 #include "render/texture_cache.h"
 #include "scene/character.h"
@@ -1748,6 +1750,106 @@ static void test_scenes(void) {
     }
 }
 
+/* The menu's layout and taps; the gyroscope's axes. */
+static void test_menu_and_gyro(void) {
+    Menu m;
+    memset(&m, 0, sizeof(m));
+    menu_clear(&m);
+    check(m.highlight == -1 && m.count == 0, "menu: empty", (float)m.count, 0);
+    menu_add(&m, "Demo scene");
+    menu_add(&m, "Fox.glb");
+    menu_add(&m, "Close");
+    /* A phone held sideways: 2400 x 1080. */
+    MenuLayout l = menu_layout(&m, 2400.0f, 1080.0f);
+    check_near("menu: row height, an eighth of the short side", l.row_height, 135.0f);
+    check(l.rows == 3 && !l.more && l.per_page == 3, "menu: all rows fit", (float)l.rows, 3);
+    check(l.x > 0.0f && l.x + l.width < 2400.0f, "menu: on screen", l.x, 0);
+    check_near("menu: centred across", l.x + 0.5f * l.width, 1200.0f);
+    check(fabsf(l.y + 1.5f * l.row_height - 540.0f) <= 1.0f, "menu: centred down", l.y, 540.0f - 1.5f * l.row_height);
+    check(l.width >= 0.4f * 2400.0f, "menu: wide enough to hit", l.width, 960);
+    check(l.scale >= 1.0f && 7.0f * l.scale < l.row_height, "menu: text fits its row", l.scale, 1);
+    float cx = l.x + 0.5f * l.width;
+    check(menu_hit(&m, &l, cx, l.y + 0.5f * l.row_height) == 0, "menu: first row", 0, 0);
+    check(menu_hit(&m, &l, cx, l.y + 1.5f * l.row_height) == 1, "menu: second row", 1, 1);
+    check(menu_hit(&m, &l, cx, l.y + 2.99f * l.row_height) == 2, "menu: last row's bottom", 2, 2);
+    check(menu_hit(&m, &l, cx, l.y + 3.01f * l.row_height) == MENU_OUTSIDE, "menu: below", 0, 0);
+    check(menu_hit(&m, &l, cx, l.y - 1.0f) == MENU_OUTSIDE, "menu: above", 0, 0);
+    check(menu_hit(&m, &l, l.x - 1.0f, l.y + 10.0f) == MENU_OUTSIDE, "menu: left", 0, 0);
+    check(menu_hit(&m, &l, l.x + l.width + 1.0f, l.y + 10.0f) == MENU_OUTSIDE, "menu: right", 0, 0);
+
+    /* More than fit: pages, the last row turning them. */
+    menu_clear(&m);
+    char name[32];
+    for (int i = 0; i < 20; ++i) {
+        snprintf(name, sizeof(name), "Model %d", i);
+        menu_add(&m, name);
+    }
+    l = menu_layout(&m, 2400.0f, 1080.0f);
+    check(l.more && l.rows == 7 && l.per_page == 6, "menu: a page and a more row", (float)l.rows, 7);
+    check(l.y >= 0.0f && l.y + (float)l.rows * l.row_height <= 1080.0f, "menu: the page fits", l.y, 0);
+    float last = l.y + ((float)l.rows - 0.5f) * l.row_height;
+    check(menu_hit(&m, &l, cx, last) == MENU_MORE, "menu: more row", 0, 0);
+    check(menu_hit(&m, &l, cx, last + l.row_height) == MENU_OUTSIDE, "menu: below a full page", 0, 0);
+    menu_next_page(&m, &l);
+    check(m.first == 6 && menu_hit(&m, &l, cx, l.y + 0.5f * l.row_height) == 6, "menu: second page", (float)m.first, 6);
+    menu_next_page(&m, &l);
+    menu_next_page(&m, &l);
+    check(m.first == 18, "menu: last page", (float)m.first, 18);
+    check(menu_hit(&m, &l, cx, l.y + 2.5f * l.row_height) == MENU_OUTSIDE, "menu: past the last item", 0, 0);
+    menu_next_page(&m, &l);
+    check(m.first == 0, "menu: back to the first page", (float)m.first, 0);
+    /* The keyboard: moving the highlight turns the page, and wraps. */
+    menu_move(&m, &l, -1);
+    check(m.highlight == 19 && m.first == 18, "menu: up from none wraps to the end", (float)m.highlight, 19);
+    menu_move(&m, &l, 1);
+    check(m.highlight == 0 && m.first == 0, "menu: down from the end wraps", (float)m.highlight, 0);
+    m.highlight = 13;
+    menu_show_highlight(&m, &l);
+    check(m.first == 12, "menu: the highlight's page", (float)m.first, 12);
+    /* Long names are cut, and a full menu takes no more. */
+    menu_clear(&m);
+    char long_name[200];
+    memset(long_name, 'x', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    menu_add(&m, long_name);
+    check(strlen(m.items[0]) == MENU_ITEM_LENGTH - 1, "menu: long names cut", (float)strlen(m.items[0]), MENU_ITEM_LENGTH - 1);
+    for (int i = 0; i < MENU_ITEMS_MAX + 5; ++i) menu_add(&m, "x");
+    check(m.count == MENU_ITEMS_MAX, "menu: full", (float)m.count, MENU_ITEMS_MAX);
+    l = menu_layout(&m, 2400.0f, 1080.0f);
+    check(l.width <= 2400.0f - 2.0f * 54.0f + 0.5f, "menu: never wider than the screen", l.width, 2292);
+
+    /* The gyroscope: the phone turned left (counter-clockwise seen from
+     * above, about the screen's up axis) turns the camera left; tipped back
+     * (its top towards the user) looks up. Upright, up is the device's y. */
+    float yaw = 0.0f, pitch = 0.0f;
+    gyro_to_look(0, 0.0f, 1.0f, 0.5f, &yaw, &pitch);
+    check_near("gyro: upright, turning left", yaw, -0.5f);
+    check_near("gyro: upright, no pitch", pitch, 0.0f);
+    yaw = pitch = 0.0f;
+    gyro_to_look(0, 2.0f, 0.0f, 0.5f, &yaw, &pitch);
+    check_near("gyro: upright, tipping back", pitch, 1.0f);
+    /* Top to the left (ROTATION_90): the screen's up is the device's x. */
+    yaw = pitch = 0.0f;
+    gyro_to_look(1, 1.0f, 0.0f, 1.0f, &yaw, &pitch);
+    check_near("gyro: 90, turning left", yaw, -1.0f);
+    check_near("gyro: 90, no pitch", pitch, 0.0f);
+    yaw = pitch = 0.0f;
+    gyro_to_look(1, 0.0f, -1.0f, 1.0f, &yaw, &pitch);
+    check_near("gyro: 90, tipping back is about -y", pitch, 1.0f);
+    /* Top to the right (ROTATION_270): the other way round. */
+    yaw = pitch = 0.0f;
+    gyro_to_look(3, 1.0f, 1.0f, 1.0f, &yaw, &pitch);
+    check_near("gyro: 270 yaw", yaw, 1.0f);
+    check_near("gyro: 270 pitch", pitch, 1.0f);
+    yaw = pitch = 0.0f;
+    gyro_to_look(2, 1.0f, 1.0f, 1.0f, &yaw, &pitch);
+    check_near("gyro: 180 yaw", yaw, 1.0f);
+    check_near("gyro: 180 pitch", pitch, -1.0f);
+    /* It adds up over readings. */
+    gyro_to_look(2, 1.0f, 1.0f, 1.0f, &yaw, &pitch);
+    check_near("gyro: adds up", yaw, 2.0f);
+}
+
 int main(void) {
     test_adaptive_resolution();
     test_texture_cache();
@@ -1773,6 +1875,7 @@ int main(void) {
     test_effects();
     test_flipbooks();
     test_scenes();
+    test_menu_and_gyro();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

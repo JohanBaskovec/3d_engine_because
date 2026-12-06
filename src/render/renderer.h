@@ -175,6 +175,7 @@ typedef struct FrameSkinJob {
 
 /* Parts of a frame the GPU's time is measured for (see renderer_take_gpu_times). */
 typedef enum GpuTimer {
+    GPU_TIMER_TEXTURES, /* compressing textures in the background (only while there are some) */
     GPU_TIMER_SHADOWS,  /* skinning and the shadow cascades */
     GPU_TIMER_PROBES,   /* baking light probes (only while they bake) */
     GPU_TIMER_PREPASS,  /* depth and normals */
@@ -211,6 +212,7 @@ typedef struct FrameData {
     /* GPU timestamps: one at the start, then one after each GpuTimer part. */
     VkQueryPool timestamps; /* VK_NULL_HANDLE if the GPU can't time graphics work */
     bool timestamps_written; /* its last submission wrote them */
+    uint64_t texture_texels; /* what its background texture compression encoded */
 } FrameData;
 
 /* Variants of the mesh shader (its specialization constants: see
@@ -292,6 +294,16 @@ typedef struct Renderer {
     double shader_check_time;         /* when renderer_watch_shaders last looked */
     uint32_t cache_saved_built;          /* ctx.pipelines_built when the pipeline cache was last saved */
     uint32_t frames_since_new_pipelines; /* see PIPELINE_CACHE_SAVE_FRAMES */
+    /* Frames recorded so far, plus FRAMES_IN_FLIGHT: when one is recorded,
+     * every frame up to frame_serial - FRAMES_IN_FLIGHT has finished (its
+     * fence was waited for). Textures compressed in the background count on
+     * it (texture_job_step). */
+    uint64_t frame_serial;
+    /* How many texels the background compression may encode in a frame,
+     * worked out from what it took the GPU before (see read_timestamps),
+     * and its measure of that, in milliseconds per texel (0: none yet). */
+    uint64_t texture_budget;
+    double texture_ms_per_texel;
     PostFx postfx; /* bloom, tone mapping, anti-aliasing: HDR target -> swapchain */
 
     VkSampler samplers[SAMPLER_WRAP_MODES][SAMPLER_WRAP_MODES];

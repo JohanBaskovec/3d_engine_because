@@ -270,30 +270,78 @@ static void create_skin_set(Model* m, Renderer* r) {
     vkUpdateDescriptorSets(r->ctx.device, 3, writes, 0, NULL);
 }
 
+/* The space each material's MaterialData takes in the buffer: a multiple of
+ * minUniformBufferOffsetAlignment. */
+static VkDeviceSize material_stride(const GpuContext* ctx) {
+    VkDeviceSize align = ctx->properties.limits.minUniformBufferOffsetAlignment;
+    return (sizeof(MaterialData) + align - 1) & ~(align - 1);
+}
+
+/* Points a material's set at its textures and its MaterialData. */
+static void write_material_set(const Model* m, Renderer* r, const Material* mat, VkDescriptorSet set) {
+    /* Bindings 0..4: one texture per slot. Missing ones get a neutral
+     * default: white (multiplies factors by 1) or a flat normal map. */
+    VkDescriptorImageInfo image_infos[MATERIAL_TEXTURE_COUNT];
+    VkWriteDescriptorSet writes[MATERIAL_TEXTURE_COUNT + 1];
+    for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) {
+        const Texture* fallback = slot == MATERIAL_TEXTURE_NORMAL ? &r->flat_normal_texture : &r->white_texture;
+        const Texture* tex = mat->textures[slot] >= 0 ? &m->textures[mat->textures[slot]] : fallback;
+        image_infos[slot] = (VkDescriptorImageInfo){
+            .sampler = mat->samplers[slot],
+            .imageView = tex->image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        writes[slot] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = slot,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &image_infos[slot],
+        };
+    }
+    /* Binding 5: the material's MaterialData slot. */
+    VkDescriptorBufferInfo buffer_info = {
+        .buffer = m->material_buffer.handle,
+        .offset = material_stride(&r->ctx) * mat->index,
+        .range = sizeof(MaterialData),
+    };
+    writes[MATERIAL_TEXTURE_COUNT] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = set,
+        .dstBinding = MATERIAL_TEXTURE_COUNT,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &buffer_info,
+    };
+    vkUpdateDescriptorSets(r->ctx.device, MATERIAL_TEXTURE_COUNT + 1, writes, 0, NULL);
+}
+
 static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
     GpuContext* ctx = &r->ctx;
     m->material_count = b->material_count;
     if (m->material_count == 0) return;
     m->materials = calloc(m->material_count, sizeof(Material));
 
-    /* All MaterialData live in one buffer; each slot must start at a multiple
-     * of minUniformBufferOffsetAlignment. */
-    VkDeviceSize align = ctx->properties.limits.minUniformBufferOffsetAlignment;
-    VkDeviceSize stride = (sizeof(MaterialData) + align - 1) & ~(align - 1);
+    /* All MaterialData live in one buffer, a slot each. */
+    VkDeviceSize stride = material_stride(ctx);
     gpu_buffer_create(ctx, stride * m->material_count, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       &m->material_buffer);
 
-    /* One set per material, plus the skinning set. */
+    /* One set per material (two while textures are compressed in the
+     * background, see Material.spare), plus the skinning set. */
+    bool spares = false;
+    for (uint32_t i = 0; i < m->texture_count; ++i) spares = spares || m->textures[i].job;
+    uint32_t material_sets = m->material_count * (spares ? 2u : 1u);
     VkDescriptorPoolSize sizes[3] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .descriptorCount = m->material_count * MATERIAL_TEXTURE_COUNT},
-        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = m->material_count},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = material_sets * MATERIAL_TEXTURE_COUNT},
+        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = material_sets},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3},
     };
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = m->material_count + 1,
+        .maxSets = material_sets + 1,
         .poolSizeCount = (uint32_t)ARRAY_COUNT(sizes),
         .pPoolSizes = sizes,
     };
@@ -352,52 +400,46 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
         }
         memcpy((char*)m->material_buffer.mapped + stride * i, &data, sizeof(data));
 
-        VkDescriptorSetAllocateInfo alloc = {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = m->descriptor_pool,
-            .descriptorSetCount = 1,
-            .pSetLayouts = &r->material_set_layout,
-        };
-        VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &mat->set));
-
-        /* Bindings 0..4: one texture per slot. Missing ones get a neutral
-         * default: white (multiplies factors by 1) or a flat normal map. */
-        VkDescriptorImageInfo image_infos[MATERIAL_TEXTURE_COUNT];
-        VkWriteDescriptorSet writes[MATERIAL_TEXTURE_COUNT + 1];
+        mat->index = i;
         for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) {
             const MaterialTexture* mt = &desc->textures[slot];
             bool has_texture = mt->index >= 0 && (uint32_t)mt->index < m->texture_count;
-            const Texture* fallback = slot == MATERIAL_TEXTURE_NORMAL ? &r->flat_normal_texture : &r->white_texture;
-            const Texture* tex = has_texture ? &m->textures[mt->index] : fallback;
-            image_infos[slot] = (VkDescriptorImageInfo){
-                .sampler = renderer_get_sampler(r, mt->wrap_u, mt->wrap_v),
-                .imageView = tex->image.view,
-                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            };
-            writes[slot] = (VkWriteDescriptorSet){
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = mat->set,
-                .dstBinding = slot,
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .pImageInfo = &image_infos[slot],
-            };
+            mat->textures[slot] = has_texture ? mt->index : -1;
+            mat->samplers[slot] = renderer_get_sampler(r, mt->wrap_u, mt->wrap_v);
         }
-        /* Binding 5: the material's MaterialData slot. */
-        VkDescriptorBufferInfo buffer_info = {
-            .buffer = m->material_buffer.handle,
-            .offset = stride * i,
-            .range = sizeof(MaterialData),
+        VkDescriptorSetLayout layouts[2] = {r->material_set_layout, r->material_set_layout};
+        VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkDescriptorSetAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = m->descriptor_pool,
+            .descriptorSetCount = spares ? 2 : 1,
+            .pSetLayouts = layouts,
         };
-        writes[MATERIAL_TEXTURE_COUNT] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = mat->set,
-            .dstBinding = MATERIAL_TEXTURE_COUNT,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .pBufferInfo = &buffer_info,
-        };
-        vkUpdateDescriptorSets(ctx->device, MATERIAL_TEXTURE_COUNT + 1, writes, 0, NULL);
+        VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, sets));
+        mat->set = sets[0];
+        mat->spare = sets[1];
+        write_material_set(m, r, mat, mat->set);
+    }
+}
+
+void model_texture_replaced(Renderer* r, const Model* m, uint32_t texture, uint64_t frame) {
+    for (uint32_t i = 0; i < m->material_count; ++i) {
+        Material* mat = &m->materials[i];
+        bool uses = false;
+        for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) uses = uses || mat->textures[slot] == (int32_t)texture;
+        if (!uses || !mat->spare) continue;
+        /* Rewritten in this frame already: nothing recorded so far uses it.
+         * Otherwise the spare set, which no frame recorded since the last
+         * trade uses: those before it have finished, as a trade happens at
+         * most once a frame and a frame waits for the one FRAMES_IN_FLIGHT
+         * before it. */
+        if (mat->set_frame != frame) {
+            VkDescriptorSet old = mat->set;
+            mat->set = mat->spare;
+            mat->spare = old;
+            mat->set_frame = frame;
+        }
+        write_material_set(m, r, mat, mat->set);
     }
 }
 

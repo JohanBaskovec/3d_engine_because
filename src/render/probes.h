@@ -145,9 +145,12 @@ bool probes_in_use(const LightProbes* p);
 
 /* Called by renderer_end_frame before recording. Starts a bake if the
  * lighting changed, and returns how many probes to bake this frame (0 =
- * none). `scene_min`/`scene_max` bound everything drawn (for the shadow). */
+ * none). `scene_min`/`scene_max` bound everything drawn (for the shadow).
+ * With `hold` (what is drawn is still changing: textures compressed in the
+ * background), nothing is baked, and a bake starts over once it is let go. */
 uint32_t probes_begin_frame(LightProbes* p, Vec3 sun_direction, Vec3 sun_color, float environment_intensity,
-                            uint32_t environment_version, bool has_bounds, Vec3 scene_min, Vec3 scene_max);
+                            uint32_t environment_version, bool has_bounds, Vec3 scene_min, Vec3 scene_max,
+                            bool hold);
 /* Records this frame's batch: the shadow map if needed, the cube faces and
  * the sums into the grid. `bake_set` is the bake's set 0 (see renderer.c). */
 void probes_record(struct Renderer* r, LightProbes* p, VkCommandBuffer cmd, uint32_t frame,

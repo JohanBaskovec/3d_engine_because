@@ -121,6 +121,15 @@ MaterialTexture material_texture_none(void);
 /* GPU-side material, ready to bind. */
 typedef struct Material {
     VkDescriptorSet set;
+    /* While the model's textures are compressed in the background, a second
+     * set: when a texture is swapped in, the set not in use is rewritten and
+     * the two trade places, as a set may not change while a frame in flight
+     * uses it (model_texture_replaced). */
+    VkDescriptorSet spare;
+    uint64_t set_frame; /* the frame `set` was last rewritten in */
+    uint32_t index;     /* in the model: its MaterialData slot */
+    int32_t textures[MATERIAL_TEXTURE_COUNT]; /* into Model.textures, or -1 */
+    VkSampler samplers[MATERIAL_TEXTURE_COUNT];
     AlphaMode alpha_mode;
     bool double_sided;
     /* Drawn in the transmission pass, after everything else, over a copy of
@@ -347,5 +356,9 @@ void model_builder_add_light(ModelBuilder* b, const Light* light, Mat4 transform
 void model_builder_finish(ModelBuilder* b, struct Renderer* r, Model* out);
 
 void model_destroy(struct Renderer* r, Model* model);
+/* Texture `texture` has a new image (a background compression finished,
+ * texture_job_step): points the materials that show it at the new image,
+ * in this frame (`frame`) before any pass is recorded. */
+void model_texture_replaced(struct Renderer* r, const Model* model, uint32_t texture, uint64_t frame);
 
 #endif

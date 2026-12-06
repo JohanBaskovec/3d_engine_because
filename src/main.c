@@ -79,6 +79,9 @@ static void print_usage(const char* exe) {
            "                    log how close it comes (PSNR), on any GPU\n"
            "  --no-texture-cache  compress textures every time instead of keeping them\n"
            "                    on disk for the next load\n"
+           "  --no-background-textures  compress a model's textures before showing it,\n"
+           "                    instead of showing it at once and compressing them over\n"
+           "                    the next frames\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
            "                    run cycles; N reaches it after the blend)\n");
     /* In parts: C compilers need only take string literals up to 4095 characters. */
@@ -195,6 +198,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.no_texture_compression = true;
         } else if (strcmp(argv[i], "--no-texture-cache") == 0) {
             opts.no_texture_cache = true;
+        } else if (strcmp(argv[i], "--no-background-textures") == 0) {
+            opts.no_background_textures = true;
         } else if (strcmp(argv[i], "--astc-block") == 0 && i + 1 < argc) {
             int side = atoi(argv[++i]);
             if (side < 4 || side > 8 || side == 7) {

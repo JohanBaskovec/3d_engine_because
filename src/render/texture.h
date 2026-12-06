@@ -16,6 +16,10 @@ typedef enum TextureUse {
 
 typedef struct Texture {
     GpuImage image; /* in SHADER_READ_ONLY_OPTIMAL layout, with a full mip chain */
+    /* While it is still RGBA8 and being compressed in the background (see
+     * texture_compress.h), the encode's state; NULL otherwise. Owned: a
+     * Texture moves, it isn't copied. */
+    struct TextureJob* job;
 } Texture;
 
 /* Uploads pixels of any format and, if `mipmaps` is set and the format
@@ -38,6 +42,7 @@ void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, u
  * if it's on (texture_create_for_use). Returns false (and logs) on failure. */
 bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, TextureUse use, Texture* out);
 bool texture_load_from_file(GpuContext* ctx, const char* path, TextureUse use, Texture* out);
+/* Also stops and frees a background encode it still has. */
 void texture_destroy(GpuContext* ctx, Texture* tex);
 
 /* Procedural textures. Colours are 0xAABBGGRR (little-endian RGBA8). */

@@ -224,7 +224,13 @@ works, slowly: the demo runs at about 8 fps.
   (`texture_cache.c`, keyed by the image files and the encoder's hash): a second run reads them
   back instead of encoding, which must give the same pixels, so a change to the cache should
   be checked with an empty cache, a full one and `--no-texture-cache`. Images are decoded on
-  worker threads (`image_decoder.c`), which must not log.
+  worker threads (`image_decoder.c`), which must not log. A model's textures are drawn RGBA8
+  at first and compressed in the background (`Texture.job`, `texture_job_step`, called by
+  `renderer_end_frame` for the drawn models' textures): take screenshots after the log says
+  "Textures: N compressed in the background" (the probes wait for it before baking), and the
+  picture must match `--no-background-textures` exactly. A swap rewrites the spare material
+  set (`Material.spare`, `model_texture_replaced`): anything else that keeps what a texture
+  showed (like the shadow layer cache, forgotten on a swap) must be told.
 - **Light probes** (`probes.c`): on for loaded models on medium and high. They bake over a
   few dozen frames after a model loads, and the shading only switches to them once the bake
   is complete, so a screenshot taken before the log says "Light probes: N baked" shows the

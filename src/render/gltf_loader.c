@@ -168,7 +168,7 @@ static bool load_image(LoadContext* lc, const cgltf_image* image, TextureUse use
     }
     uint32_t max_dim = ctx->properties.limits.maxImageDimension2D;
     bool ok = (uint32_t)w <= max_dim && (uint32_t)h <= max_dim;
-    if (ok) texture_create_for_use(ctx, pixels, (uint32_t)w, (uint32_t)h, use, key, out);
+    if (ok) texture_create_for_use_later(ctx, pixels, (uint32_t)w, (uint32_t)h, use, key, out);
     else LOG_WARN("Image is %dx%d, larger than the device limit of %u", w, h, max_dim);
     stbi_image_free(pixels);
     return ok;
@@ -425,7 +425,7 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
             }
         }
         Texture texture;
-        texture_create_for_use(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, use, cache_key, &texture);
+        texture_create_for_use_later(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, use, cache_key, &texture);
         index = (int32_t)model_builder_add_texture(&lc->builder, texture);
         free(out);
     }
@@ -1155,12 +1155,15 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
                  triangles, window_time() - start);
         if (out->texture_count) {
             const double mib = 1.0 / (1024.0 * 1024.0);
-            LOG_INFO("  Textures: %.1f MiB, compression %s (%.1f MiB as RGBA8), %u of %u from the cache; "
-                     "%.2f s decoding images, %.2f s making textures (%.2f s of it encoding)",
+            uint32_t later = 0;
+            for (uint32_t i = 0; i < out->texture_count; ++i) later += texture_job_pending(&out->textures[i]);
+            LOG_INFO("  Textures: %.1f MiB, compression %s (%.1f MiB as RGBA8), %u of %u from the cache, %u to "
+                     "compress in the background; %.2f s decoding images, %.2f s making textures (%.2f s of it "
+                     "encoding)",
                      (double)(r->ctx.texture_bytes - texture_bytes) * mib,
                      texture_compression_name((TextureCompression)r->ctx.texture_compression),
                      (double)(r->ctx.texture_bytes_rgba8 - texture_bytes_rgba8) * mib,
-                     r->ctx.texture_cache_hits - cache_hits, out->texture_count,
+                     r->ctx.texture_cache_hits - cache_hits, out->texture_count, later,
                      r->ctx.texture_decode_seconds - decode_seconds, r->ctx.texture_create_seconds - create_seconds,
                      r->ctx.texture_encode_seconds - encode_seconds);
         }

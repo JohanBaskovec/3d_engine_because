@@ -78,10 +78,11 @@ Current state:
   run (on a phone, most of the start-up time) is reused by the next
 - Shader variants compiled on a worker thread: a variant's first use doesn't stall a frame,
   its draws use the full shader (the same picture) until it's ready
-- Block-compressed textures, encoded on the GPU as a model loads: BC1/BC3/BC5 on desktop GPUs,
-  ASTC on phones that have it (5x5 blocks by default, each block trying a few modes: two
-  partitions, weight grids smaller than the block; EAC for normal maps), ETC2/EAC on the
-  others, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363); a CPU ASTC
+- Block-compressed textures, encoded on the GPU in the frames after a model loads (it is drawn
+  at once with RGBA8 textures, which the compressed ones replace as they finish): BC1/BC3/BC5
+  on desktop GPUs, ASTC on phones that have it (5x5 blocks by default, each block trying a
+  few modes: two partitions, weight grids smaller than the block; EAC for normal maps),
+  ETC2/EAC on the others, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363); a CPU ASTC
   decoder checks the encoder on GPUs that can't sample it (`--astc-check`)
 - A texture cache on disk, so a model's textures are only compressed the first time it loads,
   and images decoded on worker threads
@@ -235,6 +236,7 @@ ctest --test-dir build
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
 | `--no-texture-compression` | Keep a model's textures RGBA8 instead of block-compressing them as they load |
 | `--no-texture-cache` | Compress a model's textures on every load instead of keeping them on disk for the next |
+| `--no-background-textures` | Compress a model's textures before showing it, as before, instead of showing it at once with RGBA8 textures and compressing them over the next frames |
 | `--astc-block N`  | ASTC's block for opaque textures: 4 (4×4, 8 bits a texel), 5 (5×5, 5.1, the default), 6 (6×6, 3.6) or 8 (8×8, 2); textures with alpha always take 4×4 |
 | `--no-astc`       | ETC2 instead of ASTC on a GPU that has both, to compare them |
 | `--astc-check`    | Also encode every texture to ASTC, decode the blocks on the CPU and log how close they come (PSNR): tests the ASTC encoder on any GPU, such as lavapipe |
@@ -926,6 +928,50 @@ A source in sRGB is read back linear, so the shader encodes it to sRGB again: co
 formats hold sRGB values, decoded after filtering. Edge blocks of a mip that isn't a multiple of
 4 repeat its last texels. The demo's procedural textures stay RGBA8.
 
+**In the background.** Encoding everything before the model is shown keeps the screen still
+until the last texture is done: seconds for a big model on a phone (a few frames' worth of
+GPU time per 2048² texture there, more with ASTC). But the RGBA8 texture the encoder reads is
+itself a perfectly good texture, as good as or better than the compressed one. So the loader
+keeps it as the model's texture, with a *job* (`Texture.job`, `texture_create_for_use_later`),
+and the model is drawn at once. Then, each frame, `renderer_end_frame` moves the jobs of the
+models drawn on (`texture_job_step`):
+1. The encoder's dispatches go into the frame's own command buffer, before the passes, as
+   many texels a frame as the budget allows. A texture that doesn't fit is split by rows of
+   blocks (the push constants say where a dispatch starts) over several frames. The frame
+   keeps drawing with the RGBA8 image the dispatches read: both only read it. Each job
+   has its own descriptor set, as one may not change while a frame in flight uses it.
+2. After the last dispatch, the same frame records the copy into the compressed image (and
+   into a buffer for the texture cache).
+3. Once that frame has finished on the GPU (two frames later: each frame waits for the fence
+   of the one two before it, so the renderer counts frames and knows which have finished),
+   the compressed image takes the RGBA8 one's place in the model, and the materials that show
+   it are pointed at it.
+4. The RGBA8 image is destroyed once the frames recorded before the swap, which drew with it,
+   have finished: the next frame.
+
+**The budget** is timed rather than guessed: encoding costs a hundred times more on a phone
+than on a desktop GPU, and more for ASTC than for BC. A GPU timer (`textures` in `--stats`)
+measures each frame's encoding; the cost of a texel, averaged over the frames, gives the next
+frames as many texels as fit in a quarter of what the rest of the frame takes (at least 2 ms),
+so the frame rate drops by a fifth at most while textures compress. Until the first
+measurement, or on a GPU without timestamps, a frame takes 64K texels.
+
+Pointing a material at a new image means writing its descriptor set, which Vulkan 1.1 forbids
+while a submitted command buffer that uses it hasn't finished (*update after bind* came later,
+and optionally). So while a model has jobs, each material has two sets: a swap writes the one
+not in use and the two trade places (`model_texture_replaced`). The other set was last used
+by a frame before the previous trade, which has finished by then: trades happen at most once
+a frame, and a frame waits for the one before the last.
+
+Nothing else changes: the blocks are those the encoder makes in one go, so the picture ends up
+the same, pixel for pixel. Two things that keep what was drawn would otherwise keep the RGBA8
+textures: the light probes don't bake while a texture drawn is still RGBA8 (and start their
+bake over once all are swapped), and the cached light shadow layers are redrawn after a swap.
+The log says how many textures waited and, when the last is in, how long they took. On lavapipe
+Sponza now shows after 0.9 s instead of 3.2, and its 69 textures follow over the next 13 s;
+DamagedHelmet after 0.4 s instead of 1.5, its textures 2 s later. `--no-background-textures` compresses everything before the
+model is shown, as before.
+
 The encoder's quality, measured by decoding its blocks (with an independent BC decoder; for
 ETC2 with one written from the format's specification), against the source: BC1 37–49 dB on
 DamagedHelmet's maps, BC5 normals 51–53 dB, ETC2 colour 35–39 dB, EAC normals 47 dB. In the
@@ -1017,8 +1063,11 @@ they come.
    `SceneData` (camera, lights, cascades, light shadow matrices, AO settings, the probe grid)
    into a persistently mapped uniform buffer, and the lights in view into a storage buffer,
    followed by the light clusters: which of them reach each cell of the view (`light_clusters.c`).
-   If the light probes are baking, pick this frame's batch and write the bake's own
-   `SceneData`.
+   Begin the command buffer, and move on the background compression of the drawn models'
+   textures: record this frame's share of the encoder's dispatches, and swap in the textures
+   whose compression has finished (see "How compressed textures work").
+   If the light probes are baking (and no texture is still waiting for its compressed image),
+   pick this frame's batch and write the bake's own `SceneData`.
 5. Record the passes, each with the barriers that hand its outputs to the next:
    0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
       vertices (`skin.comp`).
@@ -2746,8 +2795,8 @@ vertex.
 
 - Compressed textures: ETC2's T, H and planar modes, BC7 on desktop; for ASTC, trying the
   few best partition patterns rather than one, three partitions, and two partitions with
-  alpha; and encoding a model's textures in the background, drawing it with uncompressed ones
-  meanwhile
+  alpha; and a budget for the background encoding measured from the GPU's timers rather than
+  fixed in texels
 
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed

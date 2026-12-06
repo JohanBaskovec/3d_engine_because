@@ -928,6 +928,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     if (opts->no_texture_compression) ctx->texture_compression = TEXTURE_COMPRESSION_NONE;
     /* The check encodes each texture as it's made: none may come from the cache. */
     ctx->astc_check = opts->astc_check;
+    ctx->texture_background = !opts->no_background_textures;
     if (opts->no_texture_cache || opts->astc_check) texture_cache_close(ctx);
     if (ctx->texture_compression == TEXTURE_COMPRESSION_ASTC) {
         LOG_INFO("Texture compression: %s, %ux%u blocks for opaque textures",

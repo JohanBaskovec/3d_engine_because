@@ -79,6 +79,32 @@ const char* texture_compression_name(TextureCompression c);
 bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
                             uint64_t cache_key, Texture* out);
 
+/* The same, except that, with ctx->texture_background, a texture to be
+ * compressed is made RGBA8 at once (and can be drawn as it is), with a job
+ * (Texture.job) that texture_job_step carries out over the next frames. */
+bool texture_create_for_use_later(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
+                                  TextureUse use, uint64_t cache_key, Texture* out);
+
+/* Moves a texture's background compression on; the renderer calls it once
+ * a frame for each texture of the models drawn, before any pass is
+ * recorded. `frame` counts the frames, and every frame up to `finished`
+ * has finished on the GPU. It records into `cmd` the encoder's dispatches
+ * for up to `*budget` texels (taking them off it), then the copy into the
+ * compressed image; once that frame has finished, the compressed image
+ * replaces the RGBA8 one in `tex` and it returns true: the caller must
+ * then point every descriptor that showed the old image at tex->image (no
+ * frame recorded later may use the old one; those in flight still can,
+ * and the RGBA8 image is destroyed once they have finished). Seeing a
+ * texture twice in a frame does nothing. */
+bool texture_job_step(GpuContext* ctx, VkCommandBuffer cmd, Texture* tex, uint64_t frame, uint64_t finished,
+                      uint64_t* budget);
+/* Whether the texture is still drawn RGBA8, waiting for its compressed
+ * image. */
+bool texture_job_pending(const Texture* tex);
+/* Stops a texture's background compression and frees what it holds (its
+ * commands must have finished). texture_destroy calls it. */
+void texture_job_free(GpuContext* ctx, Texture* tex);
+
 /* A compressed texture from blocks as the encoder writes them, every mip's
  * one after the other. False (nothing made) if they don't fit the size, or
  * the device can't use the format. */

@@ -78,6 +78,7 @@ bool texture_format_can_mipmap(GpuContext* ctx, VkFormat format) {
 
 void texture_create(GpuContext* ctx, const void* pixels, uint32_t width, uint32_t height, VkFormat format,
                     uint32_t bytes_per_pixel, bool mipmaps, Texture* out) {
+    out->job = NULL;
     uint32_t mip_levels = mipmaps && texture_format_can_mipmap(ctx, format) ? full_mip_count(width, height) : 1;
     gpu_image_create(ctx, (VkExtent2D){width, height}, mip_levels, format,
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -146,6 +147,7 @@ bool texture_load_from_file(GpuContext* ctx, const char* path, TextureUse use, T
 }
 
 void texture_destroy(GpuContext* ctx, Texture* tex) {
+    texture_job_free(ctx, tex);
     if (tex->image.handle) gpu_image_destroy(ctx, &tex->image);
 }
 

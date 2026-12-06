@@ -57,6 +57,13 @@ typedef struct GpuContext {
     uint32_t texture_cache_hits;        /* textures it gave so far, for the loader's log */
     uint64_t texture_bytes, texture_bytes_rgba8;
     double texture_decode_seconds, texture_create_seconds, texture_encode_seconds;
+    /* Compress a model's textures in the background, over the frames after
+     * it loads (texture_create_for_use_later), and how that is going: jobs
+     * not swapped in yet, those swapped in since the count was last 0, and
+     * when it last left 0. */
+    bool texture_background;
+    uint32_t texture_jobs_pending, texture_jobs_finished;
+    double texture_jobs_started;
     /* The marker file kept while compressed textures are unproven on this
      * device ("" = none), its contents, and how many more frames must finish
      * before it goes (0 = it isn't there). See texture_compression_guard_open. */

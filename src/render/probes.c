@@ -285,8 +285,14 @@ static void fit_shadow(LightProbes* p, Vec3 sun_direction, Vec3 scene_min, Vec3 
 }
 
 uint32_t probes_begin_frame(LightProbes* p, Vec3 sun_direction, Vec3 sun_color, float environment_intensity,
-                            uint32_t environment_version, bool has_bounds, Vec3 scene_min, Vec3 scene_max) {
+                            uint32_t environment_version, bool has_bounds, Vec3 scene_min, Vec3 scene_max,
+                            bool hold) {
     if (!p->has_volume || p->batch == 0 || !has_bounds) return 0;
+    if (hold) {
+        /* Not now: the bake starts over once let go. */
+        p->restart = true;
+        return 0;
+    }
     Vec4 key[3] = {
         vec4_from_vec3(vec3_normalize(sun_direction), 0.0f),
         vec4_from_vec3(sun_color, 0.0f),

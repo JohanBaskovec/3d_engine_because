@@ -62,6 +62,28 @@ static void init_timestamps(Renderer* r) {
     }
 }
 
+/* How much background texture compression a frame takes (see
+ * texture_job_step). Encoding is slow on a phone (the Adreno 618 takes
+ * about a tenth of a second for a million texels), fast on a desktop GPU,
+ * and its cost depends on the format: rather than guess, it is timed. A
+ * frame that encoded some gives the cost of a texel (averaged over the
+ * frames), and the next frames get as many as fit in a quarter of what the
+ * rest of the frame takes, but at least 2 ms: the frame rate drops by a
+ * fifth at most while textures are compressed. */
+#define TEXTURE_BUDGET_FIRST (1u << 16) /* before anything is measured, or without timestamps: small */
+#define TEXTURE_BUDGET_MIN (1u << 14)
+#define TEXTURE_BUDGET_MAX (1u << 24)
+static void update_texture_budget(Renderer* r, uint64_t texels, double texture_ms, double frame_ms) {
+    if (texels < 4096) return; /* too few to time */
+    double rate = texture_ms / (double)texels;
+    r->texture_ms_per_texel = r->texture_ms_per_texel > 0.0 ? 0.7 * r->texture_ms_per_texel + 0.3 * rate : rate;
+    double target = fmax(2.0, 0.25 * frame_ms);
+    double budget = r->texture_ms_per_texel > 0.0 ? target / r->texture_ms_per_texel : TEXTURE_BUDGET_MAX;
+    r->texture_budget = budget < TEXTURE_BUDGET_MIN   ? TEXTURE_BUDGET_MIN
+                        : budget > TEXTURE_BUDGET_MAX ? TEXTURE_BUDGET_MAX
+                                                      : (uint64_t)budget;
+}
+
 /* After the frame's fence: adds the times its last submission measured. */
 static void read_timestamps(Renderer* r, FrameData* f) {
     if (!f->timestamps_written) return;
@@ -72,12 +94,16 @@ static void read_timestamps(Renderer* r, FrameData* f) {
     VkResult result = vkGetQueryPoolResults(r->ctx.device, f->timestamps, 0, TIMESTAMP_COUNT, sizeof(ticks), ticks,
                                             sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
     if (result != VK_SUCCESS) return;
+    double ms[GPU_TIMER_COUNT], frame_ms = 0.0;
     for (uint32_t i = 0; i < GPU_TIMER_COUNT; ++i) {
         /* Masking the difference handles a counter that wrapped around. */
         uint64_t elapsed = (ticks[i + 1] - ticks[i]) & r->timestamp_mask;
-        r->gpu_time_sum[i] += (double)elapsed * r->timestamp_period_ms;
+        ms[i] = (double)elapsed * r->timestamp_period_ms;
+        r->gpu_time_sum[i] += ms[i];
+        if (i != GPU_TIMER_TEXTURES) frame_ms += ms[i];
     }
     ++r->gpu_time_frames;
+    update_texture_budget(r, f->texture_texels, ms[GPU_TIMER_TEXTURES], frame_ms);
 }
 
 /* Marks the end of `timer`'s part (or, for -1, the start of the frame). */
@@ -107,7 +133,7 @@ bool renderer_take_gpu_times(Renderer* r, float ms[GPU_TIMER_COUNT]) {
 
 const char* renderer_gpu_timer_name(GpuTimer timer) {
     static const char* const names[GPU_TIMER_COUNT] = {
-        "shadows",  "probes", "prepass", "ssao",     "particles", "fog",     "oit",
+        "textures", "shadows",  "probes", "prepass", "ssao",     "particles", "fog",     "oit",
         "oit particles", "lighting", "ssr", "taa", "exposure", "bloom", "tonemap", "fxaa"};
     return (uint32_t)timer < GPU_TIMER_COUNT ? names[timer] : "?";
 }
@@ -874,6 +900,8 @@ static void recreate_swapchain(Renderer* r) {
 void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     memset(r, 0, sizeof(*r));
     r->window = window;
+    r->frame_serial = FRAMES_IN_FLIGHT;
+    r->texture_budget = TEXTURE_BUDGET_FIRST;
     gpu_context_init(&r->ctx, window, enable_validation);
     pipeline_cache_open(&r->ctx, window->cache_dir);
     texture_compression_guard_open(&r->ctx, window->cache_dir);
@@ -1950,6 +1978,33 @@ static bool frame_bounds(const Renderer* r, Vec3* out_min, Vec3* out_max) {
     return r->draw_count > 0;
 }
 
+/* Moves on the background compression of the textures of the models drawn
+ * this frame (texture_job_step), within one frame's budget, and points the
+ * materials at the textures that are done. Returns whether any of them is
+ * still RGBA8. */
+static bool step_texture_jobs(Renderer* r, FrameData* f) {
+    VkCommandBuffer cmd = f->cmd;
+    uint64_t budget = r->texture_budget, finished = r->frame_serial - FRAMES_IN_FLIGHT;
+    bool pending = false, swapped = false;
+    for (uint32_t i = 0; i < r->queue_count; ++i) {
+        const Model* model = r->queue[i].model;
+        for (uint32_t t = 0; t < model->texture_count; ++t) {
+            Texture* tex = &model->textures[t];
+            if (!tex->job) continue;
+            if (texture_job_step(&r->ctx, cmd, tex, r->frame_serial, finished, &budget)) {
+                model_texture_replaced(r, model, t, r->frame_serial);
+                swapped = true;
+            }
+            pending = pending || texture_job_pending(tex);
+        }
+    }
+    /* Shadow layers kept from earlier frames drew alpha-tested casters with
+     * the old textures. */
+    if (swapped) renderer_forget_cached_shadows(r);
+    f->texture_texels = r->texture_budget - budget;
+    return pending;
+}
+
 void renderer_end_frame(Renderer* r) {
     if (!r->frame_active) return;
     r->frame_active = false;
@@ -2007,11 +2062,24 @@ void renderer_end_frame(Renderer* r) {
     scene.light_info = vec4((float)r->stats_lights, 0.0f, 0.0f, 0.0f);
     memcpy(f->scene_buffer.mapped, &scene, sizeof(scene));
 
-    /* Light probes: this frame's share of a bake, if one is under way. */
+    VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
+    VkCommandBufferBeginInfo begin = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
+    write_timestamp(r, f, -1);
+    bool textures_pending = step_texture_jobs(r, f);
+    write_timestamp(r, f, GPU_TIMER_TEXTURES);
+
+    /* Light probes: this frame's share of a bake, if one is under way. They
+     * wait for the textures to be final, or the bake would see some
+     * textures RGBA8 and others compressed. */
     uint32_t probe_batch =
         probes_begin_frame(&r->probes, lighting->sun_direction, vec3(scene.sun_color.x, scene.sun_color.y,
                                                                      scene.sun_color.z),
-                           lighting->environment_intensity, r->environment_version, has_bounds, scene_min, scene_max);
+                           lighting->environment_intensity, r->environment_version, has_bounds, scene_min, scene_max,
+                           textures_pending);
     bind_probe_grids(r, f);
     if (probe_batch > 0) {
         SceneData bake = build_probe_scene_data(&scene, &r->probes);
@@ -2019,14 +2087,6 @@ void renderer_end_frame(Renderer* r) {
     }
     r->stats_drawn = r->stats_total = 0;
 
-    VK_CHECK(vkResetCommandPool(ctx->device, f->command_pool, 0));
-    VkCommandBufferBeginInfo begin = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    VK_CHECK(vkBeginCommandBuffer(f->cmd, &begin));
-
-    write_timestamp(r, f, -1);
     probes_prepare(&r->probes, f->cmd);
     record_skinning(r, f->cmd);
     shadow_record(r, f->cmd, &cascades, shadows_on);
@@ -2138,4 +2198,5 @@ void renderer_end_frame(Renderer* r) {
     }
 
     r->frame_index = (r->frame_index + 1) % FRAMES_IN_FLIGHT;
+    ++r->frame_serial;
 }

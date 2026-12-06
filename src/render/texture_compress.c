@@ -22,10 +22,15 @@
 static const uint32_t k_astc_sides[ASTC_FOOTPRINTS] = {4, 5, 6, 8};
 #define ASTC_CANDIDATES 4
 
+/* Background encodes (texture_job_step) under way at once, each with its own
+ * descriptor set: a set may not change while a frame in flight uses it. */
+#define JOB_SETS 16
+
 typedef struct TextureEncoder {
     VkDescriptorSetLayout set_layout;
-    VkDescriptorPool pool;
+    VkDescriptorPool pool; /* the set below, and JOB_SETS that jobs take and give back */
     VkDescriptorSet set; /* rewritten for each texture: the last one's work has finished by then */
+    uint32_t job_sets;   /* taken by jobs */
     VkSampler sampler;   /* nearest: the shader only uses texelFetch */
     Pipeline pipelines[TEXTURE_BLOCK_FORMAT_COUNT][2]; /* [format][srgb], made when first needed */
     bool made[TEXTURE_BLOCK_FORMAT_COUNT][2];
@@ -39,6 +44,7 @@ typedef struct TextureEncoder {
 typedef struct EncoderPush {
     uint32_t level, blocks_x, blocks_y, offset;
     int32_t width, height;
+    uint32_t first_row; /* in blocks: where this dispatch starts */
 } EncoderPush;
 
 TextureCompression texture_compression_supported(const VkPhysicalDeviceFeatures* features) {
@@ -301,11 +307,13 @@ static TextureEncoder* encoder_get(GpuContext* ctx) {
                                                    .bindingCount = ARRAY_COUNT(bindings),
                                                    .pBindings = bindings};
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &e->set_layout));
-    /* One set: one sampled image, two storage buffers (blocks, tables). */
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+    /* 1 + JOB_SETS sets, each one sampled image and two storage buffers
+     * (blocks, tables). Jobs give their sets back: FREE_DESCRIPTOR_SET. */
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 + JOB_SETS},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * (1 + JOB_SETS)}};
     VkDescriptorPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                            .maxSets = 1,
+                                            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+                                            .maxSets = 1 + JOB_SETS,
                                             .poolSizeCount = ARRAY_COUNT(sizes),
                                             .pPoolSizes = sizes};
     VK_CHECK(vkCreateDescriptorPool(ctx->device, &pool_info, NULL, &e->pool));
@@ -548,33 +556,77 @@ bool texture_create_from_blocks(GpuContext* ctx, TextureBlockFormat format, bool
     return true;
 }
 
-/* Records the encoder's dispatches, one per mip, from the RGBA8 `source`
- * into `blocks`, and a barrier so a copy can read them. */
-static void record_encode(GpuContext* ctx, VkCommandBuffer cmd, TextureEncoder* e, const Pipeline* pipeline,
-                          uint32_t group_h, VkImageView source, VkBuffer blocks, const EncoderPush* push,
-                          uint32_t mips) {
+/* Points an encoder set at its source (the RGBA8 texture), the buffer the
+ * blocks go to and ASTC's tables. */
+static void write_encoder_set(GpuContext* ctx, TextureEncoder* e, VkDescriptorSet set, VkImageView source,
+                              VkBuffer blocks) {
     VkDescriptorImageInfo image_info = {.sampler = e->sampler, .imageView = source,
                                         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorBufferInfo buffer_info = {.buffer = blocks, .range = VK_WHOLE_SIZE};
     VkDescriptorBufferInfo table_info = {.buffer = e->tables.handle, .range = VK_WHOLE_SIZE};
     VkWriteDescriptorSet writes[3] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = e->set, .dstBinding = 0, .descriptorCount = 1,
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = e->set, .dstBinding = 1, .descriptorCount = 1,
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = e->set, .dstBinding = 2, .descriptorCount = 1,
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &table_info},
     };
     vkUpdateDescriptorSets(ctx->device, ARRAY_COUNT(writes), writes, 0, NULL);
+}
+
+/* Where an encode has got to: the next mip, and the next row of blocks in it. */
+typedef struct EncodeCursor {
+    uint32_t level, row;
+} EncodeCursor;
+
+/* Records the encoder's dispatches from `at` on, mip after mip, until every
+ * mip is done or they have taken `*budget` texels (which goes down by what
+ * they take). A dispatch takes whole rows of workgroups, at least one, so
+ * a frame always gets somewhere. Returns whether every mip is done. */
+static bool record_encode(VkCommandBuffer cmd, const Pipeline* pipeline, VkDescriptorSet set, uint32_t group_h,
+                          uint32_t side, const EncoderPush* push, uint32_t mips, EncodeCursor* at, uint64_t* budget) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->handle);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 1, &e->set, 0, NULL);
-    for (uint32_t level = 0; level < mips; ++level) {
-        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EncoderPush), &push[level]);
-        vkCmdDispatch(cmd, (push[level].blocks_x + 7) / 8, (push[level].blocks_y + group_h - 1) / group_h, 1);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 1, &set, 0, NULL);
+    while (at->level < mips && *budget > 0) {
+        EncoderPush pc = push[at->level];
+        uint64_t row_texels = (uint64_t)pc.blocks_x * side * side;
+        uint64_t rows = *budget / row_texels + (*budget % row_texels != 0);
+        uint64_t left = pc.blocks_y - at->row;
+        if (rows < left) rows = (rows + group_h - 1) / group_h * group_h; /* whole workgroups */
+        if (rows > left) rows = left;
+        pc.first_row = at->row;
+        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EncoderPush), &pc);
+        vkCmdDispatch(cmd, (pc.blocks_x + 7) / 8, ((uint32_t)rows + group_h - 1) / group_h, 1);
+        uint64_t spent = rows * row_texels;
+        *budget = spent < *budget ? *budget - spent : 0;
+        at->row += (uint32_t)rows;
+        if (at->row == pc.blocks_y) {
+            ++at->level;
+            at->row = 0;
+        }
     }
-    /* The blocks, written by the shader, are read by the copy. */
+    return at->level == mips;
+}
+
+/* The blocks, written by the shader, are read by the copies that follow. */
+static void record_blocks_written(VkCommandBuffer cmd) {
     gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+}
+
+/* Records the copy of the blocks into the image (see record_copy) and, for
+ * the texture cache, into a buffer the CPU reads. */
+static void record_finish(VkCommandBuffer cmd, VkBuffer blocks, GpuImage* image, uint32_t mips,
+                          const VkBufferImageCopy* copies, VkBuffer readback, VkDeviceSize size) {
+    record_blocks_written(cmd);
+    record_copy(cmd, blocks, image, mips, copies);
+    if (readback) {
+        VkBufferCopy region = {.size = size};
+        vkCmdCopyBuffer(cmd, blocks, readback, 1, &region);
+        gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           VK_ACCESS_HOST_READ_BIT);
+    }
 }
 
 /* Uploads the pixels as RGBA8 with a mip chain (as texture_create does),
@@ -610,14 +662,11 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
 
     double start = window_time();
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
-    record_encode(ctx, cmd, e, pipeline, group_height(ctx, format), source.image.view, blocks.handle, push, mips);
-    record_copy(cmd, blocks.handle, &out->image, mips, copies);
-    if (keep) {
-        VkBufferCopy region = {.size = size};
-        vkCmdCopyBuffer(cmd, blocks.handle, readback.handle, 1, &region);
-        gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                           VK_ACCESS_HOST_READ_BIT);
-    }
+    write_encoder_set(ctx, e, e->set, source.image.view, blocks.handle);
+    EncodeCursor at = {0, 0};
+    uint64_t unlimited = UINT64_MAX;
+    record_encode(cmd, pipeline, e->set, group_height(ctx, format), block_side(format), push, mips, &at, &unlimited);
+    record_finish(cmd, blocks.handle, &out->image, mips, copies, keep ? readback.handle : VK_NULL_HANDLE, size);
     gpu_immediate_submit(ctx, cmd); /* waits, so the RGBA8 copy and the buffer can go */
     ctx->texture_encode_seconds += window_time() - start;
     if (keep) {
@@ -630,27 +679,220 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
     ctx->texture_bytes += size;
 }
 
-bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
-                            uint64_t cache_key, Texture* out) {
+/*
+ * Encoding in the background.
+ *
+ * Encoding every texture as a model loads keeps the screen still until the
+ * last one is done: seconds for a big model on a phone. Instead, the model
+ * can be shown at once with its textures as plain RGBA8 (which look the
+ * same, or better), and each is compressed over the next frames: the
+ * encoder's dispatches go into the frame's own command buffer, a share of
+ * them each frame (as many texels as the renderer's budget allows: it times
+ * them), reading the RGBA8 image the
+ * frame also draws with. Once the frame that copied the blocks into the
+ * compressed image has finished, the compressed image takes the RGBA8
+ * one's place (the renderer points the materials at it), and the RGBA8
+ * image goes once the frames still drawing with it have finished.
+ *
+ * The blocks are those encode() makes: the same pixels, the same mips, the
+ * same shader, only in more dispatches.
+ */
+typedef enum JobState {
+    JOB_WAITING,   /* nothing recorded yet */
+    JOB_ENCODING,  /* some dispatches recorded */
+    JOB_COPIED,    /* the copy into the compressed image is recorded */
+    JOB_RETIRING,  /* swapped: the RGBA8 image waits to be destroyed */
+} JobState;
+
+typedef struct TextureJob {
+    JobState state;
+    TextureBlockFormat format;
+    bool srgb;
+    uint64_t cache_key;
+    uint32_t width, height, mips;
+    EncoderPush push[MAX_MIPS];
+    VkBufferImageCopy copies[MAX_MIPS];
+    VkDeviceSize size;
+    EncodeCursor at;
+    /* Made when its first dispatch is recorded. */
+    VkDescriptorSet set;
+    GpuBuffer blocks, readback;
+    GpuImage compressed;
+    uint64_t visited;  /* the frame texture_job_step last saw it */
+    uint64_t recorded; /* the last frame that recorded commands for it */
+    GpuImage retired;  /* JOB_RETIRING: the RGBA8 image */
+} TextureJob;
+
+/* Frees the job's buffers and gives its set back. Its commands must have
+ * finished. */
+static void job_release(GpuContext* ctx, TextureJob* job) {
+    TextureEncoder* e = ctx->texture_encoder;
+    if (job->set) {
+        VK_CHECK(vkFreeDescriptorSets(ctx->device, e->pool, 1, &job->set));
+        job->set = VK_NULL_HANDLE;
+        --e->job_sets;
+    }
+    if (job->blocks.handle) gpu_buffer_destroy(ctx, &job->blocks);
+    if (job->readback.handle) gpu_buffer_destroy(ctx, &job->readback);
+}
+
+/* The job has just stopped being pending (swapped in, or freed before with
+ * its model): when the last swaps in, say how long they all took. */
+static void job_ended(GpuContext* ctx, bool swapped) {
+    --ctx->texture_jobs_pending;
+    if (swapped) ++ctx->texture_jobs_finished;
+    if (ctx->texture_jobs_pending > 0) return;
+    if (swapped) {
+        LOG_INFO("Textures: %u compressed in the background in %.2f s", ctx->texture_jobs_finished,
+                 window_time() - ctx->texture_jobs_started);
+    }
+    ctx->texture_jobs_finished = 0;
+}
+
+void texture_job_free(GpuContext* ctx, Texture* tex) {
+    TextureJob* job = tex->job;
+    if (!job) return;
+    job_release(ctx, job);
+    if (job->compressed.handle) gpu_image_destroy(ctx, &job->compressed);
+    if (job->retired.handle) gpu_image_destroy(ctx, &job->retired);
+    if (job->state != JOB_RETIRING) job_ended(ctx, false);
+    free(job);
+    tex->job = NULL;
+}
+
+/* Starts the job: its descriptor set, buffers and image. False if every set
+ * is taken: it waits for a later frame. */
+static bool job_start(GpuContext* ctx, TextureEncoder* e, TextureJob* job, const GpuImage* source) {
+    if (e->job_sets == JOB_SETS) return false;
+    VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                         .descriptorPool = e->pool,
+                                         .descriptorSetCount = 1,
+                                         .pSetLayouts = &e->set_layout};
+    VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &job->set));
+    ++e->job_sets;
+    gpu_buffer_create(ctx, job->size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &job->blocks);
+    if (job->cache_key && ctx->texture_cache) {
+        gpu_buffer_create(ctx, job->size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &job->readback);
+    }
+    gpu_image_create(ctx, (VkExtent2D){job->width, job->height}, job->mips, block_vk_format(job->format, job->srgb),
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                     &job->compressed);
+    write_encoder_set(ctx, e, job->set, source->view, job->blocks.handle);
+    job->state = JOB_ENCODING;
+    return true;
+}
+
+bool texture_job_step(GpuContext* ctx, VkCommandBuffer cmd, Texture* tex, uint64_t frame, uint64_t finished,
+                      uint64_t* budget) {
+    TextureJob* job = tex->job;
+    if (!job || job->visited == frame) return false; /* a model drawn twice is seen twice */
+    job->visited = frame;
+    switch (job->state) {
+        case JOB_RETIRING:
+            /* The frames that drew with the RGBA8 image were recorded
+             * before the swap. */
+            if (finished >= job->recorded) {
+                gpu_image_destroy(ctx, &job->retired);
+                free(job);
+                tex->job = NULL;
+            }
+            return false;
+        case JOB_COPIED: {
+            if (finished < job->recorded) return false;
+            if (job->readback.handle) {
+                texture_cache_store(ctx, job->cache_key, job->format, job->srgb, job->width, job->height, job->mips,
+                                    job->readback.mapped, job->size);
+            }
+            job_release(ctx, job);
+            ctx->texture_bytes += job->size;
+            ctx->texture_bytes -= rgba8_bytes(job->width, job->height);
+            job->retired = tex->image;
+            tex->image = job->compressed;
+            memset(&job->compressed, 0, sizeof(job->compressed));
+            job->state = JOB_RETIRING;
+            job->recorded = frame - 1; /* the last frame that may draw with the RGBA8 image */
+            job_ended(ctx, true);
+            return true;
+        }
+        case JOB_WAITING:
+        case JOB_ENCODING: {
+            if (*budget == 0) return false;
+            TextureEncoder* e = encoder_get(ctx);
+            const Pipeline* pipeline = encoder_pipeline(ctx, e, job->format, job->srgb);
+            if (job->state == JOB_WAITING && !job_start(ctx, e, job, &tex->image)) return false;
+            guard_arm(ctx);
+            bool done = record_encode(cmd, pipeline, job->set, group_height(ctx, job->format), block_side(job->format),
+                                      job->push, job->mips, &job->at, budget);
+            if (done) {
+                record_finish(cmd, job->blocks.handle, &job->compressed, job->mips, job->copies, job->readback.handle,
+                              job->size);
+                job->state = JOB_COPIED;
+            }
+            job->recorded = frame;
+            return false;
+        }
+    }
+    return false;
+}
+
+bool texture_job_pending(const Texture* tex) { return tex->job && tex->job->state != JOB_RETIRING; }
+
+/* texture_create_for_use, and with `later`, a texture that is drawn RGBA8
+ * until texture_job_step has compressed it. */
+static bool create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
+                           uint64_t cache_key, bool later, Texture* out) {
+    memset(out, 0, sizeof(*out));
     bool srgb = use == TEXTURE_USE_COLOR;
     TextureCompression c = (TextureCompression)ctx->texture_compression;
     double start = window_time();
     texture_astc_check(ctx, pixels, width, height, use);
     ctx->texture_bytes_rgba8 += rgba8_bytes(width, height);
-    bool compressed = false;
+    TextureBlockFormat format = TEXTURE_BLOCK_FORMAT_COUNT;
     if (c != TEXTURE_COMPRESSION_NONE) {
-        TextureBlockFormat format = choose_format(ctx, use, use != TEXTURE_USE_NORMAL && has_alpha(pixels, width * height));
-        if (format != TEXTURE_BLOCK_FORMAT_COUNT && format_usable(ctx, block_vk_format(format, srgb))) {
-            encode(ctx, pixels, width, height, format, srgb, cache_key, out);
-            compressed = true;
+        format = choose_format(ctx, use, use != TEXTURE_USE_NORMAL && has_alpha(pixels, width * height));
+        if (format != TEXTURE_BLOCK_FORMAT_COUNT && !format_usable(ctx, block_vk_format(format, srgb))) {
+            format = TEXTURE_BLOCK_FORMAT_COUNT;
         }
     }
-    if (!compressed) {
+    bool compressed = format != TEXTURE_BLOCK_FORMAT_COUNT;
+    if (compressed && !later) {
+        encode(ctx, pixels, width, height, format, srgb, cache_key, out);
+    } else {
         texture_create_rgba8(ctx, pixels, width, height, srgb, out);
         ctx->texture_bytes += out->image.mip_levels > 1 ? rgba8_bytes(width, height) : (uint64_t)width * height * 4;
     }
+    if (compressed && later) {
+        uint32_t mips = out->image.mip_levels;
+        if (mips > MAX_MIPS) FATAL("Texture too large to compress (%ux%u)", width, height);
+        TextureJob* job = calloc(1, sizeof(*job));
+        if (!job) FATAL("Out of memory");
+        job->format = format;
+        job->srgb = srgb;
+        job->cache_key = cache_key;
+        job->width = width;
+        job->height = height;
+        job->mips = mips;
+        job->size = block_layout(width, height, mips, format, job->push, job->copies);
+        out->job = job;
+        if (ctx->texture_jobs_pending++ == 0) {
+            ctx->texture_jobs_started = window_time();
+            ctx->texture_jobs_finished = 0;
+        }
+    }
     ctx->texture_create_seconds += window_time() - start;
     return compressed;
+}
+
+bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
+                            uint64_t cache_key, Texture* out) {
+    return create_for_use(ctx, pixels, width, height, use, cache_key, false, out);
+}
+
+bool texture_create_for_use_later(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height,
+                                  TextureUse use, uint64_t cache_key, Texture* out) {
+    return create_for_use(ctx, pixels, width, height, use, cache_key, ctx->texture_background, out);
 }
 
 /* PSNR of a summed squared error over `count` values of 0..255. */
@@ -682,7 +924,11 @@ void texture_astc_check(GpuContext* ctx, const uint8_t* pixels, uint32_t width, 
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback);
     double start = window_time();
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
-    record_encode(ctx, cmd, e, pipeline, group_height(ctx, format), source.image.view, blocks.handle, push, 1);
+    write_encoder_set(ctx, e, e->set, source.image.view, blocks.handle);
+    EncodeCursor at = {0, 0};
+    uint64_t unlimited = UINT64_MAX;
+    record_encode(cmd, pipeline, e->set, group_height(ctx, format), block_side(format), push, 1, &at, &unlimited);
+    record_blocks_written(cmd);
     VkBufferCopy region = {.size = size};
     vkCmdCopyBuffer(cmd, blocks.handle, readback.handle, 1, &region);
     gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,

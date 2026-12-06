@@ -97,6 +97,8 @@ layout(push_constant) uniform Push {
     uint offset;   // where its blocks start in `words`
     int width;     // its size in texels
     int height;
+    uint first_row; // the dispatch's first row of blocks: an encode in the
+                    // background takes a few rows a frame (texture_compress.c)
 } pc;
 
 // Each invocation's block, row by row (index y * BLOCK_W + x), in shared
@@ -1135,7 +1137,7 @@ uvec4 encode_astc() {
 }
 
 void main() {
-    uvec2 block = gl_GlobalInvocationID.xy;
+    uvec2 block = gl_GlobalInvocationID.xy + uvec2(0u, pc.first_row);
     if (block.x >= pc.blocks_x || block.y >= pc.blocks_y) return;
     load_block(block);
     if (FORMAT >= FORMAT_ASTC_FIRST) {

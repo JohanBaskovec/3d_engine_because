@@ -919,7 +919,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     const AppOptions* opts = &app->opts;
     Renderer* renderer = &app->renderer;
     renderer_init(renderer, window, opts->validation);
-    renderer->shadows.local_cache = !opts->no_shadow_cache;
+    renderer->shadows.cache = !opts->no_shadow_cache;
     GpuContext* ctx = &renderer->ctx;
     if (opts->astc_block) ctx->astc_block = opts->astc_block;
     if (opts->no_astc && ctx->texture_compression == TEXTURE_COMPRESSION_ASTC) {
@@ -1009,10 +1009,11 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     /* As the user sees it: the images of a phone held sideways are stored turned. */
     VkExtent2D size = renderer->render_extent;
     if ((renderer_aspect_ratio(renderer) > 1.0f) != (size.width > size.height)) size = (VkExtent2D){size.height, size.width};
-    append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u, ", size.width, size.height,
-           100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size);
+    /* Cascades and layers drawn this frame: the others in use were kept from before. */
+    append(text, sizeof(text), "%ux%u (%.0f%%), shadows %u x %u (%u drawn), ", size.width, size.height,
+           100.0f * renderer->render_scale, renderer->shadows.cascades, renderer->shadows.size,
+           renderer->shadows.cascades_drawn);
     if (renderer->shadows.local_size) {
-        /* Layers drawn this frame: the others in use were kept from before. */
         append(text, sizeof(text), "lights %u (%u drawn)", renderer->shadows.local_size, renderer->shadows.local_drawn);
     }
     else append(text, sizeof(text), "lights off");

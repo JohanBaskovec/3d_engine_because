@@ -51,6 +51,8 @@ static void create_layers(GpuContext* ctx, ShadowMap* out) {
     for (uint32_t i = 0; i < SHADOW_CASCADE_COUNT; ++i) {
         out->framebuffers[i] = framebuffer_create(ctx, out->render_pass, VK_NULL_HANDLE, out->layer_views[i], extent);
     }
+    out->cascade_ready = false; /* a new image: undefined, nothing kept */
+    memset(out->cascade_kept, 0, sizeof(out->cascade_kept));
 }
 
 static void destroy_layers(GpuContext* ctx, ShadowMap* sm) {
@@ -88,10 +90,13 @@ static void create_local_layers(GpuContext* ctx, ShadowMap* out) {
             framebuffer_create(ctx, out->render_pass, VK_NULL_HANDLE, out->local_layer_views[i], extent);
     }
     out->local_ready = false; /* a new image: undefined, nothing kept */
-    shadow_map_forget_local(out);
+    memset(out->local_kept, 0, sizeof(out->local_kept));
 }
 
-void shadow_map_forget_local(ShadowMap* sm) { memset(sm->local_kept, 0, sizeof(sm->local_kept)); }
+void shadow_map_forget(ShadowMap* sm) {
+    memset(sm->local_kept, 0, sizeof(sm->local_kept));
+    memset(sm->cascade_kept, 0, sizeof(sm->cascade_kept));
+}
 
 static void destroy_local_layers(GpuContext* ctx, ShadowMap* sm) {
     for (uint32_t i = 0; i < LOCAL_SHADOW_LAYERS; ++i) {
@@ -119,7 +124,7 @@ void shadow_map_create(GpuContext* ctx, ShadowMap* out) {
     out->render_pass = render_pass_create(ctx, NULL, &depth);
     create_layers(ctx, out);
     out->local_size = LOCAL_SHADOW_SIZE;
-    out->local_cache = true;
+    out->cache = true;
     create_local_layers(ctx, out);
 
     VkSamplerCreateInfo sampler = {
@@ -275,11 +280,17 @@ void shadow_compute_cascades(const ShadowMap* sm, const Camera* camera, float as
         radius = ceilf(radius * 16.0f) / 16.0f; /* hide float noise */
 
         /* Snap the centre to whole texels: moving the camera then slides the
-         * cascade by whole texels, so shadow edges don't crawl. */
+         * cascade by whole texels, so shadow edges don't crawl. Its depth
+         * too, so that a camera moving less than a texel leaves the cascade
+         * exactly as it was, and its kept depths can be used again (see
+         * shadow_record). Rounding down moves the box away from the sun:
+         * the far side still reaches every receiver, and the near side
+         * moves by less than its margin below. */
         float texel = 2.0f * radius / (float)sm->size;
         Vec3 c = transform_point(out->light_view, center);
         c.x = floorf(c.x / texel) * texel;
         c.y = floorf(c.y / texel) * texel;
+        c.z = floorf(c.z / texel) * texel;
 
         float near_plane_z = c.z + radius; /* closest to the sun */
         float far_plane_z = c.z - radius;
@@ -460,19 +471,96 @@ static void begin_layer(VkCommandBuffer cmd, const ShadowMap* sm, VkFramebuffer 
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 }
 
+/* FNV-1a, 64 bits: a cheap fingerprint of some bytes, continuing `h`. */
+static uint64_t hash_bytes(uint64_t h, const void* data, size_t size) {
+    const uint8_t* p = data;
+    for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+/* A fingerprint of everything that decides what a layer holds: the view
+ * from the light (and `extra`, what else the caster test reads), then each
+ * caster drawn into it (which primitive, with which material, from which
+ * buffers, where). If two frames give the same one, they'd draw the same
+ * depths, so the layer can be kept. False if a caster is skinned or
+ * morphed: its vertices change in place every frame, where no fingerprint
+ * of the draw would see it. */
+static bool layer_signature(const Renderer* r, Mat4 view_proj, const void* extra, size_t extra_size, CasterTest test,
+                            const void* user, uint32_t layer, uint64_t* out) {
+    uint64_t h = 14695981039346656037ull;
+    h = hash_bytes(h, &view_proj, sizeof(Mat4));
+    h = hash_bytes(h, extra, extra_size);
+    for (uint32_t i = 0; i < r->draw_count; ++i) {
+        const FrameDraw* fd = &r->draws[i];
+        if (!material_is_solid(fd->material) || !test(fd, user, layer)) continue;
+        if (fd->deformed) return false;
+        h = hash_bytes(h, &fd->primitive, sizeof(fd->primitive));
+        h = hash_bytes(h, &fd->material, sizeof(fd->material));
+        h = hash_bytes(h, &fd->world, sizeof(Mat4));
+        h = hash_bytes(h, &fd->vertex_buffer, sizeof(fd->vertex_buffer));
+        h = hash_bytes(h, &fd->index_buffer, sizeof(fd->index_buffer));
+        h = hash_bytes(h, &fd->vertex_offset, sizeof(fd->vertex_offset));
+    }
+    *out = h;
+    return true;
+}
+
+/* One layer between being sampled and being drawn. Its old contents are
+ * dropped (UNDEFINED): it's about to be cleared. The other layers keep
+ * theirs, which is the point. */
+static void layer_to_draw(VkCommandBuffer cmd, VkImage image, uint32_t layer) {
+    gpu_image_barrier_layers(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1, k_readers,
+                             VK_ACCESS_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+}
+
+static void layer_to_sample(VkCommandBuffer cmd, VkImage image, uint32_t layer) {
+    gpu_image_barrier_layers(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1,
+                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, k_readers, VK_ACCESS_SHADER_READ_BIT,
+                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
 void shadow_record(Renderer* r, VkCommandBuffer cmd, const ShadowCascades* cascades, bool draw_casters) {
     ShadowMap* sm = &r->shadows;
+    sm->cascades_drawn = 0;
     if (!draw_casters) {
+        /* Every layer to the layout the descriptor promises, contents
+         * dropped. */
         barrier_unused(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
+        sm->cascade_ready = true;
+        memset(sm->cascade_kept, 0, sizeof(sm->cascade_kept));
         return;
     }
-    barrier_to_draw(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
+    if (!sm->cascade_ready) {
+        barrier_unused(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
+        sm->cascade_ready = true;
+    }
+    /* As for the local lights' layers (see shadow_record_local): a cascade
+     * is drawn again only if its fingerprint changed. The cascades follow
+     * the camera, so that is every frame it moves; a still camera over a
+     * still scene draws none. Besides the view, the caster test reads the
+     * cascade's box, which goes in the fingerprint too. */
     for (uint32_t c = 0; c < sm->cascades; ++c) {
+        struct {
+            Vec2 box_min, box_max;
+            float far_z;
+        } extra = {cascades->box_min[c], cascades->box_max[c], cascades->far_z[c]};
+        uint64_t signature = 0;
+        bool stable = layer_signature(r, cascades->view_proj[c], &extra, sizeof(extra), cascade_caster, cascades, c,
+                                      &signature);
+        if (sm->cache && stable && sm->cascade_kept[c] && sm->cascade_signature[c] == signature) continue;
+        layer_to_draw(cmd, sm->image.handle, c);
         begin_layer(cmd, sm, sm->framebuffers[c], sm->size);
         record_casters(r, cmd, cascades->view_proj[c], cascade_caster, cascades, c);
         vkCmdEndRenderPass(cmd);
+        layer_to_sample(cmd, sm->image.handle, c);
+        sm->cascade_kept[c] = stable;
+        sm->cascade_signature[c] = signature;
+        ++sm->cascades_drawn;
     }
-    barrier_to_sample(cmd, sm->image.handle, SHADOW_CASCADE_COUNT);
 }
 
 /* A caster in a local light's layer: inside the layer's view, and not
@@ -506,55 +594,6 @@ static bool local_caster(const FrameDraw* fd, const void* user, uint32_t layer) 
     return box_visible(planes, fd->world_min, fd->world_max);
 }
 
-/* FNV-1a, 64 bits: a cheap fingerprint of some bytes, continuing `h`. */
-static uint64_t hash_bytes(uint64_t h, const void* data, size_t size) {
-    const uint8_t* p = data;
-    for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
-    return h;
-}
-
-/* A fingerprint of everything that decides what a layer holds: the view
- * from the light, then each caster drawn into it (which primitive, with
- * which material, from which buffers, where). If two frames give the same
- * one, they'd draw the same depths, so the layer can be kept. False if a
- * caster is skinned or morphed: its vertices change in place every frame,
- * where no fingerprint of the draw would see it. */
-static bool layer_signature(const Renderer* r, const LocalShadows* local, uint32_t layer, uint64_t* out) {
-    uint64_t h = 14695981039346656037ull;
-    h = hash_bytes(h, &local->view_proj[layer], sizeof(Mat4));
-    for (uint32_t i = 0; i < r->draw_count; ++i) {
-        const FrameDraw* fd = &r->draws[i];
-        if (!material_is_solid(fd->material) || !local_caster(fd, local, layer)) continue;
-        if (fd->deformed) return false;
-        h = hash_bytes(h, &fd->primitive, sizeof(fd->primitive));
-        h = hash_bytes(h, &fd->material, sizeof(fd->material));
-        h = hash_bytes(h, &fd->world, sizeof(Mat4));
-        h = hash_bytes(h, &fd->vertex_buffer, sizeof(fd->vertex_buffer));
-        h = hash_bytes(h, &fd->index_buffer, sizeof(fd->index_buffer));
-        h = hash_bytes(h, &fd->vertex_offset, sizeof(fd->vertex_offset));
-    }
-    *out = h;
-    return true;
-}
-
-/* One layer between being sampled and being drawn. Its old contents are
- * dropped (UNDEFINED): it's about to be cleared. The other layers keep
- * theirs, which is the point. */
-static void layer_to_draw(VkCommandBuffer cmd, VkImage image, uint32_t layer) {
-    gpu_image_barrier_layers(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1, k_readers,
-                             VK_ACCESS_SHADER_READ_BIT,
-                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-}
-
-static void layer_to_sample(VkCommandBuffer cmd, VkImage image, uint32_t layer) {
-    gpu_image_barrier_layers(cmd, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1,
-                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, k_readers, VK_ACCESS_SHADER_READ_BIT,
-                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-}
-
 void shadow_record_local(Renderer* r, VkCommandBuffer cmd, const LocalShadows* local) {
     ShadowMap* sm = &r->shadows;
     sm->local_drawn = 0;
@@ -573,8 +612,8 @@ void shadow_record_local(Renderer* r, VkCommandBuffer cmd, const LocalShadows* l
      * layer about to be drawn: layer_to_draw waits for that. */
     for (uint32_t layer = 0; layer < local->layer_count; ++layer) {
         uint64_t signature = 0;
-        bool stable = layer_signature(r, local, layer, &signature);
-        if (sm->local_cache && stable && sm->local_kept[layer] && sm->local_signature[layer] == signature) continue;
+        bool stable = layer_signature(r, local->view_proj[layer], NULL, 0, local_caster, local, layer, &signature);
+        if (sm->cache && stable && sm->local_kept[layer] && sm->local_signature[layer] == signature) continue;
         layer_to_draw(cmd, sm->local_image.handle, layer);
         begin_layer(cmd, sm, sm->local_framebuffers[layer], sm->local_size);
         record_casters(r, cmd, local->view_proj[layer], local_caster, local, layer);

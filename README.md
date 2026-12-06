@@ -40,7 +40,8 @@ Current state:
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
   diffuse light and roughness-dependent reflections from every direction
 - A directional sun with cascaded shadow maps (soft-edged, stable while the camera moves,
-  alpha-masked materials cast cut-out shadows)
+  alpha-masked materials cast cut-out shadows), each cascade kept from frame to frame while
+  neither it nor its casters move
 - Any number of point, spot and extra directional lights, from code or from glTF files
   (`KHR_lights_punctual`). The lights that matter most to the view cast shadows too: a
   perspective shadow map per spot light, six (a cube) per point light, kept from frame to
@@ -223,7 +224,7 @@ ctest --test-dir build
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
 | `--no-light-shadows` | Point and spot lights cast no shadows, whatever the preset |
-| `--no-shadow-cache` | Draw every light shadow layer every frame, even where nothing moved (to compare with the cache) |
+| `--no-shadow-cache` | Draw every shadow cascade and light shadow layer every frame, even where nothing moved (to compare with the cache) |
 | `--ao-radius X`   | Ambient occlusion radius in world units (default: fitted to the scene; 0 = off) |
 | `--ao-power X`    | Ambient occlusion strength (default 2)               |
 | `--show-ao`       | Display the ambient occlusion buffer (debug view)    |
@@ -1072,8 +1073,8 @@ they come.
    0. **Deformation**: one compute dispatch per skinned or morphed primitive writes its posed
       vertices (`skin.comp`).
    1. **Shadows**: one depth-only render per cascade, then one per light shadow layer (a spot
-      light's map, or a point light's cube face) whose light or casters changed since it was
-      last drawn (`shadows.c`).
+      light's map, or a point light's cube face), each only if its view or casters changed
+      since it was last drawn (`shadows.c`).
    1b. **Light probes** (only while they bake, a few frames after a model loads or the sun
       moves): a batch of probes, each drawn six times into small tiles of an atlas, then a
       compute dispatch sums each into the probe grid, with a map of how far it can see
@@ -1769,8 +1770,15 @@ Point and spot lights get shadow maps too, from a second depth array image of 16
   one may get its buffers and addresses), as does reloading the shaders. Layers are handed out
   again every frame, so a light that moves to another layer simply finds a fingerprint that
   isn't its own and draws. The kept depths are exactly the ones a redraw would give, so the
-  picture is the same with `--no-shadow-cache`. The sun's cascades follow the camera, so they
-  are redrawn every frame.
+  picture is the same with `--no-shadow-cache`.
+- **Keeping cascades**: the sun's cascades are kept the same way, each with a fingerprint of
+  its view, the box its casters are culled against and its casters. They follow the camera,
+  but in whole texels: a cascade's centre is snapped to its texel grid, across and (since
+  keeping them) along the light, so a camera that moves less than a texel leaves its matrix,
+  and so its fingerprint, exactly as it was. A still camera over a still scene draws no
+  cascade at all (the chess scene's shadow pass takes 0.0 ms), and a slowly moving one keeps
+  the far cascades, whose texels are large, for a few frames at a time. `--stats` shows how
+  many were drawn.
 
 ## How volumetric fog works
 
@@ -2838,8 +2846,7 @@ vertex.
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Light shadow layers: kept apart for still and moving casters (the still ones drawn once
   into a cached layer, copied into the frame's before the moving ones are drawn over them), so
-  a walking character doesn't make a lamp redraw the furniture; and the sun's far cascades
-  kept too, redrawn only when the camera has moved a texel's worth
+  a walking character doesn't make a lamp redraw the furniture (the sun's cascades too)
 - Clustered lighting: tighter lists (test each cluster's box against the sphere, not just the
   projected rectangle), building them in a compute shader, and clustering the light probes and
   decals too

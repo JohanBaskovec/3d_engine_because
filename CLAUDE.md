@@ -188,10 +188,11 @@ works, slowly: the demo runs at about 8 fps.
   pixel-identical; a test with one needs a scene where something stands between it and a
   surface (the Lamp's stand, or a few boxes around a light in a hand-written glTF). Layers
   are kept between frames while their fingerprint (the view, the casters and where they are,
-  `layer_signature`) doesn't change: anything new that changes what a layer draws must go in
-  the fingerprint, or force a redraw (as skinned casters do, `FrameDraw.deformed`). Compare
-  with `--no-shadow-cache` (must be identical), and check the drawn count in `--stats` (0 on
-  the still chess scene).
+  `layer_signature`) doesn't change, and so are the sun's cascades (`shadow_record`):
+  anything new that changes what a layer or cascade draws must go in the fingerprint, or
+  force a redraw (as skinned casters do, `FrameDraw.deformed`, and texture swaps,
+  `shadow_map_forget`). Compare with `--no-shadow-cache` (must be identical), and check the
+  drawn counts in `--stats` (cascades and lights, 0 on the still chess scene).
 - **Fog** (`fog.c`): off unless `--fog` or F, so pixel checks run without it and stay
   comparable. It marches the depth buffer at half resolution (medium: a quarter, and without
   the point and spot lights' shadows) and composites at the end of the

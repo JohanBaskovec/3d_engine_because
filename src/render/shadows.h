@@ -78,6 +78,13 @@ typedef struct ShadowMap {
     VkRenderPass render_pass; /* depth only, cleared and kept */
     VkFramebuffer framebuffers[SHADOW_CASCADE_COUNT]; /* one per layer */
     VkSampler sampler; /* depth comparison sampler (sampler2DArrayShadow) */
+    /* The cascades' cache, as the local layers' below: cascade_ready once
+     * every layer is in the layout the shaders read, and what each cascade
+     * was last drawn with, valid while cascade_kept[c]. */
+    bool cascade_ready;
+    bool cascade_kept[SHADOW_CASCADE_COUNT];
+    uint64_t cascade_signature[SHADOW_CASCADE_COUNT];
+    uint32_t cascades_drawn; /* last frame (the rest in use were kept) */
     Pipeline opaque_pipeline; /* depth only, no fragment shader */
     Pipeline masked_pipeline; /* alpha-tested */
 
@@ -90,7 +97,7 @@ typedef struct ShadowMap {
     /* The cache: what each layer was last drawn with (a hash of its view and
      * casters), valid while local_kept[layer]; local_ready once the image
      * has been put in the layout the shaders read it in. */
-    bool local_cache; /* on unless --no-shadow-cache */
+    bool cache; /* both caches: on unless --no-shadow-cache */
     bool local_ready;
     bool local_kept[LOCAL_SHADOW_LAYERS];
     uint64_t local_signature[LOCAL_SHADOW_LAYERS];
@@ -106,9 +113,9 @@ bool shadow_map_set_quality(GpuContext* ctx, ShadowMap* sm, uint32_t cascades, u
 /* The size of each local shadow layer (0 = no local shadows). As above: a
  * new image, so only while the GPU is idle, then rewrite the descriptor. */
 bool shadow_map_set_local_size(GpuContext* ctx, ShadowMap* sm, uint32_t size);
-/* Every local layer is drawn again next frame (a model went away, the
- * shaders changed). */
-void shadow_map_forget_local(ShadowMap* sm);
+/* Every cascade and local layer is drawn again next frame (a model went
+ * away, the shaders or a texture changed). */
+void shadow_map_forget(ShadowMap* sm);
 /* Pipelines use the mesh pipelines' descriptor set layouts (set 1 = material). */
 void shadow_map_create_pipelines(GpuContext* ctx, ShadowMap* sm, const VkDescriptorSetLayout set_layouts[2]);
 void shadow_map_destroy_pipelines(GpuContext* ctx, ShadowMap* sm);

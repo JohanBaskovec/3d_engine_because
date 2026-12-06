@@ -573,7 +573,7 @@ void renderer_set_ssr(Renderer* r, bool on) {
 }
 
 void renderer_forget_previous_draws(Renderer* r) { r->previous_queue_count = r->previous_draw_count = 0; }
-void renderer_forget_cached_shadows(Renderer* r) { shadow_map_forget_local(&r->shadows); }
+void renderer_forget_cached_shadows(Renderer* r) { shadow_map_forget(&r->shadows); }
 
 void renderer_set_taa(Renderer* r, bool on) {
     if (on == r->use_taa) return;
@@ -954,7 +954,7 @@ void renderer_watch_shaders(Renderer* r) {
     uint32_t rebuilt = pipeline_reload_changed(&r->ctx);
     if (rebuilt) {
         LOG_INFO("Shaders reloaded: %u pipeline%s made again", rebuilt, rebuilt == 1 ? "" : "s");
-        shadow_map_forget_local(&r->shadows); /* the shadow pipelines may draw differently now */
+        shadow_map_forget(&r->shadows); /* the shadow pipelines may draw differently now */
     }
 }
 

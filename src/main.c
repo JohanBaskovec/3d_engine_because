@@ -61,6 +61,8 @@ static void print_usage(const char* exe) {
            "                    only (I toggles them)\n"
            "  --no-texture-compression  keep material textures RGBA8 instead of\n"
            "                    block-compressing them as they load (BC or ETC2)\n"
+           "  --no-texture-cache  compress textures every time instead of keeping them\n"
+           "                    on disk for the next load\n"
            "  --play            start in play mode: walk the model around (needs walk and\n"
            "                    run cycles; N reaches it after the blend)\n",
            exe);
@@ -166,6 +168,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.no_probes = true;
         } else if (strcmp(argv[i], "--no-texture-compression") == 0) {
             opts.no_texture_compression = true;
+        } else if (strcmp(argv[i], "--no-texture-cache") == 0) {
+            opts.no_texture_cache = true;
         } else if (strcmp(argv[i], "--no-oit") == 0) {
             opts.no_oit = true;
         } else if (strcmp(argv[i], "--ssr") == 0) {

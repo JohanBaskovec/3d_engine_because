@@ -19,7 +19,8 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   NDK and CMake versions named in `android/app/build.gradle.kts`). CI (`.github/workflows/build.yml`)
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
-  blending, gait measurement, the play-mode character, collision, foot IK, light clusters). Add tests there for new CPU-side math.
+  blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
+  texture cache). Add tests there for new CPU-side math.
 
 ## Running without a display
 
@@ -161,7 +162,11 @@ works, slowly: the demo runs at about 8 fps.
   encoder indexes no local or constant array with a variable (the Adreno 618 lost the device
   loading a model with the first version, most likely there): keep it that way. If a run dies while compressing, the next one turns
   compression off (`texture_compression_guard_open`; the marker is in the cache folder,
-  `~/.cache/engine` on desktop).
+  `~/.cache/engine` on desktop). Compressed textures are cached there too
+  (`texture_cache.c`, keyed by the image files and the encoder's hash): a second run reads them
+  back instead of encoding, which must give the same pixels, so a change to the cache should
+  be checked with an empty cache, a full one and `--no-texture-cache`. Images are decoded on
+  worker threads (`image_decoder.c`), which must not log.
 - **Light probes** (`probes.c`): on for loaded models on medium and high. They bake over a
   few dozen frames after a model loads, and the shading only switches to them once the bake
   is complete, so a screenshot taken before the log says "Light probes: N baked" shows the

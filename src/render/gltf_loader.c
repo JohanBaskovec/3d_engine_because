@@ -11,7 +11,9 @@
 #include "core/file.h"
 #include "core/log.h"
 #include "render/geometry.h"
+#include "render/image_decoder.h"
 #include "render/renderer.h"
+#include "render/texture_cache.h"
 #include "render/texture_compress.h"
 #include "stb/stb_image.h"
 
@@ -58,6 +60,15 @@ typedef struct LoadContext {
 
     PackedTexture* packed;
     uint32_t packed_count, packed_capacity;
+
+    /* Each image's file, read once (image_file), and the images being decoded
+     * on worker threads: image index -> job (-1 = none). */
+    const void** image_files;
+    size_t* image_sizes;
+    void** image_owned; /* what to free, for files read from disk */
+    bool* image_read;
+    int32_t* image_job;
+    ImageDecoder* decoder;
 } LoadContext;
 
 /* ---------------------------------------------------------------------------
@@ -114,13 +125,99 @@ static const void* image_bytes(LoadContext* lc, const cgltf_image* image, size_t
     return *owned;
 }
 
+/* An image's file (PNG, JPEG), read the first time it's asked for and kept
+ * until the model has loaded. NULL if it can't be read. */
+static const void* image_file(LoadContext* lc, const cgltf_image* image, size_t* size) {
+    cgltf_size i = cgltf_image_index(lc->data, image);
+    if (!lc->image_read[i]) {
+        lc->image_read[i] = true;
+        lc->image_files[i] = image_bytes(lc, image, &lc->image_sizes[i], &lc->image_owned[i]);
+    }
+    *size = lc->image_sizes[i];
+    return lc->image_files[i];
+}
+
+/* The cache key of a texture made from one image file, used one way. */
+static uint64_t image_cache_key(const void* bytes, size_t size, TextureUse use) {
+    return texture_hash(bytes, size, 1 + (uint64_t)use);
+}
+
 static bool load_image(LoadContext* lc, const cgltf_image* image, TextureUse use, Texture* out) {
     size_t size = 0;
-    void* owned = NULL;
-    const void* bytes = image_bytes(lc, image, &size, &owned);
-    bool ok = bytes && texture_load_from_memory(&lc->r->ctx, bytes, size, use, out);
-    free(owned);
+    const void* bytes = image_file(lc, image, &size);
+    if (!bytes) return false;
+    /* Compressed before? Then the image needn't even be decoded. */
+    GpuContext* ctx = &lc->r->ctx;
+    uint64_t key = image_cache_key(bytes, size, use);
+    if (texture_cache_load(ctx, key, out)) return true;
+
+    double start = window_time();
+    int w = 0, h = 0, channels = 0;
+    cgltf_size index = cgltf_image_index(lc->data, image);
+    stbi_uc* pixels = NULL;
+    if (lc->decoder && lc->image_job[index] >= 0) {
+        pixels = image_decoder_take(lc->decoder, (uint32_t)lc->image_job[index], &w, &h);
+        lc->image_job[index] = -1; /* taken: another use decodes it again */
+    } else {
+        pixels = stbi_load_from_memory(bytes, (int)size, &w, &h, &channels, STBI_rgb_alpha);
+    }
+    ctx->texture_decode_seconds += window_time() - start;
+    if (!pixels) {
+        LOG_WARN("Could not decode image %zu", (size_t)index);
+        return false;
+    }
+    uint32_t max_dim = ctx->properties.limits.maxImageDimension2D;
+    bool ok = (uint32_t)w <= max_dim && (uint32_t)h <= max_dim;
+    if (ok) texture_create_for_use(ctx, pixels, (uint32_t)w, (uint32_t)h, use, key, out);
+    else LOG_WARN("Image is %dx%d, larger than the device limit of %u", w, h, max_dim);
+    stbi_image_free(pixels);
     return ok;
+}
+
+/* Starts decoding, on worker threads, the images the materials' main
+ * textures will need, in the order load_materials asks for them, but not
+ * those the texture cache already has. (Extension textures are packed
+ * from several images, and decoded as they're needed.) */
+static void prefetch_images(LoadContext* lc) {
+    const cgltf_data* data = lc->data;
+    uint32_t count = 0;
+    const void** bytes = malloc(sizeof(void*) * (data->images_count + 1));
+    size_t* sizes = malloc(sizeof(size_t) * (data->images_count + 1));
+    if (!bytes || !sizes) FATAL("Out of memory");
+    for (cgltf_size i = 0; i < data->materials_count; ++i) {
+        const cgltf_material* m = &data->materials[i];
+        const cgltf_texture_view* views[5] = {NULL};
+        TextureUse uses[5] = {TEXTURE_USE_COLOR, TEXTURE_USE_DATA, TEXTURE_USE_NORMAL, TEXTURE_USE_DATA,
+                              TEXTURE_USE_COLOR};
+        if (m->has_pbr_metallic_roughness) {
+            views[0] = &m->pbr_metallic_roughness.base_color_texture;
+            views[1] = &m->pbr_metallic_roughness.metallic_roughness_texture;
+        } else if (m->has_pbr_specular_glossiness) {
+            views[0] = &m->pbr_specular_glossiness.diffuse_texture;
+        }
+        views[2] = &m->normal_texture;
+        views[3] = &m->occlusion_texture;
+        views[4] = &m->emissive_texture;
+        for (int v = 0; v < 5; ++v) {
+            if (!views[v] || !views[v]->texture || !views[v]->texture->image) continue;
+            const cgltf_texture_view* view = views[v];
+            int texcoord = view->has_transform && view->transform.has_texcoord ? view->transform.texcoord : view->texcoord;
+            if (texcoord != 0) continue; /* skipped by view_image */
+            const cgltf_image* image = view->texture->image;
+            cgltf_size index = cgltf_image_index(data, image);
+            if (lc->image_job[index] >= 0) continue;
+            size_t size = 0;
+            const void* file = image_file(lc, image, &size);
+            if (!file || texture_cache_has(&lc->r->ctx, image_cache_key(file, size, uses[v]))) continue;
+            lc->image_job[index] = (int32_t)count;
+            bytes[count] = file;
+            sizes[count] = size;
+            ++count;
+        }
+    }
+    if (count > 1) lc->decoder = image_decoder_start(bytes, sizes, count); /* one: decode it in place */
+    free(bytes);
+    free(sizes);
 }
 
 static VkSamplerAddressMode to_vk_wrap(cgltf_wrap_mode mode) {
@@ -258,11 +355,31 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
         }
     }
 
-    /* Decode each image once, as RGBA. */
+    /* Each source image's file, read once. */
+    const void* bytes[4] = {0};
+    size_t sizes[4] = {0};
+    for (int c = 0; c < 4; ++c) {
+        if (!images[c]) continue;
+        for (int d = 0; d < c && !bytes[c]; ++d) {
+            if (images[d] == images[c]) bytes[c] = bytes[d], sizes[c] = sizes[d];
+        }
+        if (!bytes[c]) bytes[c] = image_file(lc, images[c], &sizes[c]);
+    }
+    /* Named in the texture cache by its sources' files and channels. */
+    uint64_t parts[4 * 2 + 2] = {0x9ac4ed, (uint64_t)use};
+    for (int c = 0; c < 4; ++c) {
+        parts[2 + c * 2] = bytes[c] ? texture_hash(bytes[c], sizes[c], 0) : 0;
+        parts[3 + c * 2] = (uint64_t)key.channel[c];
+    }
+    uint64_t cache_key = texture_hash(parts, sizeof(parts), 2);
+    Texture cached;
+    bool from_cache = texture_cache_load(&lc->r->ctx, cache_key, &cached);
+
+    /* Otherwise decode each image once, as RGBA. */
     stbi_uc* pixels[4] = {0};
     int widths[4] = {0}, heights[4] = {0};
     int out_w = 0, out_h = 0;
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < 4 && !from_cache; ++c) {
         if (!images[c]) continue;
         for (int d = 0; d < c; ++d) {
             if (images[d] == images[c]) {
@@ -271,14 +388,12 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
             }
         }
         if (!pixels[c]) {
-            size_t size = 0;
-            void* owned = NULL;
-            const void* bytes = image_bytes(lc, images[c], &size, &owned);
             int channels = 0;
             double start = window_time();
-            if (bytes) pixels[c] = stbi_load_from_memory(bytes, (int)size, &widths[c], &heights[c], &channels, 4);
+            if (bytes[c]) {
+                pixels[c] = stbi_load_from_memory(bytes[c], (int)sizes[c], &widths[c], &heights[c], &channels, 4);
+            }
             lc->r->ctx.texture_decode_seconds += window_time() - start;
-            free(owned);
             if (!pixels[c]) {
                 LOG_WARN("Could not decode image %d for packing", key.image[c]);
                 continue;
@@ -287,9 +402,10 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
         if (widths[c] > out_w) out_w = widths[c];
         if (heights[c] > out_h) out_h = heights[c];
     }
-
     int32_t index = -1;
-    if (out_w > 0) {
+    if (from_cache) {
+        index = (int32_t)model_builder_add_texture(&lc->builder, cached);
+    } else if (out_w > 0) {
         stbi_uc* out = malloc((size_t)out_w * (size_t)out_h * 4);
         if (!out) FATAL("Out of memory");
         for (int y = 0; y < out_h; ++y) {
@@ -309,7 +425,7 @@ static MaterialTexture pack_textures(LoadContext* lc, const PackSource sources[4
             }
         }
         Texture texture;
-        texture_create_for_use(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, use, &texture);
+        texture_create_for_use(&lc->r->ctx, out, (uint32_t)out_w, (uint32_t)out_h, use, cache_key, &texture);
         index = (int32_t)model_builder_add_texture(&lc->builder, texture);
         free(out);
     }
@@ -945,6 +1061,7 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
     uint64_t texture_bytes = r->ctx.texture_bytes, texture_bytes_rgba8 = r->ctx.texture_bytes_rgba8;
     double decode_seconds = r->ctx.texture_decode_seconds, create_seconds = r->ctx.texture_create_seconds;
     double encode_seconds = r->ctx.texture_encode_seconds;
+    uint32_t cache_hits = r->ctx.texture_cache_hits;
     model_builder_init(&lc.builder);
     lc.builder.keep_geometry = keep_geometry;
     for (int space = 0; space < TEXTURE_USE_COUNT; ++space) {
@@ -953,6 +1070,15 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
         if (!lc.image_textures[space] || !lc.image_attempted[space]) FATAL("Out of memory");
         for (cgltf_size i = 0; i < data->images_count; ++i) lc.image_textures[space][i] = -1;
     }
+    lc.image_files = calloc(data->images_count + 1, sizeof(void*));
+    lc.image_sizes = calloc(data->images_count + 1, sizeof(size_t));
+    lc.image_owned = calloc(data->images_count + 1, sizeof(void*));
+    lc.image_read = calloc(data->images_count + 1, sizeof(bool));
+    lc.image_job = malloc(sizeof(int32_t) * (data->images_count + 1));
+    if (!lc.image_files || !lc.image_sizes || !lc.image_owned || !lc.image_read || !lc.image_job) {
+        FATAL("Out of memory");
+    }
+    for (cgltf_size i = 0; i < data->images_count; ++i) lc.image_job[i] = -1;
     lc.mesh_first_prim = calloc(data->meshes_count + 1, sizeof(uint32_t));
     lc.mesh_prim_count = calloc(data->meshes_count + 1, sizeof(uint32_t));
     if (!lc.mesh_first_prim || !lc.mesh_prim_count) FATAL("Out of memory");
@@ -971,7 +1097,15 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
         load_skins(&lc);
         load_animations(&lc);
     }
+    prefetch_images(&lc);
     load_materials(&lc);
+    image_decoder_finish(lc.decoder);
+    for (cgltf_size i = 0; i < data->images_count; ++i) free(lc.image_owned[i]);
+    free(lc.image_files);
+    free(lc.image_sizes);
+    free(lc.image_owned);
+    free(lc.image_read);
+    free(lc.image_job);
     load_meshes(&lc);
     add_scene(&lc);
 
@@ -986,11 +1120,12 @@ static bool load(Renderer* r, const char* path, Model* out, bool keep_geometry) 
                  triangles, window_time() - start);
         if (out->texture_count) {
             const double mib = 1.0 / (1024.0 * 1024.0);
-            LOG_INFO("  Textures: %.1f MiB, compression %s (%.1f MiB as RGBA8); %.2f s decoding images, "
-                     "%.2f s making textures (%.2f s of it encoding)",
+            LOG_INFO("  Textures: %.1f MiB, compression %s (%.1f MiB as RGBA8), %u of %u from the cache; "
+                     "%.2f s decoding images, %.2f s making textures (%.2f s of it encoding)",
                      (double)(r->ctx.texture_bytes - texture_bytes) * mib,
                      texture_compression_name((TextureCompression)r->ctx.texture_compression),
                      (double)(r->ctx.texture_bytes_rgba8 - texture_bytes_rgba8) * mib,
+                     r->ctx.texture_cache_hits - cache_hits, out->texture_count,
                      r->ctx.texture_decode_seconds - decode_seconds, r->ctx.texture_create_seconds - create_seconds,
                      r->ctx.texture_encode_seconds - encode_seconds);
         }

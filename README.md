@@ -68,6 +68,8 @@ Current state:
   its draws use the full shader (the same picture) until it's ready
 - Block-compressed textures, encoded on the GPU as a model loads: BC1/BC3/BC5 on desktop GPUs,
   ETC2/EAC on phones, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363)
+- A texture cache on disk, so a model's textures are only compressed the first time it loads,
+  and images decoded on worker threads
 - Shader variants: the mesh shader is specialized per draw (Vulkan specialization constants),
   so surfaces that don't use the material extensions, light probes or light shadows run a
   smaller shader, which phone GPUs shade faster
@@ -198,6 +200,7 @@ ctest --test-dir build
 | `--fog AMOUNT`    | Start with volumetric fog: about how many times light dims by e over the shadow distance (1: haze, 3: thick; default off, and F turns it on at 1) |
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
 | `--no-texture-compression` | Keep a model's textures RGBA8 instead of block-compressing them as they load |
+| `--no-texture-cache` | Compress a model's textures on every load instead of keeping them on disk for the next |
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
@@ -424,6 +427,8 @@ src/render/
   render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
   texture_compress  Block compression of material textures as they load (BC or ETC2, in compute)
+  texture_cache     Compressed textures kept on disk, so a model is compressed only once
+  image_decoder     A model's images (PNG, JPEG) decoded on worker threads while textures are made
   environment       HDR panorama loading, compute-shader baking of the lighting maps
   shadows           Cascade fitting, shadow map resources and the shadow pass
   ssao              Screen-space ambient occlusion and its blur (compute)
@@ -580,6 +585,30 @@ is encoded and removed once four frames have finished after the last (or at a no
 run that starts and finds it knows the last one died compressing textures, and turns compression
 off with a warning in the log. The marker holds the driver's version and a hash of the encoder,
 so a driver update or a new encoder tries again.
+
+**The texture cache** makes the cost a one-off. Encoded blocks are already the size they take on
+the GPU, so reading them back from disk is much faster than making them: once a texture is
+compressed, its blocks (every mip's) go into a file in the cache folder, next to the pipeline
+cache (`texture_<key>.bin`), and the next load copies them straight into the image. On lavapipe
+Sponza's textures then take 0.08 s instead of 1.9. The key is a hash of the texture's source
+as the glTF has it: the image file's bytes (and how it is used: colour, data or normal map),
+or for a packed texture its sources' bytes and channels, mixed with the format family and the
+encoder's hash, so a new encoder starts afresh. Hashing the file rather than the decoded
+pixels means a cached texture skips decoding the PNG or JPEG too. An index
+(`texture_index.bin`) lists the files with their size and when each was last used, and keeps
+the folder under a limit (1 GiB on desktop, 256 MiB on phones) by removing the least recently
+used; it is rewritten on every change, because Android can stop the app at any time without
+warning. `--no-texture-cache` turns it off. Its eviction is unit-tested.
+
+**Decoding on several cores.** PNG and JPEG decoding is plain CPU work, independent for each
+image. Before the materials load, the loader lists the images their main textures need (in the
+order it will ask for them, skipping those the cache has), and up to four worker threads decode
+them (`image_decoder.c`) while the main thread makes textures from the ones already done. The
+workers stay at most six images ahead of the last one taken, so only a few decoded images
+(16 MiB each at 2048²) wait in memory, and an image asked for before a worker reached it is
+decoded on the spot. The log's "decoding images" time is what the main thread waited: on
+Sponza 0.04 s instead of 0.6. Extension textures, packed from several images, are decoded as
+they come.
 
 ## Conventions
 
@@ -2041,8 +2070,8 @@ vertex.
 ## Ideas for next steps
 
 - Compressed textures: ETC2's T, H and planar modes, ASTC (better than both at the same size,
-  on most phones), BC7 on desktop; and keeping the encoded textures on disk next to the
-  pipeline cache, so a model loads them as they are the next time
+  on most phones), BC7 on desktop; and encoding a model's textures in the background, drawing
+  it with uncompressed ones meanwhile
 
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed
@@ -2064,7 +2093,7 @@ vertex.
 - Transmissive surfaces seen through each other: a second copy after the nearest ones, or
   drawing the farthest into the copy first
 - A second set of texture coordinates (`TEXCOORD_1`), which baked occlusion maps often use
-- Loading textures in parallel, or compressed textures (KTX2/Basis)
+- Textures already compressed in the file (KTX2/Basis)
 - Foot IK: lock planted feet in place while the body moves on, turn feet to
   the slope, and IK for arms (reaching, holding)
 - Collision: jumping, moving platforms, a sphere cast for the camera (a ray lets it get too

@@ -9,6 +9,7 @@
 #include "core/log.h"
 #include "render/render_pass.h"
 #include "render/texture_compress.h"
+#include "render/texture_cache.h"
 
 _Static_assert(SKINNING_FRAMES == FRAMES_IN_FLIGHT, "skinning keeps buffers per frame in flight");
 _Static_assert(POSTFX_FRAMES == FRAMES_IN_FLIGHT, "post-processing keeps readbacks per frame in flight");
@@ -861,6 +862,7 @@ void renderer_init(Renderer* r, Window* window, bool enable_validation) {
     gpu_context_init(&r->ctx, window, enable_validation);
     pipeline_cache_open(&r->ctx, window->cache_dir);
     texture_compression_guard_open(&r->ctx, window->cache_dir);
+    texture_cache_open(&r->ctx, window->cache_dir);
     swapchain_create(&r->swapchain, &r->ctx, window, VK_NULL_HANDLE);
     r->depth_format = choose_depth_format(&r->ctx);
     r->render_scale = 1.0f;
@@ -979,6 +981,7 @@ void renderer_shutdown(Renderer* r) {
     }
     swapchain_destroy(&r->swapchain, ctx);
     texture_encoder_destroy(ctx);
+    texture_cache_close(ctx);
     pipeline_cache_close(ctx);
     gpu_context_shutdown(ctx);
 }

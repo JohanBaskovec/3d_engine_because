@@ -49,6 +49,9 @@ typedef struct GpuContext {
      * loader's log. */
     uint32_t texture_compression;
     struct TextureEncoder* texture_encoder;
+    uint32_t texture_encoder_hash;      /* of its SPIR-V: the guard and the cache key on it */
+    struct TextureCache* texture_cache; /* compressed textures on disk (texture_cache.h; NULL = none) */
+    uint32_t texture_cache_hits;        /* textures it gave so far, for the loader's log */
     uint64_t texture_bytes, texture_bytes_rgba8;
     double texture_decode_seconds, texture_create_seconds, texture_encode_seconds;
     /* The marker file kept while compressed textures are unproven on this

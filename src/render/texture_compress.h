@@ -60,9 +60,17 @@ const char* texture_compression_name(TextureCompression c);
 
 /* A material texture from RGBA8 pixels: compressed with ctx->texture_compression
  * when the device takes the format, else RGBA8. Either way with a full mip
- * chain, in SHADER_READ_ONLY_OPTIMAL. Returns whether it was compressed. */
+ * chain, in SHADER_READ_ONLY_OPTIMAL. A compressed texture is also kept in
+ * the texture cache under `cache_key`, unless it is 0 (see texture_cache.h).
+ * Returns whether it was compressed. */
 bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
-                            Texture* out);
+                            uint64_t cache_key, Texture* out);
+
+/* A compressed texture from blocks as the encoder writes them, every mip's
+ * one after the other. False (nothing made) if they don't fit the size, or
+ * the device can't use the format. */
+bool texture_create_from_blocks(GpuContext* ctx, TextureBlockFormat format, bool srgb, uint32_t width, uint32_t height,
+                                uint32_t mips, const void* blocks, uint64_t size, Texture* out);
 
 /* Frees the encoder's pipelines (made the first time a texture is
  * compressed), and removes the guard's marker. Call before the pipeline

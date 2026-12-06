@@ -72,6 +72,7 @@ typedef struct AppOptions {
     float fog_anisotropy;   /* how much the fog scatters forwards, -1..1 */
     bool no_probes;         /* light the scene from the environment map only, without light probes */
     bool no_texture_compression; /* keep material textures RGBA8 */
+    bool no_texture_cache;       /* compress them on every load */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
     bool stats;             /* frame rate and GPU times over the picture */

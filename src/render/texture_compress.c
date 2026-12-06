@@ -10,6 +10,7 @@
 #include "platform/window.h"
 #include "render/gpu_resources.h"
 #include "render/pipeline.h"
+#include "render/texture_cache.h"
 
 #define MAX_MIPS 16
 
@@ -149,14 +150,16 @@ static const Pipeline* encoder_pipeline(GpuContext* ctx, TextureEncoder* e, Text
 void texture_compression_guard_open(GpuContext* ctx, const char* dir) {
     ctx->texture_guard_path[0] = '\0';
     ctx->texture_guard_frames = 0;
-    if (!dir || !dir[0] || ctx->texture_compression == TEXTURE_COMPRESSION_NONE) return;
-    snprintf(ctx->texture_guard_path, sizeof(ctx->texture_guard_path), "%s/texture_compression_started", dir);
-    /* The key: the driver's version and a hash (FNV-1a) of the encoder. */
+    /* A hash (FNV-1a) of the encoder, which the guard and the cache key on. */
     size_t size = 0;
     uint8_t* spirv = file_read_all(SHADER_DIR "/texture_encode.comp.spv", &size);
     uint32_t hash = 2166136261u;
     for (size_t i = 0; spirv && i < size; ++i) hash = (hash ^ spirv[i]) * 16777619u;
     free(spirv);
+    ctx->texture_encoder_hash = hash;
+    if (!dir || !dir[0] || ctx->texture_compression == TEXTURE_COMPRESSION_NONE) return;
+    snprintf(ctx->texture_guard_path, sizeof(ctx->texture_guard_path), "%s/texture_compression_started", dir);
+    /* The key: the driver's version and the encoder. */
     snprintf(ctx->texture_guard_key, sizeof(ctx->texture_guard_key), "driver %u encoder %08x",
              ctx->properties.driverVersion, hash);
 
@@ -216,24 +219,10 @@ void texture_encoder_destroy(GpuContext* ctx) {
     ctx->texture_encoder = NULL;
 }
 
-/* Uploads the pixels as RGBA8 with a mip chain (as texture_create does),
- * encodes every mip into a buffer, and copies that into `out`, all in one
- * submission. */
-static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureBlockFormat format,
-                   bool srgb, Texture* out) {
-    TextureEncoder* e = encoder_get(ctx);
-    const Pipeline* pipeline = encoder_pipeline(ctx, e, format, srgb);
-    guard_arm(ctx);
-
-    Texture source;
-    texture_create(ctx, pixels, width, height, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, 4, true,
-                   &source);
-    uint32_t mips = source.image.mip_levels;
-    if (mips > MAX_MIPS) FATAL("Texture too large to compress (%ux%u)", width, height);
-
-    /* Where each mip's blocks go in the buffer. */
-    EncoderPush push[MAX_MIPS];
-    VkBufferImageCopy copies[MAX_MIPS];
+/* Where each mip's blocks go in a buffer that holds them all, one mip after
+ * the other, and how to copy them into the image. Returns the total size. */
+static VkDeviceSize block_layout(uint32_t width, uint32_t height, uint32_t mips, TextureBlockFormat format,
+                                 EncoderPush push[MAX_MIPS], VkBufferImageCopy copies[MAX_MIPS]) {
     VkDeviceSize size = 0;
     for (uint32_t level = 0; level < mips; ++level) {
         uint32_t w = width >> level ? width >> level : 1, h = height >> level ? height >> level : 1;
@@ -248,9 +237,93 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
         };
         size += (VkDeviceSize)push[level].blocks_x * push[level].blocks_y * block_bytes(format);
     }
-    GpuBuffer blocks;
+    return size;
+}
+
+/* Records the copy of every mip's blocks from `blocks` into `image`, from
+ * UNDEFINED to SHADER_READ_ONLY_OPTIMAL. */
+static void record_copy(VkCommandBuffer cmd, VkBuffer blocks, GpuImage* image, uint32_t mips,
+                        const VkBufferImageCopy* copies) {
+    gpu_image_barrier(cmd, image, 0, mips, 0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cmd, blocks, image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mips, copies);
+    gpu_image_barrier(cmd, image, 0, mips, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+static uint32_t mip_count(uint32_t width, uint32_t height) {
+    uint32_t mips = 1;
+    for (uint32_t size = width > height ? width : height; size > 1; size /= 2) ++mips;
+    return mips;
+}
+
+/* What the full mip chain of an RGBA8 texture takes. */
+static uint64_t rgba8_bytes(uint32_t width, uint32_t height) {
+    uint64_t total = 0;
+    for (;;) {
+        total += (uint64_t)width * height * 4;
+        if (width == 1 && height == 1) return total;
+        width = width > 1 ? width / 2 : 1;
+        height = height > 1 ? height / 2 : 1;
+    }
+}
+
+bool texture_create_from_blocks(GpuContext* ctx, TextureBlockFormat format, bool srgb, uint32_t width, uint32_t height,
+                                uint32_t mips, const void* blocks, uint64_t size, Texture* out) {
+    EncoderPush push[MAX_MIPS];
+    VkBufferImageCopy copies[MAX_MIPS];
+    VkFormat vk_format = block_vk_format(format, srgb);
+    if (width == 0 || height == 0 || width > ctx->properties.limits.maxImageDimension2D ||
+        height > ctx->properties.limits.maxImageDimension2D || mips != mip_count(width, height) || mips > MAX_MIPS ||
+        block_layout(width, height, mips, format, push, copies) != size || !format_usable(ctx, vk_format)) {
+        return false;
+    }
+    GpuBuffer staging;
+    gpu_buffer_create(ctx, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging);
+    memcpy(staging.mapped, blocks, (size_t)size);
+    memset(out, 0, sizeof(*out));
+    gpu_image_create(ctx, (VkExtent2D){width, height}, mips, vk_format,
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                     &out->image);
+    VkCommandBuffer cmd = gpu_immediate_begin(ctx);
+    record_copy(cmd, staging.handle, &out->image, mips, copies);
+    gpu_immediate_submit(ctx, cmd);
+    gpu_buffer_destroy(ctx, &staging);
+    ctx->texture_bytes += size;
+    ctx->texture_bytes_rgba8 += rgba8_bytes(width, height);
+    return true;
+}
+
+/* Uploads the pixels as RGBA8 with a mip chain (as texture_create does),
+ * encodes every mip into a buffer, and copies that into `out`, all in one
+ * submission. With a cache key, the blocks are also read back and kept on
+ * disk. */
+static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureBlockFormat format,
+                   bool srgb, uint64_t cache_key, Texture* out) {
+    TextureEncoder* e = encoder_get(ctx);
+    const Pipeline* pipeline = encoder_pipeline(ctx, e, format, srgb);
+    guard_arm(ctx);
+
+    Texture source;
+    texture_create(ctx, pixels, width, height, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, 4, true,
+                   &source);
+    uint32_t mips = source.image.mip_levels;
+    if (mips > MAX_MIPS) FATAL("Texture too large to compress (%ux%u)", width, height);
+
+    EncoderPush push[MAX_MIPS];
+    VkBufferImageCopy copies[MAX_MIPS];
+    VkDeviceSize size = block_layout(width, height, mips, format, push, copies);
+    GpuBuffer blocks, readback = {0};
     gpu_buffer_create(ctx, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &blocks);
+    bool keep = cache_key && ctx->texture_cache;
+    if (keep) {
+        gpu_buffer_create(ctx, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback);
+    }
     gpu_image_create(ctx, (VkExtent2D){width, height}, mips, block_vk_format(format, srgb),
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                      &out->image);
@@ -277,34 +350,27 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
     /* The blocks, written by the shader, are read by the copy. */
     gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    gpu_image_barrier(cmd, &out->image, 0, mips, 0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    vkCmdCopyBufferToImage(cmd, blocks.handle, out->image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mips, copies);
-    gpu_image_barrier(cmd, &out->image, 0, mips, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    record_copy(cmd, blocks.handle, &out->image, mips, copies);
+    if (keep) {
+        VkBufferCopy region = {.size = size};
+        vkCmdCopyBuffer(cmd, blocks.handle, readback.handle, 1, &region);
+        gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           VK_ACCESS_HOST_READ_BIT);
+    }
     gpu_immediate_submit(ctx, cmd); /* waits, so the RGBA8 copy and the buffer can go */
     ctx->texture_encode_seconds += window_time() - start;
+    if (keep) {
+        texture_cache_store(ctx, cache_key, format, srgb, width, height, mips, readback.mapped, size);
+        gpu_buffer_destroy(ctx, &readback);
+    }
 
     gpu_buffer_destroy(ctx, &blocks);
     texture_destroy(ctx, &source);
     ctx->texture_bytes += size;
 }
 
-/* What the full mip chain of an RGBA8 texture takes. */
-static uint64_t rgba8_bytes(uint32_t width, uint32_t height) {
-    uint64_t total = 0;
-    for (;;) {
-        total += (uint64_t)width * height * 4;
-        if (width == 1 && height == 1) return total;
-        width = width > 1 ? width / 2 : 1;
-        height = height > 1 ? height / 2 : 1;
-    }
-}
-
 bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint32_t height, TextureUse use,
-                            Texture* out) {
+                            uint64_t cache_key, Texture* out) {
     bool srgb = use == TEXTURE_USE_COLOR;
     TextureCompression c = (TextureCompression)ctx->texture_compression;
     double start = window_time();
@@ -313,7 +379,7 @@ bool texture_create_for_use(GpuContext* ctx, const uint8_t* pixels, uint32_t wid
     if (c != TEXTURE_COMPRESSION_NONE) {
         TextureBlockFormat format = choose_format(c, use, use != TEXTURE_USE_NORMAL && has_alpha(pixels, width * height));
         if (format_usable(ctx, block_vk_format(format, srgb))) {
-            encode(ctx, pixels, width, height, format, srgb, out);
+            encode(ctx, pixels, width, height, format, srgb, cache_key, out);
             compressed = true;
         }
     }

@@ -10,6 +10,7 @@
 #include "core/array.h"
 #include "core/log.h"
 #include "render/gltf_loader.h"
+#include "render/texture_cache.h"
 #include "render/texture_compress.h"
 
 AppOptions app_default_options(void) {
@@ -608,6 +609,7 @@ void app_init(App* app, Window* window, const AppOptions* options) {
     Renderer* renderer = &app->renderer;
     renderer_init(renderer, window, opts->validation);
     if (opts->no_texture_compression) renderer->ctx.texture_compression = TEXTURE_COMPRESSION_NONE;
+    if (opts->no_texture_cache) texture_cache_close(&renderer->ctx);
     LOG_INFO("Texture compression: %s",
              texture_compression_name((TextureCompression)renderer->ctx.texture_compression));
     /* renderer_init's procedural sky has its sun there (see scene_load). */

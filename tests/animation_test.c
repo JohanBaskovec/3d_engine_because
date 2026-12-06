@@ -4,12 +4,15 @@
  * (character.c), its collision with a level (collision.c) and foot IK. Runs on the CPU
  * only. */
 
+#define _DEFAULT_SOURCE /* mkdtemp */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "render/animation.h"
 #include "render/light_clusters.h"
+#include "render/texture_cache.h"
 #include "scene/character.h"
 
 static int failures = 0;
@@ -1057,7 +1060,76 @@ static void test_light_clusters(void) {
           (float)(last >> CLUSTER_OFFSET_BITS), 0.0f);
 }
 
+/* The texture cache (texture_cache.c) with the GPU side stubbed out: it
+ * makes no texture, only says which blocks it was given. */
+static uint64_t s_loaded_size;
+double window_time(void) { return 0.0; }
+bool texture_create_from_blocks(GpuContext* ctx, TextureBlockFormat format, bool srgb, uint32_t width, uint32_t height,
+                                uint32_t mips, const void* blocks, uint64_t size, Texture* out) {
+    s_loaded_size = size;
+    return true;
+}
+
+static bool file_exists(const char* dir, uint64_t source_key, GpuContext* ctx) {
+    /* The file name is the full key, which mixes in the context: find out by
+     * loading, which also counts as a use. */
+    (void)dir;
+    Texture t;
+    s_loaded_size = 0;
+    return texture_cache_load(ctx, source_key, &t);
+}
+
+static void test_texture_cache(void) {
+    char dir[] = "/tmp/engine_cache_test_XXXXXX";
+    if (!mkdtemp(dir)) {
+        check(false, "mkdtemp", 0, 0);
+        return;
+    }
+    GpuContext ctx = {.texture_compression = TEXTURE_COMPRESSION_BC, .texture_encoder_hash = 1234};
+    texture_cache_open(&ctx, dir);
+    check(ctx.texture_cache != NULL, "cache opened", 0, 1);
+    if (!ctx.texture_cache) return;
+    /* Room for three 1000-byte textures (with their headers), not four. */
+    texture_cache_set_limit(&ctx, 3 * 1100);
+    static uint8_t blocks[1000];
+    for (uint64_t key = 1; key <= 3; ++key) texture_cache_store(&ctx, key, TEXTURE_BLOCK_BC1, false, 64, 64, 7, blocks, 1000);
+    check(file_exists(dir, 1, &ctx), "texture 1 kept", 0, 1);
+    check_near("its blocks", (float)s_loaded_size, 1000.0f);
+    check(file_exists(dir, 3, &ctx), "texture 3 kept", 0, 1);
+    check(!file_exists(dir, 4, &ctx), "no texture 4 yet", 1, 0);
+    /* 2 is now the least recently used (1 and 3 were just loaded). */
+    texture_cache_store(&ctx, 4, TEXTURE_BLOCK_BC1, false, 64, 64, 7, blocks, 1000);
+    check(!file_exists(dir, 2, &ctx), "texture 2 evicted", 1, 0);
+    check(file_exists(dir, 4, &ctx), "texture 4 kept", 0, 1);
+    check(file_exists(dir, 1, &ctx), "texture 1 still kept", 0, 1);
+
+    /* Another encoder (or format family) doesn't find the old blocks. */
+    ctx.texture_encoder_hash = 99;
+    check(!file_exists(dir, 1, &ctx), "a new encoder misses", 1, 0);
+    ctx.texture_encoder_hash = 1234;
+
+    /* The index survives a restart: 3 is now the oldest, and goes next. */
+    texture_cache_close(&ctx);
+    texture_cache_open(&ctx, dir);
+    texture_cache_set_limit(&ctx, 3 * 1100);
+    texture_cache_store(&ctx, 5, TEXTURE_BLOCK_BC1, false, 64, 64, 7, blocks, 1000);
+    check(!file_exists(dir, 3, &ctx), "texture 3 evicted after a restart", 1, 0);
+    check(file_exists(dir, 5, &ctx), "texture 5 kept", 0, 1);
+    texture_cache_close(&ctx);
+
+    /* Different bytes hash differently, the same the same. */
+    const char a[] = "some image bytes, long enough for words", b[] = "some image bytes, long enough for wordz";
+    check(texture_hash(a, sizeof(a), 0) != texture_hash(b, sizeof(b), 0), "hashes differ", 0, 1);
+    check(texture_hash(a, sizeof(a), 0) == texture_hash(a, sizeof(a), 0), "hashes repeat", 0, 1);
+    check(texture_hash(a, sizeof(a), 0) != texture_hash(a, sizeof(a), 1), "seeds matter", 0, 1);
+
+    char command[128];
+    snprintf(command, sizeof(command), "rm -rf %s", dir);
+    if (system(command) != 0) printf("could not remove %s\n", dir);
+}
+
 int main(void) {
+    test_texture_cache();
     test_inverse_and_halton();
     test_step_and_linear();
     test_clamp_before_first_key();

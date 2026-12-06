@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "math/vmath.h"
 #include "platform/window.h"
+#include "render/texture_cache.h"
 #include "render/texture_compress.h"
 #include "stb/stb_image.h"
 
@@ -109,6 +110,9 @@ void texture_create_rgba8(GpuContext* ctx, const void* pixels, uint32_t width, u
 }
 
 bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, TextureUse use, Texture* out) {
+    /* Compressed before? Then the image needn't even be decoded. */
+    uint64_t key = texture_hash(data, size, 1 + (uint64_t)use);
+    if (texture_cache_load(ctx, key, out)) return true;
     int w = 0, h = 0, channels = 0;
     double start = window_time();
     stbi_uc* pixels = stbi_load_from_memory(data, (int)size, &w, &h, &channels, STBI_rgb_alpha);
@@ -123,7 +127,7 @@ bool texture_load_from_memory(GpuContext* ctx, const void* data, size_t size, Te
         stbi_image_free(pixels);
         return false;
     }
-    texture_create_for_use(ctx, pixels, (uint32_t)w, (uint32_t)h, use, out);
+    texture_create_for_use(ctx, pixels, (uint32_t)w, (uint32_t)h, use, key, out);
     stbi_image_free(pixels);
     return true;
 }

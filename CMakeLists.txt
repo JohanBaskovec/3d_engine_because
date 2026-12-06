@@ -87,6 +87,8 @@ set(ENGINE_SOURCES
     src/render/pipeline.c
     src/render/render_pass.c
     src/render/texture.c
+    src/render/image_decoder.c
+    src/render/texture_cache.c
     src/render/texture_compress.c
     src/render/model.c
     src/render/geometry.c
@@ -145,7 +147,7 @@ endif()
 if(NOT ANDROID)
 enable_testing()
 add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c
-    src/render/light_clusters.c src/core/log.c)
+    src/render/light_clusters.c src/render/texture_cache.c src/core/log.c)
 target_include_directories(animation_test PRIVATE src)
 # Headers only (model.h pulls in Vulkan types); nothing is called.
 target_include_directories(animation_test PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)

@@ -36,6 +36,8 @@ typedef struct MaterialData {
     Vec4 sheen;           /* rgb: colour, a: roughness */
     Vec4 transmission;    /* x: factor, y: thickness, z: 1 / attenuation distance (0: none) */
     Vec4 attenuation;     /* rgb: attenuation colour */
+    Vec4 iridescence;     /* x: factor, y: film IOR, z, w: thickness range (nm) */
+    Vec4 anisotropy;      /* x: strength, y, z: cos and sin of the rotation */
     /* Per texture slot, the two rows of its KHR_texture_transform. */
     Vec4 uv_transform[MATERIAL_TEXTURE_COUNT * 2];
 } MaterialData;
@@ -46,6 +48,11 @@ typedef struct MaterialData {
 #define MATERIAL_FLAG_SHEEN 8u
 #define MATERIAL_FLAG_TRANSMISSION 16u
 #define MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP 32u
+#define MATERIAL_FLAG_IRIDESCENCE 64u
+#define MATERIAL_FLAG_IRIDESCENCE_MAPS_RG 128u /* its maps in the layers texture's r and g */
+#define MATERIAL_FLAG_IRIDESCENCE_MAPS_BA 256u /* ...or b and a */
+#define MATERIAL_FLAG_ANISOTROPY 512u
+#define MATERIAL_FLAG_ANISOTROPY_MAP 1024u     /* its map in the sheen slot */
 
 MaterialDesc material_desc_default(void) {
     MaterialDesc desc = {
@@ -316,7 +323,12 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
                      (desc->alpha_mode == ALPHA_MODE_BLEND ? MATERIAL_FLAG_BLEND : 0u) |
                      (desc->clearcoat > 0.0f ? MATERIAL_FLAG_CLEARCOAT : 0u) | (sheen ? MATERIAL_FLAG_SHEEN : 0u) |
                      (mat->transmissive ? MATERIAL_FLAG_TRANSMISSION : 0u) |
-                     (desc->clearcoat_normal_map && has_normal_map ? MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP : 0u),
+                     (desc->clearcoat_normal_map && has_normal_map ? MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP : 0u) |
+                     (desc->iridescence > 0.0f ? MATERIAL_FLAG_IRIDESCENCE : 0u) |
+                     (desc->iridescence > 0.0f && desc->iridescence_maps == 1 ? MATERIAL_FLAG_IRIDESCENCE_MAPS_RG : 0u) |
+                     (desc->iridescence > 0.0f && desc->iridescence_maps == 2 ? MATERIAL_FLAG_IRIDESCENCE_MAPS_BA : 0u) |
+                     (desc->anisotropy > 0.0f ? MATERIAL_FLAG_ANISOTROPY : 0u) |
+                     (desc->anisotropy > 0.0f && desc->anisotropy_map && !sheen ? MATERIAL_FLAG_ANISOTROPY_MAP : 0u),
             .f0 = (float)(ratio * ratio),
             .ior = desc->ior,
             .clearcoat = {desc->clearcoat, desc->clearcoat_roughness, 0.0f, 0.0f},
@@ -324,8 +336,12 @@ static void create_materials(Model* m, ModelBuilder* b, Renderer* r) {
             .transmission = {desc->transmission, desc->thickness,
                              desc->attenuation_distance > 0.0f ? 1.0f / desc->attenuation_distance : 0.0f, 0.0f},
             .attenuation = vec4_from_vec3(desc->attenuation_color, 0.0f),
+            .iridescence = {desc->iridescence, desc->iridescence_ior, desc->iridescence_thickness_min,
+                            desc->iridescence_thickness_max},
+            .anisotropy = {desc->anisotropy, cosf(desc->anisotropy_rotation), sinf(desc->anisotropy_rotation), 0.0f},
         };
-        mat->extensions = (data.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_SHEEN | MATERIAL_FLAG_TRANSMISSION)) != 0u;
+        mat->extensions = (data.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_SHEEN | MATERIAL_FLAG_TRANSMISSION |
+                                         MATERIAL_FLAG_IRIDESCENCE | MATERIAL_FLAG_ANISOTROPY)) != 0u;
         for (uint32_t slot = 0; slot < MATERIAL_TEXTURE_COUNT; ++slot) {
             const float(*t)[3] = desc->textures[slot].uv_transform;
             data.uv_transform[slot * 2] = vec4(t[0][0], t[0][1], t[0][2], 0.0f);

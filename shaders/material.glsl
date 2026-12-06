@@ -7,9 +7,12 @@ layout(set = 1, binding = 2) uniform sampler2D normal_texture;             // ta
 layout(set = 1, binding = 3) uniform sampler2D occlusion_texture;          // r = occlusion
 layout(set = 1, binding = 4) uniform sampler2D emissive_texture;           // sRGB
 // The material extensions' maps, packed by the loader: r = clearcoat,
-// g = clearcoat roughness, b = transmission, a = thickness.
+// g = clearcoat roughness, b = transmission, a = thickness; the iridescence
+// maps (how much film, how thick) in r, g or b, a where those are free.
 layout(set = 1, binding = 5) uniform sampler2D layers_texture;
-layout(set = 1, binding = 6) uniform sampler2D sheen_texture;              // sRGB colour; a = roughness
+// sRGB colour, a = roughness; or, for a material without a sheen, the
+// anisotropy map (linear: rg = direction, b = strength).
+layout(set = 1, binding = 6) uniform sampler2D sheen_texture;
 layout(set = 1, binding = 7) uniform MaterialData {
     vec4 base_color_factor;
     vec4 emissive_factor; // rgb
@@ -22,6 +25,8 @@ layout(set = 1, binding = 7) uniform MaterialData {
     vec4 sheen;           // rgb: colour, a: roughness
     vec4 transmission;    // x: factor, y: thickness, z: 1 / attenuation distance (0: none)
     vec4 attenuation;     // rgb: attenuation colour
+    vec4 iridescence;     // x: factor, y: the film's IOR, z, w: its thickness range (nm)
+    vec4 anisotropy;      // x: strength, y, z: cos and sin of the direction's rotation
     vec4 uv_transform[14]; // two rows per texture slot (KHR_texture_transform)
 } material;
 
@@ -31,6 +36,11 @@ const uint MATERIAL_FLAG_CLEARCOAT = 4u;
 const uint MATERIAL_FLAG_SHEEN = 8u;
 const uint MATERIAL_FLAG_TRANSMISSION = 16u;
 const uint MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP = 32u; // the coat shares the base's normal map
+const uint MATERIAL_FLAG_IRIDESCENCE = 64u;
+const uint MATERIAL_FLAG_IRIDESCENCE_MAPS_RG = 128u; // its maps in layers_texture's r, g
+const uint MATERIAL_FLAG_IRIDESCENCE_MAPS_BA = 256u; // ...or b, a
+const uint MATERIAL_FLAG_ANISOTROPY = 512u;
+const uint MATERIAL_FLAG_ANISOTROPY_MAP = 1024u;     // its map in sheen_texture
 
 // Whether this pipeline handles the material extensions (a specialization
 // constant, fixed when the pipeline is made: see mesh_pipeline in

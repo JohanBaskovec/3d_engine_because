@@ -18,7 +18,9 @@
 // The glTF material extensions add layers: a clear coat (KHR_materials_
 // clearcoat), a sheen (KHR_materials_sheen), transmission and a volume
 // (KHR_materials_transmission, _volume) and the index of refraction
-// (KHR_materials_ior). See Layers below.
+// (KHR_materials_ior), and change the base's reflection: a thin film's
+// colours (KHR_materials_iridescence) and highlights stretched along a
+// direction (KHR_materials_anisotropy). See Layers below.
 
 #include "scene.glsl"
 
@@ -154,6 +156,14 @@ struct Layers {
     // Transmission (only used by mesh_transmission.frag):
     vec3 transmission_color;  // base colour * how much gets through
     float transmission_alpha2; // the roughness light passing through sees
+    // Iridescence: a thin film over the base (see thin_film_fresnel).
+    bool iridescence_on;
+    float iridescence;         // how much of the surface has the film, 0..1
+    vec3 iridescence_fresnel;  // what the film and the base below reflect, per channel, seen from v
+    // Anisotropy: highlights stretched along anisotropy_t (see ggx_anisotropic_*).
+    bool anisotropy_on;
+    vec3 anisotropy_t, anisotropy_b; // along the stretch, and across it (both in the surface)
+    float anisotropy_at, anisotropy_ab; // GGX alpha along and across
 };
 
 // Microfacet specular, the two parts besides Fresnel. Normal distribution
@@ -185,6 +195,138 @@ vec3 direct_light(SurfacePoint s, vec3 l) {
     return (diffuse + specular) * n_dot_l;
 }
 
+// --- Iridescence ---------------------------------------------------------------
+//
+// A film a few hundred nanometres thick on the surface (soap bubbles, oil on
+// water, the coating of a camera lens) reflects light twice: off its top and
+// off the surface below it. The two reflections meet again having travelled
+// different distances, and add up or cancel out depending on how many
+// wavelengths that difference is: a different amount for each colour, which
+// shifts with the angle of view and the film's thickness. This is Belcour and
+// Barla's model ("A Practical Extension to Microfacet Theory for the Modeling
+// of Varying Iridescence", 2017), as the glTF extension specifies it: the
+// Fresnel reflectances of both interfaces, and the interference of the light
+// bouncing between them summed in terms of its spectrum, which a few Gaussians
+// fitted to the eye's colour matching functions turn into XYZ, then sRGB.
+//
+// Worked out once per pixel, from the view angle, and used in place of the
+// Fresnel term for every light (as the glTF sample viewer does). Every value
+// here must stay 32-bit: the phases are of the order of 1e-6 radians times
+// 1e6 per nanometre, far beyond 16 bits' precision.
+
+float schlick(float f0, float cos_theta) { return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0); }
+vec3 schlick(vec3 f0, float cos_theta) { return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0); }
+
+// Reflectance at normal incidence between media of these indices, and back.
+float ior_to_f0(float n_t, float n_i) { float r = (n_t - n_i) / (n_t + n_i); return r * r; }
+vec3 ior_to_f0(vec3 n_t, float n_i) { vec3 r = (n_t - n_i) / (n_t + n_i); return r * r; }
+vec3 f0_to_ior(vec3 f0) { vec3 s = sqrt(f0); return (1.0 + s) / (1.0 - s); }
+
+// The interference of light that travelled `opd` nanometres further, with a
+// phase shift, integrated against the eye's sensitivity: sRGB.
+vec3 interference(float opd, vec3 shift) {
+    float phase = 2.0 * PI * opd * 1.0e-9;
+    const vec3 val = vec3(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    const vec3 pos = vec3(1.6810e+06, 1.7953e+06, 2.2084e+06);
+    const vec3 var = vec3(4.3278e+09, 9.3046e+09, 6.6121e+09);
+    vec3 xyz = val * sqrt(2.0 * PI * var) * cos(pos * phase + shift) * exp(-phase * phase * var);
+    xyz.x += 9.7470e-14 * sqrt(2.0 * PI * 4.5282e+09) * cos(2.2399e+06 * phase + shift.x) *
+             exp(-4.5282e+09 * phase * phase);
+    xyz /= 1.0685e-7;
+    // XYZ to linear sRGB (columns).
+    const mat3 xyz_to_srgb = mat3(3.2404542, -0.9692660, 0.0556434, -1.5371385, 1.8760108, -0.2040259, -0.4985314,
+                                  0.0415560, 1.0572252);
+    return xyz_to_srgb * xyz;
+}
+
+// What a film of index `film_ior` and `thickness` nanometres over a base of
+// reflectance `base_f0` reflects, seen at cos_theta from the normal, from a
+// medium of index `outside_ior`.
+vec3 thin_film_fresnel(float outside_ior, float film_ior, float cos_theta, float thickness, vec3 base_f0) {
+    // A film thinning to nothing fades into the medium around it.
+    film_ior = mix(outside_ior, film_ior, smoothstep(0.0, 0.03, thickness));
+    // The angle inside the film (Snell's law); past the critical angle,
+    // everything is reflected.
+    float sin2_film = (outside_ior / film_ior) * (outside_ior / film_ior) * (1.0 - cos_theta * cos_theta);
+    float cos2_film = 1.0 - sin2_film;
+    if (cos2_film < 0.0) return vec3(1.0);
+    float cos_film = sqrt(cos2_film);
+
+    // First interface, outside -> film. Reflecting off a denser medium flips
+    // the wave (a phase of pi).
+    float r12 = schlick(ior_to_f0(film_ior, outside_ior), cos_theta);
+    float t121 = 1.0 - r12;
+    float phi12 = film_ior < outside_ior ? PI : 0.0;
+    float phi21 = PI - phi12;
+    // Second interface, film -> base, per channel (a metal's colour is in its f0).
+    vec3 base_ior = f0_to_ior(clamp(base_f0, 0.0, 0.9999));
+    vec3 r23 = schlick(ior_to_f0(base_ior, film_ior), cos_film);
+    vec3 phi23 = PI * vec3(lessThan(base_ior, vec3(film_ior)));
+
+    // The light that went down and back up the film travelled this much
+    // further (the optical path difference, in nm).
+    float opd = 2.0 * film_ior * thickness * cos_film;
+    vec3 phi = phi21 + phi23;
+    // Light bouncing up and down inside: each round trip keeps r12 * r23 of
+    // it. The first term is what adds up without interfering; the next two
+    // (one and two round trips) carry the interference, which is enough.
+    vec3 r123 = clamp(r12 * r23, 1e-5, 0.9999);
+    vec3 rs = t121 * t121 * r23 / (1.0 - r123);
+    vec3 reflected = r12 + rs;
+    vec3 cm = rs - t121;
+    cm *= sqrt(r123);
+    reflected += cm * 2.0 * interference(opd, phi);
+    cm *= sqrt(r123);
+    reflected += cm * 2.0 * interference(2.0 * opd, 2.0 * phi);
+    return max(reflected, vec3(0.0)); // colours outside sRGB come out negative
+}
+
+// --- Anisotropy -------------------------------------------------------------------
+//
+// Brushed metal, hair and satin have grooves or fibres running one way: their
+// microfacets are tilted much more across the grooves than along them, so a
+// highlight stretches into a streak across the grooves. GGX handles this with
+// two roughnesses, alpha_t along the stretch direction t and alpha_b across it
+// (KHR_materials_anisotropy: alpha_t = mix(alpha, 1, strength^2), alpha_b =
+// alpha), measured along the surface's two axes t and b.
+
+float ggx_anisotropic_distribution(float n_dot_h, float t_dot_h, float b_dot_h, float at, float ab) {
+    float a2 = at * ab;
+    vec3 f = vec3(ab * t_dot_h, at * b_dot_h, a2 * n_dot_h);
+    float w2 = a2 / dot(f, f);
+    return a2 * w2 * w2 / PI;
+}
+
+float ggx_anisotropic_visibility(float n_dot_l, float n_dot_v, vec3 tbv, vec3 tbl, float at, float ab) {
+    // tbv, tbl: v and l in the (t, b, n) frame.
+    float ggx_v = n_dot_l * length(vec3(at * tbv.x, ab * tbv.y, n_dot_v));
+    float ggx_l = n_dot_v * length(vec3(at * tbl.x, ab * tbl.y, n_dot_l));
+    return clamp(0.5 / (ggx_v + ggx_l), 0.0, 1.0);
+}
+
+// direct_light for a base with a thin film or anisotropy.
+vec3 extended_direct_light(SurfacePoint s, Layers m, vec3 l) {
+    float n_dot_l = clamp(dot(s.n, l), 0.0, 1.0);
+    if (n_dot_l <= 0.0) return vec3(0.0);
+    vec3 h = normalize(l + s.v);
+    float n_dot_h = clamp(dot(s.n, h), 0.0, 1.0);
+    float v_dot_h = clamp(dot(s.v, h), 0.0, 1.0);
+    vec3 F = s.f0 + (1.0 - s.f0) * pow(1.0 - v_dot_h, 5.0);
+    if (m.iridescence_on) F = mix(F, m.iridescence_fresnel, m.iridescence);
+    float dv;
+    if (m.anisotropy_on) {
+        vec3 tbv = vec3(dot(m.anisotropy_t, s.v), dot(m.anisotropy_b, s.v), s.n_dot_v);
+        vec3 tbl = vec3(dot(m.anisotropy_t, l), dot(m.anisotropy_b, l), n_dot_l);
+        dv = ggx_anisotropic_distribution(n_dot_h, dot(m.anisotropy_t, h), dot(m.anisotropy_b, h), m.anisotropy_at,
+                                          m.anisotropy_ab) *
+             ggx_anisotropic_visibility(n_dot_l, s.n_dot_v, tbv, tbl, m.anisotropy_at, m.anisotropy_ab);
+    } else {
+        dv = ggx_distribution(n_dot_h, s.alpha2) * ggx_visibility(n_dot_l, s.n_dot_v, s.alpha2);
+    }
+    vec3 diffuse = (1.0 - F) * s.diffuse_color / PI;
+    return (diffuse + F * dv) * n_dot_l;
+}
+
 // Sheen (KHR_materials_sheen): the soft glow of velvet and other cloth at
 // grazing angles, where fibres standing up from the surface catch the light.
 // Its microfacets are those fibres, whose distribution (Estevez and Kulla's
@@ -202,8 +344,8 @@ float sheen_specular(float n_dot_l, float n_dot_v, float n_dot_h, float alpha) {
 // of the light first (what it reflects never reaches the ones below):
 //   base * (1 - sheen albedo) + sheen, all * (1 - coat fresnel) + coat.
 vec3 layered_light(SurfacePoint s, Layers m, vec3 l) {
-    vec3 lit = direct_light(s, l);
-    if (!MATERIAL_EXTENSIONS) return lit;
+    if (!MATERIAL_EXTENSIONS) return direct_light(s, l);
+    vec3 lit = m.iridescence_on || m.anisotropy_on ? extended_direct_light(s, m, l) : direct_light(s, l);
     if (m.sheen_on) {
         float n_dot_l = clamp(dot(s.n, l), 0.0, 1.0);
         float n_dot_h = clamp(dot(s.n, normalize(l + s.v)), 0.0, 1.0);
@@ -346,14 +488,21 @@ void main() {
     // --- Material extensions ------------------------------------------------
     Layers m = Layers(MATERIAL_EXTENSIONS && (material.flags & MATERIAL_FLAG_CLEARCOAT) != 0u, 0.0, ng, 1.0, 1.0, 0.0,
                       MATERIAL_EXTENSIONS && (material.flags & MATERIAL_FLAG_SHEEN) != 0u, vec3(0.0), 1.0, 1.0,
-                      vec3(0.0), 1.0);
+                      vec3(0.0), 1.0, MATERIAL_EXTENSIONS && (material.flags & MATERIAL_FLAG_IRIDESCENCE) != 0u, 0.0,
+                      vec3(0.0), MATERIAL_EXTENSIONS && (material.flags & MATERIAL_FLAG_ANISOTROPY) != 0u, vec3(0.0),
+                      vec3(0.0), 1.0, 1.0);
     float transmission = 0.0, thickness = 0.0, clearcoat_roughness = 0.0, sheen_roughness = 0.0;
-    if (MATERIAL_EXTENSIONS && (material.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_TRANSMISSION)) != 0u) {
+    vec2 iridescence_maps = vec2(1.0); // how much film, and where in its thickness range
+    if (MATERIAL_EXTENSIONS &&
+        (material.flags & (MATERIAL_FLAG_CLEARCOAT | MATERIAL_FLAG_TRANSMISSION | MATERIAL_FLAG_IRIDESCENCE_MAPS_RG |
+                           MATERIAL_FLAG_IRIDESCENCE_MAPS_BA)) != 0u) {
         vec4 layers = material_texture(layers_texture, SLOT_LAYERS);
         m.clearcoat = material.clearcoat.x * layers.r;
         clearcoat_roughness = clamp(material.clearcoat.y * layers.g, 0.04, 1.0);
         transmission = material.transmission.x * layers.b;
         thickness = material.transmission.y * layers.a;
+        if ((material.flags & MATERIAL_FLAG_IRIDESCENCE_MAPS_RG) != 0u) iridescence_maps = layers.rg;
+        if ((material.flags & MATERIAL_FLAG_IRIDESCENCE_MAPS_BA) != 0u) iridescence_maps = layers.ba;
     }
     if (m.clearcoat_on) {
         if ((material.flags & MATERIAL_FLAG_CLEARCOAT_NORMAL_MAP) != 0u) m.clearcoat_n = n;
@@ -380,6 +529,49 @@ void main() {
     vec3 diffuse_color = base.rgb * (1.0 - metallic) * (1.0 - transmission);
     vec3 f0 = mix(vec3(material.f0), base.rgb, metallic);
     SurfacePoint s = SurfacePoint(n, v, n_dot_v, diffuse_color, f0, alpha2);
+    // The reflectance the environment's light sees, and the direction it is
+    // read from: the base's, unless a film or anisotropy changes them.
+    vec3 env_f0 = f0;
+    vec3 reflected = reflect(-v, n);
+    if (m.iridescence_on) {
+        m.iridescence = material.iridescence.x * iridescence_maps.x;
+        float film = mix(material.iridescence.z, material.iridescence.w, iridescence_maps.y); // nm
+        m.iridescence_fresnel = thin_film_fresnel(1.0, material.iridescence.y, n_dot_v, film, f0);
+        env_f0 = mix(f0, m.iridescence_fresnel, m.iridescence);
+    }
+    if (m.anisotropy_on) {
+        // The surface's axes: the tangent, made perpendicular to the shading
+        // normal, and the bitangent.
+        vec3 t = v_tangent.xyz - n * dot(n, v_tangent.xyz);
+        t = dot(t, t) > 1e-12 ? normalize(t) : normalize(cross(n, abs(n.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
+        vec3 b = cross(n, t) * (v_tangent.w < 0.0 ? -1.0 : 1.0);
+        // The stretch direction in those axes: the rotation's (cos, sin),
+        // turned further by the map's own direction (its rg, from 0..1 to
+        // -1..1); its blue scales the strength.
+        vec2 direction = material.anisotropy.yz;
+        float strength = material.anisotropy.x;
+        if ((material.flags & MATERIAL_FLAG_ANISOTROPY_MAP) != 0u) {
+            vec3 map = material_texture(sheen_texture, SLOT_SHEEN).rgb;
+            vec2 d = map.rg * 2.0 - 1.0;
+            d = dot(d, d) > 1e-8 ? normalize(d) : vec2(1.0, 0.0);
+            direction = mat2(direction.x, direction.y, -direction.y, direction.x) * d;
+            strength *= map.b;
+        }
+        m.anisotropy_t = normalize(t * direction.x + b * direction.y);
+        m.anisotropy_b = cross(n, m.anisotropy_t);
+        m.anisotropy_at = mix(alpha, 1.0, strength * strength);
+        m.anisotropy_ab = alpha;
+        // The environment can't be blurred more one way than the other in a
+        // single lookup; instead the reflection is read along a normal bent
+        // towards the stretch, which drags the reflection along it (as the
+        // glTF sample viewer does). Smooth or barely anisotropic surfaces
+        // keep their normal.
+        vec3 across = cross(m.anisotropy_b, v);
+        vec3 bent = cross(across, m.anisotropy_b);
+        float bend = 1.0 - strength * (1.0 - roughness);
+        bend *= bend;
+        reflected = reflect(-v, normalize(mix(bent, n, bend * bend)));
+    }
 
     // --- Direct light from the sun, with shadows ---------------------------
     vec3 l = normalize(scene.sun_direction.xyz);
@@ -421,10 +613,9 @@ void main() {
     vec3 irradiance = texture(irradiance_map, n).rgb;
     // Specular ("split sum"): incoming light pre-blurred for this roughness,
     // times the BRDF integrated over the hemisphere (a scale and bias on F0).
-    vec3 reflected = reflect(-v, n);
     vec3 prefiltered = textureLod(prefiltered_map, reflected, roughness * scene.environment.y).rgb;
     vec2 brdf = texture(brdf_lut, vec2(n_dot_v, roughness)).rg;
-    vec3 ambient = diffuse_color * irradiance + prefiltered * (f0 * brdf.x + brdf.y);
+    vec3 ambient = diffuse_color * irradiance + prefiltered * (env_f0 * brdf.x + brdf.y);
     // Occlusion only darkens environment light (the sun has real shadows):
     // the material's baked occlusion map times screen-space ambient occlusion.
     // Blended surfaces aren't in the depth prepass the SSAO was computed from.
@@ -447,7 +638,7 @@ void main() {
         const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
         float open = dot(irradiance, luma) * scene.environment.x;
         float specular_occlusion = clamp(dot(probe, luma) / max(open, 1e-6), 0.0, 1.0);
-        vec3 specular = prefiltered * (f0 * brdf.x + brdf.y) * scene.environment.x * specular_occlusion;
+        vec3 specular = prefiltered * (env_f0 * brdf.x + brdf.y) * scene.environment.x * specular_occlusion;
         base_ambient = (diffuse_color * probe + specular) * occlusion;
         reflections *= specular_occlusion;
     } else {
@@ -455,7 +646,7 @@ void main() {
     }
 #ifdef TRANSMISSION
     // What a dielectric doesn't reflect it lets through, tinted by its colour.
-    vec3 reflectance = f0 * brdf.x + brdf.y;
+    vec3 reflectance = env_f0 * brdf.x + brdf.y;
     base_ambient += (1.0 - reflectance) * base.rgb * ((1.0 - metallic) * transmission) *
                     transmitted_light(n, v, roughness, thickness);
 #endif
@@ -463,7 +654,7 @@ void main() {
     // reflects the environment blurred by its roughness, scaled by its
     // albedo; the coat reflects it like any smooth dielectric.
     if (m.sheen_on) {
-        vec3 sheen_env = textureLod(prefiltered_map, reflected, sheen_roughness * scene.environment.y).rgb;
+        vec3 sheen_env = textureLod(prefiltered_map, reflect(-v, n), sheen_roughness * scene.environment.y).rgb;
         float e = texture(brdf_lut, vec2(n_dot_v, sheen_roughness)).b;
         base_ambient = base_ambient * m.sheen_albedo + m.sheen_color * sheen_env * (e * reflections * occlusion);
     }

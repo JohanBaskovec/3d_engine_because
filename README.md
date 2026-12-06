@@ -9,7 +9,7 @@ Current state:
 - Physically based shading (PBR) with the glTF metallic-roughness model: base color,
   metallic-roughness, normal, occlusion and emissive maps
 - glTF material extensions: a clear coat (car paint, varnish), sheen (velvet and other cloth),
-  transmission (glass, liquids: the scene behind seen through, bent and tinted, blurred when
+  iridescence (soap bubbles, oil films), anisotropy (brushed metal), transmission (glass, liquids: the scene behind seen through, bent and tinted, blurred when
   frosted, with lights shining through), absorption inside a volume, the index of refraction,
   emissive strength and texture transforms
 - Loads glTF 2.0 models (`.gltf` and `.glb`): the node hierarchy, all material textures and
@@ -977,6 +977,27 @@ that uses none shades exactly as before (`mesh.glsl`, `Layers`).
   (`material_uv`). It is the identity, exactly, for textures without one.
 - **Emissive strength** (`KHR_materials_emissive_strength`): emission brighter than the
   emissive factor's 0..1 allows, for HDR glow.
+- **Iridescence** (`KHR_materials_iridescence`): the shifting rainbow colours of a soap bubble
+  or an oil film. A film a few hundred nanometres thick sits on the surface. Light reflected
+  off its top meets light reflected off its bottom, which travelled further; depending on that
+  difference, some wavelengths add up and others cancel. The difference grows with the film's
+  thickness and with how steeply light crosses it, so the colour changes with the view angle.
+  The shader evaluates Belcour and Barla's model (`thin_film_fresnel`): Fresnel at both
+  interfaces, then the phase difference for red, green and blue, folded in with a Gaussian
+  fit of how the eye sees colour, which avoids summing over the spectrum. That gives a
+  coloured Fresnel term, worked out once per pixel from the view angle (not per light: a
+  fair approximation, as the film's colour depends mostly on the view). It replaces the plain
+  Fresnel in proportion to the iridescence factor, for the lights and the environment alike.
+  The thickness texture's green channel picks between the minimum and maximum thickness.
+- **Anisotropy** (`KHR_materials_anisotropy`): brushed metal, where fine parallel scratches
+  stretch highlights across the brushing direction. GGX gets two roughnesses, one along the
+  tangent (the brushing direction, turned by the material's rotation and the anisotropy
+  texture's red-green direction) and one across it (`ggx_anisotropic_distribution`, with
+  the matching visibility term). Along the scratches the surface is as rough as the
+  material says; across them, rougher in proportion to the strength squared, as the glTF
+  specification asks. The environment can't be prefiltered for every direction, so the
+  reflection reads the usual map along a normal bent towards the brushing direction, an
+  approximation from Frostbite's and Filament's renderers that gives the same stretched look.
 
 **Sixteen samplers.** Every texture a fragment shader can see counts against
 `maxPerStageDescriptorSamplers`, and Vulkan only promises 16: some phones have no more. The
@@ -986,18 +1007,27 @@ them. glTF already plans for this: the clearcoat texture's red channel and the c
 roughness texture's green, or the transmission texture's red and the thickness texture's
 green, can be one image, and often are. The loader packs those four channels into one texture
 (`MATERIAL_TEXTURE_LAYERS`: clear coat, its roughness, transmission, thickness), and the sheen's
-colour and roughness into another. When they come from different images, it decodes them,
+colour and roughness into another. Iridescence and anisotropy have no slot of their own: the
+iridescence factor and thickness maps take the layers texture's first two channels when the
+material has no clear coat, or the last two when it has no transmission, and the anisotropy
+map takes the sheen's slot when there is no sheen. A material that would need more keeps the
+factors and loses the maps, with a warning in the log (none of the sample models does). When they come from different images, it decodes them,
 scales them to the largest one's size and copies the channels across (`pack_textures`). A
 `_Static_assert` in `renderer.c` keeps the count honest.
 
 **Limits.** A transmissive surface seen through another one isn't there: the copy was made
 before either was drawn. Thickness is in the model's units, without its nodes' scale. Lights
-shining through a thick volume aren't bent by it. Not yet: `KHR_materials_specular`,
-iridescence, anisotropy and dispersion.
+shining through a thick volume aren't bent by it. Iridescence's colour is worked out for the
+view angle only, not for each light's half vector. Screen-space reflections replace the
+environment reflection with the base layer's plain Fresnel, leaving out iridescence and
+anisotropy as they leave out the clear coat and sheen. Not yet: `KHR_materials_specular` and
+dispersion.
 
 The Khronos sample models show each one: `ClearCoatTest`, `SheenChair`, `TransmissionTest`,
-`TransmissionRoughnessTest`, `IORTestGrid`, `AttenuationTest`, `DragonAttenuation` and
-`TextureTransformMultiTest` (`tools/fetch_sample_models.sh NAME`).
+`TransmissionRoughnessTest`, `IORTestGrid`, `AttenuationTest`, `DragonAttenuation`,
+`TextureTransformMultiTest`, `IridescenceSuzanne`, `IridescentDishWithOlives`, `IridescenceLamp`,
+`AnisotropyBarnLamp`, `AnisotropyStrengthTest`, `AnisotropyRotationTest` and `AnisotropyDiscTest`
+(`tools/fetch_sample_models.sh NAME`).
 
 ## How lights work
 
@@ -1739,7 +1769,9 @@ reflection there. After the lighting pass, a compute shader does this for each p
 What it can't do: reflect what's off the screen or hidden behind something (the environment
 map stays there), reflect blended surfaces and particles in front of the reflector correctly
 (they're in the picture but not in the depth buffer, so the ray goes through them), or show
-the clear coat's or sheen's own reflections, which are left as the lighting pass drew them.
+the clear coat's or sheen's own reflections, which are left as the lighting pass drew them
+(nor iridescence's colours or anisotropy's stretch: it reflects with the base layer's plain
+Fresnel and normal).
 With fog the result is only roughly right: the found colour carries the fog between the camera
 and what was hit, not between the reflector and it, and what's added isn't dimmed by the fog in
 front of the reflector.
@@ -2144,9 +2176,9 @@ vertex.
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
 - Transparent and transmissive surfaces that cast tinted shadows
-- More material extensions: `KHR_materials_specular`, iridescence (soap bubbles, oil films),
-  anisotropy (brushed metal), and normal maps for the clear coat, which need a way past the
-  16-sampler limit (texture arrays, or packing normal maps two channels each)
+- More material extensions: `KHR_materials_specular`, dispersion, and normal maps for the
+  clear coat, which need a way past the 16-sampler limit (texture arrays, or packing normal
+  maps two channels each)
 - Transmissive surfaces seen through each other: a second copy after the nearest ones, or
   drawing the farthest into the copy first
 - A second set of texture coordinates (`TEXCOORD_1`), which baked occlusion maps often use

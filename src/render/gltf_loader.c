@@ -516,14 +516,49 @@ static void load_materials(LoadContext* lc) {
             /* cgltf gives FLT_MAX for "never absorbed". */
             desc.attenuation_distance = m->volume.attenuation_distance < FLT_MAX ? m->volume.attenuation_distance : 0.0f;
         }
-        if (m->has_clearcoat || m->has_transmission) {
+        /* Iridescence: a film a few hundred nanometres thick (see mesh.glsl).
+         * Its two maps (how much film, r of one; how thick, g of the other)
+         * go into the layers texture's free channels: r and g without a clear
+         * coat, else b and a without transmission. */
+        const cgltf_iridescence* iri = &m->iridescence;
+        bool iri_maps = m->has_iridescence && (iri->iridescence_texture.texture || iri->iridescence_thickness_texture.texture);
+        bool iri_rg = iri_maps && !m->has_clearcoat;
+        bool iri_ba = iri_maps && !iri_rg && !m->has_transmission;
+        if (m->has_iridescence) {
+            desc.iridescence = iri->iridescence_factor;
+            desc.iridescence_ior = iri->iridescence_ior;
+            desc.iridescence_thickness_min = iri->iridescence_thickness_min;
+            desc.iridescence_thickness_max = iri->iridescence_thickness_max;
+            desc.iridescence_maps = iri_rg ? 1u : iri_ba ? 2u : 0u;
+            if (iri_maps && !iri_rg && !iri_ba) {
+                LOG_WARN("Iridescence maps with both a clear coat and transmission aren't supported: using its factors");
+            }
+        }
+        if (m->has_clearcoat || m->has_transmission || iri_rg || iri_ba) {
+            const cgltf_texture_view* iri_factor = &iri->iridescence_texture;
+            const cgltf_texture_view* iri_thickness = &iri->iridescence_thickness_texture;
             const PackSource layers[4] = {
-                {m->has_clearcoat ? &m->clearcoat.clearcoat_texture : NULL, 0},
-                {m->has_clearcoat ? &m->clearcoat.clearcoat_roughness_texture : NULL, 1},
-                {m->has_transmission ? &m->transmission.transmission_texture : NULL, 0},
-                {m->has_volume && m->has_transmission ? &m->volume.thickness_texture : NULL, 1},
+                {m->has_clearcoat ? &m->clearcoat.clearcoat_texture : iri_rg ? iri_factor : NULL, 0},
+                {m->has_clearcoat ? &m->clearcoat.clearcoat_roughness_texture : iri_rg ? iri_thickness : NULL, 1},
+                {m->has_transmission ? &m->transmission.transmission_texture : iri_ba ? iri_factor : NULL, 0},
+                {m->has_volume && m->has_transmission ? &m->volume.thickness_texture : iri_ba ? iri_thickness : NULL,
+                 1},
             };
             tex[MATERIAL_TEXTURE_LAYERS] = pack_textures(lc, layers, TEXTURE_USE_DATA);
+        }
+        /* Anisotropy: its map (direction in r and g, strength in b) takes
+         * the sheen's slot, when the material has no sheen. */
+        if (m->has_anisotropy) {
+            desc.anisotropy = m->anisotropy.anisotropy_strength;
+            desc.anisotropy_rotation = m->anisotropy.anisotropy_rotation;
+            const cgltf_texture_view* map = &m->anisotropy.anisotropy_texture;
+            if (map->texture && !m->has_sheen) {
+                const PackSource aniso[4] = {{map, 0}, {map, 1}, {map, 2}, {NULL, 3}};
+                tex[MATERIAL_TEXTURE_SHEEN] = pack_textures(lc, aniso, TEXTURE_USE_DATA);
+                desc.anisotropy_map = true;
+            } else if (map->texture) {
+                LOG_WARN("Anisotropy maps on a material with a sheen aren't supported: using its factors");
+            }
         }
 
         switch (m->alpha_mode) {
@@ -998,7 +1033,7 @@ static bool check_required_extensions(const cgltf_data* data) {
         "KHR_materials_pbrSpecularGlossiness", "KHR_mesh_quantization",      "KHR_materials_emissive_strength",
         "KHR_lights_punctual",                 "KHR_texture_transform",      "KHR_materials_ior",
         "KHR_materials_clearcoat",             "KHR_materials_sheen",        "KHR_materials_transmission",
-        "KHR_materials_volume"};
+        "KHR_materials_volume",                "KHR_materials_iridescence",  "KHR_materials_anisotropy"};
     bool ok = true;
     for (cgltf_size i = 0; i < data->extensions_required_count; ++i) {
         bool known = false;

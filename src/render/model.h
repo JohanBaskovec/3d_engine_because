@@ -55,9 +55,12 @@ typedef enum MaterialTextureSlot {
     MATERIAL_TEXTURE_NORMAL,             /* linear: tangent-space normal */
     MATERIAL_TEXTURE_OCCLUSION,          /* linear: r = ambient occlusion */
     MATERIAL_TEXTURE_EMISSIVE,           /* sRGB: emitted colour */
-    /* linear: r = clearcoat, g = clearcoat roughness, b = transmission, a = thickness */
+    /* linear: r = clearcoat, g = clearcoat roughness, b = transmission, a = thickness; the
+     * iridescence maps (factor, film thickness) take r, g or b, a when those are free */
     MATERIAL_TEXTURE_LAYERS,
-    MATERIAL_TEXTURE_SHEEN,              /* sRGB: rgb = sheen colour; a (linear) = sheen roughness */
+    /* sRGB: rgb = sheen colour; a (linear) = sheen roughness. Without a sheen,
+     * linear: the anisotropy map (rg = direction, b = strength). */
+    MATERIAL_TEXTURE_SHEEN,
     MATERIAL_TEXTURE_COUNT
 } MaterialTextureSlot;
 
@@ -101,6 +104,13 @@ typedef struct MaterialDesc {
     float thickness;            /* of the volume behind the surface; 0 = thin-walled */
     Vec3 attenuation_color;     /* colour light turns after attenuation_distance inside */
     float attenuation_distance; /* 0 = no absorption */
+    float iridescence;          /* a thin film on top (soap bubbles, oil on water), 0..1 */
+    float iridescence_ior;      /* the film's index of refraction */
+    float iridescence_thickness_min, iridescence_thickness_max; /* nanometres, across its thickness map */
+    uint32_t iridescence_maps;  /* where its maps are in MATERIAL_TEXTURE_LAYERS: 0 none, 1 r and g, 2 b and a */
+    float anisotropy;           /* highlights stretched along a direction (brushed metal), 0..1 */
+    float anisotropy_rotation;  /* radians, that direction's angle from the tangent */
+    bool anisotropy_map;        /* MATERIAL_TEXTURE_SHEEN holds the anisotropy map */
 } MaterialDesc;
 
 /* glTF defaults: white, fully metallic and fully rough, no textures, no extensions. */
@@ -116,8 +126,9 @@ typedef struct Material {
     /* Drawn in the transmission pass, after everything else, over a copy of
      * the picture behind it (see transmission.h). */
     bool transmissive;
-    /* Uses a material extension (a clear coat, a sheen, transmission or a
-     * texture transform): drawn with the mesh shader variant that has their
+    /* Uses a material extension (a clear coat, a sheen, transmission,
+     * iridescence, anisotropy or a texture transform): drawn with the mesh
+     * shader variant that has their
      * code (MATERIAL_EXTENSIONS in material.glsl). */
     bool extensions;
 } Material;

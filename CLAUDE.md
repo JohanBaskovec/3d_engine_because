@@ -88,7 +88,8 @@ works, slowly: the demo runs at about 8 fps.
   because a phone reserves registers for a shader's heaviest path. New feature code that most
   surfaces skip goes behind one of these (or a new one), and with it off the shader must give
   exactly what it gives with the feature unused: test a change on a plain model and on an
-  extensions model (ClearCoatTest, SheenChair, TextureTransformMultiTest).
+  extensions model (ClearCoatTest, SheenChair, TextureTransformMultiTest, IridescenceLamp,
+  AnisotropyBarnLamp).
 - **Pipelines** (`pipeline.c`): every pipeline is made there, through the pipeline cache, with a
   recipe kept for hot reload, which swaps a `Pipeline`'s handles in place: a `Pipeline` must not
   be copied or moved once made, and nothing may keep a `VkPipeline` across frames. Test shader

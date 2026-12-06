@@ -45,7 +45,9 @@ if [ ${#NAMES[@]} -eq 0 ]; then
            AnimatedMorphCube MorphPrimitivesTest MorphStressTest
            LightsPunctualLamp DirectionalLight PlaysetLightTest
            ClearCoatTest SheenChair TransmissionTest TransmissionRoughnessTest IORTestGrid
-           AttenuationTest DragonAttenuation TextureTransformMultiTest)
+           AttenuationTest DragonAttenuation TextureTransformMultiTest
+           IridescenceSuzanne IridescentDishWithOlives IridescenceLamp
+           AnisotropyBarnLamp AnisotropyRotationTest AnisotropyStrengthTest AnisotropyDiscTest)
 fi
 echo "Single-file models (.glb):"
 for m in "${NAMES[@]}"; do

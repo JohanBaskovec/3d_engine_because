@@ -1,0 +1,35 @@
+# A fountain: a jet of water that falls back and bounces off the ground,
+# with a fine mist around its foot. No flipbooks: soft discs, stretched along
+# their motion into streaks.
+# Run it with: engine --effect effects/fountain.effect
+
+[emitter]                     # the jet
+count = 1500
+position = 0 0.1 0
+radius = 0.04
+velocity = 0 4.5 0
+spread = 0.5
+acceleration = 0 -9.8 0      # gravity
+drag = 0.05
+life = 1.6 2
+size = 0.05 0.04
+color_start = 0.75 0.85 0.95 0.6
+color_end = 0.8 0.9 1 0
+bounce = 0.2                 # splashes on what's under it (the depth buffer)
+anisotropy = 0.6             # water sends the light on forwards: bright against the sun
+stretch = 0.03
+
+[emitter]                     # mist
+count = 200
+position = 0 0.2 0
+radius = 0.6
+velocity = 0 0.2 0
+spread = 0.2
+acceleration = 0 0 0
+drag = 0.8
+life = 2 3
+size = 0.4 1
+color_start = 0.85 0.9 0.95 0.12
+color_end = 0.9 0.95 1 0
+anisotropy = 0.6
+flipbook = smoke

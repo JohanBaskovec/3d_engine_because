@@ -12,9 +12,11 @@
 
 #include "render/adaptive_resolution.h"
 #include "render/animation.h"
+#include "render/flipbook.h"
 #include "render/light_clusters.h"
 #include "render/texture_cache.h"
 #include "scene/character.h"
+#include "scene/effect.h"
 
 static int failures = 0;
 
@@ -1417,6 +1419,185 @@ static void test_adaptive_resolution(void) {
     check_near("adaptive off changes nothing", adaptive_resolution_scale(&a), 1.0f);
 }
 
+/* Effect files: keys, defaults, mistakes and where they are, placing. */
+static void test_effects(void) {
+    Effect e;
+    char error[256];
+    const char* text = "# a campfire\n"
+                       "[emitter]\n"
+                       "count = 70   # flames\n"
+                       "position = 0 0.15 0\n"
+                       "life = 0.5 0.9\n"
+                       "size = 0.55 0.25\n"
+                       "color_start = 1 0.5 0.25 0.8\n"
+                       "emissive = 1.5\n"
+                       "flipbook = fire\n"
+                       "\n"
+                       "[emitter]\n"
+                       "\tvelocity =  1 2 3  \n"
+                       "flipbook = sheet.png 4 2\n"
+                       "flipbook_fps = 12\n";
+    bool ok = effect_parse(text, &e, error, sizeof(error));
+    check(ok, "effect: parses", ok, 1);
+    check(e.count == 2, "effect: emitters", (float)e.count, 2);
+    const ParticleEmitter* a = &e.emitters[0].emitter;
+    check(a->count == 70, "effect: count", (float)a->count, 70);
+    check_near("effect: position y", a->position.y, 0.15f);
+    check_near("effect: life min", a->life_min, 0.5f);
+    check_near("effect: life max", a->life_max, 0.9f);
+    check_near("effect: size start", a->size_start, 0.55f);
+    check_near("effect: size end", a->size_end, 0.25f);
+    check_near("effect: colour b", a->color_start.z, 0.25f);
+    check_near("effect: colour a", a->color_start.w, 0.8f);
+    check_near("effect: emissive", a->emissive, 1.5f);
+    check(strcmp(e.emitters[0].flipbook, "fire") == 0, "effect: built-in flipbook", 0, 0);
+    check(a->flipbook == NULL, "effect: no GPU flipbook yet", 0, 0);
+    /* What the file doesn't say keeps particle_emitter_default's value. */
+    ParticleEmitter d = particle_emitter_default();
+    check_near("effect: default drag", a->drag, d.drag);
+    check_near("effect: default spread", a->spread, d.spread);
+    const EffectEmitter* b = &e.emitters[1];
+    check(b->emitter.count == d.count, "effect: default count", (float)b->emitter.count, (float)d.count);
+    check_near("effect: velocity x", b->emitter.velocity.x, 1.0f);
+    check_near("effect: velocity z", b->emitter.velocity.z, 3.0f);
+    check(strcmp(b->flipbook, "sheet.png") == 0, "effect: picture flipbook", 0, 0);
+    check(b->columns == 4 && b->rows == 2, "effect: picture's frames", (float)b->columns, 4);
+    check_near("effect: fps", b->emitter.flipbook_fps, 12.0f);
+
+    /* Mistakes, and the line they're on. */
+    struct {
+        const char* text;
+        const char* error;
+    } bad[] = {
+        {"", "line 0: no [emitter]"},
+        {"# nothing\n\n", "line 2: no [emitter]"},
+        {"count = 3\n", "line 1: 'count' before any [emitter]"},
+        {"[emitter]\n[fountain]\n", "line 2: unknown section [fountain]"},
+        {"[emitter]\n\nspeed = 3\n", "line 3: unknown key 'speed'"},
+        {"[emitter]\nvelocity = 1 2\n", "line 2: 'velocity' wants 3 numbers"},
+        {"[emitter]\nvelocity = 1 2 3 4\n", "line 2: 'velocity' wants 3 numbers"},
+        {"[emitter]\ndrag = fast\n", "line 2: 'drag' wants 1 number"},
+        {"[emitter]\ncount = 0\n", "line 2: count wants a number from 1 to 65536"},
+        {"[emitter]\ncount = 70000\n", "line 2: count wants a number from 1 to 65536"},
+        {"[emitter]\nlife 3\n", "line 2: expected key = value"},
+        {"[emitter]\nflipbook = sheet.png\n", "line 2: flipbook wants smoke, fire, or a picture with its columns and rows"},
+        {"[emitter]\nflipbook = smoke 8 8\n", "line 2: flipbook wants smoke, fire, or a picture with its columns and rows"},
+        {"[emitter]\nflipbook = sheet.png 0 4\n", "line 2: flipbook wants smoke, fire, or a picture with its columns and rows"},
+        {"[emitter]\nflipbook =\n", "line 2: flipbook wants smoke, fire, or a picture with its columns and rows"},
+        {"[emitter]\n[emitter]\n[emitter]\n[emitter]\n[emitter]\n[emitter]\n[emitter]\n[emitter]\n[emitter]\n",
+         "line 9: more than 8 emitters"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        bool parsed = effect_parse(bad[i].text, &e, error, sizeof(error));
+        bool right = !parsed && strcmp(error, bad[i].error) == 0;
+        if (!right) printf("  effect error %zu: \"%s\", want \"%s\"\n", i, parsed ? "(parsed)" : error, bad[i].error);
+        check(right, "effect: error and line", (float)i, (float)i);
+    }
+    /* Windows line endings read the same. */
+    ok = effect_parse("[emitter]\r\nradius = 2\r\n", &e, error, sizeof(error));
+    check(ok && fabsf(e.emitters[0].emitter.radius - 2.0f) < 1e-6f, "effect: CRLF", e.emitters[0].emitter.radius, 2);
+
+    /* Placing: positions move and scale, sizes and speeds scale, times don't. */
+    EffectEmitter p = {.emitter = particle_emitter_default()};
+    p.emitter.position = vec3(1.0f, 2.0f, 0.0f);
+    p.emitter.velocity = vec3(0.0f, 3.0f, 0.0f);
+    p.emitter.acceleration = vec3(0.0f, -9.8f, 0.0f);
+    p.emitter.radius = 0.5f;
+    p.emitter.spread = 0.25f;
+    p.emitter.size_start = 0.2f;
+    p.emitter.size_end = 0.4f;
+    p.emitter.life_min = 1.0f;
+    p.emitter.life_max = 2.0f;
+    ParticleEmitter m = effect_place(&p, 10.0f, 0.0f, -5.0f, 2.0f);
+    check_near("place: x", m.position.x, 12.0f);
+    check_near("place: y", m.position.y, 4.0f);
+    check_near("place: z", m.position.z, -5.0f);
+    check_near("place: velocity", m.velocity.y, 6.0f);
+    check_near("place: gravity", m.acceleration.y, -19.6f);
+    check_near("place: radius", m.radius, 1.0f);
+    check_near("place: spread", m.spread, 0.5f);
+    check_near("place: size start", m.size_start, 0.4f);
+    check_near("place: size end", m.size_end, 0.8f);
+    check_near("place: life", m.life_max, 2.0f);
+    check_near("place: drag", m.drag, p.emitter.drag);
+}
+
+/* Alpha summed over a frame of a flipbook, and how far from the frame's
+ * centre it reaches. */
+static float frame_coverage(const uint8_t* pixels, uint32_t width, uint32_t frame, float* border) {
+    uint32_t x0 = (frame % FLIPBOOK_COLUMNS) * FLIPBOOK_FRAME_SIZE, y0 = (frame / FLIPBOOK_COLUMNS) * FLIPBOOK_FRAME_SIZE;
+    float sum = 0.0f;
+    *border = 0.0f;
+    for (uint32_t y = 0; y < FLIPBOOK_FRAME_SIZE; ++y) {
+        for (uint32_t x = 0; x < FLIPBOOK_FRAME_SIZE; ++x) {
+            float a = pixels[((size_t)(y0 + y) * width + x0 + x) * 4 + 3] / 255.0f;
+            sum += a;
+            bool edge = x == 0 || y == 0 || x == FLIPBOOK_FRAME_SIZE - 1 || y == FLIPBOOK_FRAME_SIZE - 1;
+            if (edge) *border = fmaxf(*border, a);
+        }
+    }
+    return sum / (FLIPBOOK_FRAME_SIZE * FLIPBOOK_FRAME_SIZE);
+}
+
+/* The built-in flipbooks: shapes inside their frames, moving, smoke growing,
+ * fire dying down, and fire's colour hotter in the middle. */
+static void test_flipbooks(void) {
+    check(flipbook_kind_from_name("smoke") == FLIPBOOK_SMOKE, "flipbook: smoke", 0, 0);
+    check(flipbook_kind_from_name("fire") == FLIPBOOK_FIRE, "flipbook: fire", 0, 0);
+    check(flipbook_kind_from_name("sheet.png") == FLIPBOOK_NONE, "flipbook: a picture", 0, 0);
+    uint32_t w = 0, h = 0;
+    check(flipbook_make(FLIPBOOK_NONE, &w, &h) == NULL, "flipbook: none", 0, 0);
+    const uint32_t last = FLIPBOOK_COLUMNS * FLIPBOOK_ROWS - 1;
+    for (int kind = FLIPBOOK_SMOKE; kind <= FLIPBOOK_FIRE; ++kind) {
+        uint8_t* pixels = flipbook_make((FlipbookKind)kind, &w, &h);
+        check(pixels != NULL, "flipbook: made", 0, 1);
+        if (!pixels) continue;
+        check(w == FLIPBOOK_COLUMNS * FLIPBOOK_FRAME_SIZE, "flipbook: width", (float)w, FLIPBOOK_COLUMNS * FLIPBOOK_FRAME_SIZE);
+        check(h == FLIPBOOK_ROWS * FLIPBOOK_FRAME_SIZE, "flipbook: height", (float)h, FLIPBOOK_ROWS * FLIPBOOK_FRAME_SIZE);
+        float worst_border = 0.0f, first_border, last_border;
+        for (uint32_t f = 0; f <= last; ++f) {
+            float border;
+            float cover = frame_coverage(pixels, w, f, &border);
+            worst_border = fmaxf(worst_border, border);
+            check(cover > 0.02f, "flipbook: every frame shows something", cover, 0.02f);
+        }
+        /* Nothing touches a frame's border, or the next frame's shape would
+         * bleed in (linear filtering) and edges would show as lines. */
+        check(worst_border == 0.0f, "flipbook: clear borders", worst_border, 0.0f);
+        float first = frame_coverage(pixels, w, 0, &first_border);
+        float final = frame_coverage(pixels, w, last, &last_border);
+        if (kind == FLIPBOOK_SMOKE) check(final > 1.3f * first, "flipbook: smoke grows", final, 1.3f * first);
+        else check(final < 0.8f * first, "flipbook: fire dies down", final, 0.8f * first);
+        /* Neighbouring frames differ (it moves), a little (it's smooth). */
+        uint32_t differ = 0, total = FLIPBOOK_FRAME_SIZE * FLIPBOOK_FRAME_SIZE;
+        float largest = 0.0f;
+        for (uint32_t y = 0; y < FLIPBOOK_FRAME_SIZE; ++y) {
+            for (uint32_t x = 0; x < FLIPBOOK_FRAME_SIZE; ++x) {
+                float a0 = pixels[((size_t)y * w + x) * 4 + 3], a1 = pixels[((size_t)y * w + x + FLIPBOOK_FRAME_SIZE) * 4 + 3];
+                differ += a0 != a1;
+                largest = fmaxf(largest, fabsf(a0 - a1) / 255.0f);
+            }
+        }
+        check(differ > total / 20, "flipbook: frames move", (float)differ, (float)(total / 20));
+        check(largest < 0.6f, "flipbook: frames move smoothly", largest, 0.6f);
+        if (kind == FLIPBOOK_FIRE) {
+            /* The middle of the flame's base is hotter (more green: yellow)
+             * than near its edge (red-orange). */
+            uint32_t cx = FLIPBOOK_FRAME_SIZE / 2, cy = FLIPBOOK_FRAME_SIZE * 3 / 4;
+            const uint8_t* mid = pixels + ((size_t)cy * w + cx) * 4;
+            uint32_t ex = cx;
+            while (ex + 1 < FLIPBOOK_FRAME_SIZE && pixels[((size_t)cy * w + ex + 1) * 4 + 3] > 40) ++ex;
+            const uint8_t* rim = pixels + ((size_t)cy * w + ex) * 4;
+            check(mid[1] > rim[1] + 20, "flipbook: fire hotter inside", mid[1], rim[1] + 20);
+        } else {
+            /* Smoke is grey: the particle's colour tints it. */
+            const uint8_t* mid = pixels + ((size_t)(FLIPBOOK_FRAME_SIZE / 2) * w + FLIPBOOK_FRAME_SIZE / 2) * 4;
+            check(mid[0] == mid[1] && mid[1] == mid[2], "flipbook: smoke is grey", mid[0], mid[1]);
+        }
+        free(pixels);
+    }
+}
+
 int main(void) {
     test_adaptive_resolution();
     test_texture_cache();
@@ -1439,6 +1620,8 @@ int main(void) {
     test_jumping();
     test_foot_ik();
     test_light_clusters();
+    test_effects();
+    test_flipbooks();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

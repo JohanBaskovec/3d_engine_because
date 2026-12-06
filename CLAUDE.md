@@ -20,7 +20,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
-  texture cache, adaptive resolution). Add tests there for new CPU-side math.
+  texture cache, adaptive resolution, effect files, the built-in flipbooks). Add tests there for new CPU-side math.
 
 ## Running without a display
 
@@ -205,7 +205,12 @@ works, slowly: the demo runs at about 8 fps.
   shared with `fog.comp`, and `probe_grid.glsl`, shared with `mesh.glsl`: changes there reach
   all three. The demo scene has smoke and sparks; loaded models have none unless `--smoke`, so
   pixel checks are unaffected. The fragment shader samples depth while it is the read-only
-  depth attachment: no pass that draws particles may write depth.
+  depth attachment: no pass that draws particles may write depth. Each system's set 2 also
+  binds its flipbook (a white texel without one): 11 fragment samplers. Effect files
+  (`--effect`, `effect.c`, examples in `effects/`) reload when saved; check a change to them
+  or the flipbooks (`flipbook.c`) with `effects/campfire.effect` on the demo, `--no-oit` too.
+  Particle simulation runs on real time, so particle pictures can't be compared pixel for
+  pixel: look at them.
 - **TAA** (`taa.c`): off unless `--taa` or T, and no preset turns it on, so pixel checks run
   without it. The jitter is only in `scene.view_proj` (`scene.proj`, culling and the resolve's
   reprojection don't have it); while it's on, postfx reads `taa.resolved` instead of the HDR

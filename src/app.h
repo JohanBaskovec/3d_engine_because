@@ -9,6 +9,7 @@
 #include "render/renderer.h"
 #include "scene/character.h"
 #include "scene/demo_scene.h"
+#include "scene/effect.h"
 #include "scene/fly_camera.h"
 
 /*
@@ -102,6 +103,10 @@ typedef struct AppOptions {
     Vec3 sun_direction;
     bool has_smoke;         /* smoke rises from smoke_position in loaded models */
     Vec3 smoke_position;
+    const char* effect_path;  /* an effect file (see effect.h), reloaded when it changes */
+    bool has_effect_at;       /* placed at effect_at, scaled by effect_scale (else on the scene's ground) */
+    Vec3 effect_at;
+    float effect_scale;
     const char* level_path; /* a static model to walk through: loaded models stand in it (see app.c) */
     float character_height; /* in a level, models are scaled to this height (level units, metres) */
     bool has_spawn;         /* in a level, models stand at `spawn` (else at its middle) */
@@ -132,6 +137,17 @@ typedef struct App {
     bool has_model;
     ParticleSystem smoke; /* --smoke, in a loaded model */
     bool has_smoke;
+    /* --effect: the file's emitters, and the systems made from them in the
+     * current scene, each with the flipbook it made (or shares an earlier one's). */
+    Effect effect;
+    bool has_effect; /* the file was read at least once */
+    ParticleSystem effect_systems[EFFECT_EMITTERS_MAX];
+    ParticleFlipbook effect_flipbooks[EFFECT_EMITTERS_MAX];
+    uint32_t effect_system_count;
+    Vec3 effect_origin;
+    float effect_scale;
+    int64_t effect_mtime; /* the file's, when it was read */
+    double effect_check;  /* when hot reload last looked at it */
     Model floor;       /* created once, if the options ask for a floor */
     bool floor_created;
     bool has_floor;    /* shown under the current model */

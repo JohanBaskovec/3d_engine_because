@@ -8,10 +8,13 @@
 #include <string.h>
 
 #include "core/array.h"
+#include "core/file.h"
 #include "core/log.h"
+#include "render/flipbook.h"
 #include "render/gltf_loader.h"
 #include "render/texture_cache.h"
 #include "render/texture_compress.h"
+#include "stb/stb_image.h"
 
 AppOptions app_default_options(void) {
     return (AppOptions){
@@ -26,6 +29,7 @@ AppOptions app_default_options(void) {
         .shadow_distance = -1.0f,
         .ao_radius = -1.0f,
         .ao_power = 2.0f,
+        .effect_scale = 1.0f,
         .bloom = 0.04f,
         .quality = QUALITY_HIGH,
         .quality_hint = "P to change",
@@ -547,6 +551,115 @@ static void load_level(App* app, const char* path) {
     }
 }
 
+/* ---- Effects (--effect): particle emitters from a text file ---- */
+
+/* Reads and parses the effect file into `out`; logs why if it can't. */
+static bool read_effect(const char* path, Effect* out) {
+    size_t size = 0;
+    char* bytes = file_read_all(path, &size);
+    if (!bytes) {
+        LOG_WARN("Could not read the effect %s", path);
+        return false;
+    }
+    /* effect_parse wants a string: copy with a terminating zero. */
+    char* text = malloc(size + 1);
+    if (!text) {
+        free(bytes);
+        return false;
+    }
+    memcpy(text, bytes, size);
+    text[size] = '\0';
+    free(bytes);
+    char error[256];
+    bool ok = effect_parse(text, out, error, sizeof(error));
+    free(text);
+    if (!ok) LOG_WARN("%s: %s", path, error);
+    return ok;
+}
+
+/* An emitter's flipbook: one the engine draws (smoke, fire), or a picture,
+ * found next to the effect file unless its path is absolute. False (and the
+ * particles stay soft discs) if the picture can't be read. */
+static bool make_effect_flipbook(App* app, const EffectEmitter* e, ParticleFlipbook* out) {
+    GpuContext* ctx = &app->renderer.ctx;
+    FlipbookKind kind = flipbook_kind_from_name(e->flipbook);
+    if (kind != FLIPBOOK_NONE) {
+        uint32_t w, h;
+        uint8_t* pixels = flipbook_make(kind, &w, &h);
+        if (!pixels) return false;
+        particle_flipbook_create(ctx, pixels, w, h, FLIPBOOK_COLUMNS, FLIPBOOK_ROWS, out);
+        free(pixels);
+        return true;
+    }
+    char path[1024];
+    const char* slash = strrchr(app->opts.effect_path, '/');
+    if (e->flipbook[0] == '/' || !slash) snprintf(path, sizeof(path), "%s", e->flipbook);
+    else snprintf(path, sizeof(path), "%.*s/%s", (int)(slash - app->opts.effect_path), app->opts.effect_path, e->flipbook);
+    size_t size = 0;
+    uint8_t* file = file_read_all(path, &size);
+    int w = 0, h = 0, channels = 0;
+    uint8_t* pixels = file ? stbi_load_from_memory(file, (int)size, &w, &h, &channels, STBI_rgb_alpha) : NULL;
+    free(file);
+    if (!pixels) {
+        LOG_WARN("Could not load the flipbook %s", path);
+        return false;
+    }
+    particle_flipbook_create(ctx, pixels, (uint32_t)w, (uint32_t)h, e->columns, e->rows, out);
+    stbi_image_free(pixels);
+    return true;
+}
+
+/* The effect's particle systems, placed at app->effect_origin. */
+static void create_effect_systems(App* app) {
+    for (uint32_t i = 0; i < app->effect.count; ++i) {
+        const EffectEmitter* e = &app->effect.emitters[i];
+        ParticleEmitter emitter = effect_place(e, app->effect_origin.x, app->effect_origin.y, app->effect_origin.z,
+                                               app->effect_scale);
+        if (e->flipbook[0]) {
+            /* Emitters with the same flipbook share one texture. */
+            for (uint32_t j = 0; j < i && !emitter.flipbook; ++j) {
+                if (strcmp(app->effect.emitters[j].flipbook, e->flipbook) == 0 &&
+                    app->effect_flipbooks[j].image.handle) {
+                    emitter.flipbook = &app->effect_flipbooks[j];
+                }
+            }
+            if (!emitter.flipbook && make_effect_flipbook(app, e, &app->effect_flipbooks[i])) {
+                emitter.flipbook = &app->effect_flipbooks[i];
+            }
+        }
+        renderer_create_particles(&app->renderer, &emitter, &app->effect_systems[i]);
+    }
+    app->effect_system_count = app->effect.count;
+}
+
+/* Only once the GPU is done with them. */
+static void destroy_effect_systems(App* app) {
+    for (uint32_t i = 0; i < app->effect_system_count; ++i) {
+        renderer_destroy_particles(&app->renderer, &app->effect_systems[i]);
+        particle_flipbook_destroy(&app->renderer.ctx, &app->effect_flipbooks[i]);
+    }
+    app->effect_system_count = 0;
+}
+
+/* Hot reload: once a second, looks whether the file changed, and if it reads
+ * well, swaps the systems for new ones. A file with a mistake keeps the old
+ * effect on screen and logs the line to fix. */
+static void reload_effect(App* app, double now) {
+    if (!app->opts.effect_path || now - app->effect_check < 1.0) return;
+    app->effect_check = now;
+    int64_t mtime = file_modified_time(app->opts.effect_path);
+    if (mtime == app->effect_mtime) return;
+    app->effect_mtime = mtime;
+    Effect effect;
+    if (!read_effect(app->opts.effect_path, &effect)) return;
+    vkDeviceWaitIdle(app->renderer.ctx.device); /* frames in flight may still draw the old systems */
+    destroy_effect_systems(app);
+    app->effect = effect;
+    app->has_effect = true;
+    create_effect_systems(app);
+    LOG_INFO("Effect reloaded: %u emitters", app->effect.count);
+}
+
 /* Model number `index` (0 = the demo scene), with its camera, animation and
  * lighting. `first` is the model shown at startup, which the options can
  * place the camera for and start the animation of. */
@@ -638,6 +751,29 @@ static void scene_load(App* app, uint32_t index, bool first) {
         renderer_create_particles(renderer, &smoke, &app->smoke);
         LOG_INFO("Smoke at %.2f, %.2f, %.2f, %.2f times the demo's size", smoke.position.x, smoke.position.y,
                  smoke.position.z, radius / 10.0f);
+    }
+    /* The effect stands on the ground beside the model (to its right, seen
+     * from the front), sized like the smoke: effects are made for the demo,
+     * about 20 m across. A level is in metres already. On the demo, it's in
+     * the open space left of the glass panes. --effect-at places it, at its
+     * own scale. */
+    if (app->has_effect) {
+        if (opts->has_effect_at) {
+            app->effect_origin = opts->effect_at;
+            app->effect_scale = opts->effect_scale;
+        } else if (app->has_model) {
+            Vec3 c = vec3_scale(vec3_add(bounds_min, bounds_max), 0.5f);
+            app->effect_scale = in_level ? 1.0f : radius / 10.0f;
+            app->effect_origin = vec3(bounds_max.x + 2.0f * app->effect_scale, bounds_min.y, c.z);
+            if (in_level) {
+                Vec3 feet = app->character.position;
+                app->effect_origin = vec3(feet.x + app->model_size + 1.0f, feet.y, feet.z);
+            }
+        } else {
+            app->effect_origin = vec3(-3.0f, 0.0f, 2.5f);
+            app->effect_scale = 1.0f;
+        }
+        create_effect_systems(app);
     }
     app->camera = fly_camera_create(vec3(0.0f, 2.5f, 7.0f), vec3(0.0f, 1.0f, 0.0f));
     if (in_level) {
@@ -733,6 +869,7 @@ static void scene_unload(App* app) {
     else demo_scene_destroy(renderer, &app->demo);
     if (app->has_smoke) renderer_destroy_particles(renderer, &app->smoke);
     app->has_smoke = false;
+    destroy_effect_systems(app);
     app->has_model = false;
 }
 
@@ -792,6 +929,12 @@ void app_init(App* app, Window* window, const AppOptions* options) {
         app->floor_created = true;
     }
     if (opts->level_path) load_level(app, opts->level_path);
+    if (opts->effect_path) {
+        /* A file with a mistake isn't fatal: hot reload picks it up once fixed. */
+        app->effect_mtime = file_modified_time(opts->effect_path);
+        app->has_effect = read_effect(opts->effect_path, &app->effect);
+        if (app->has_effect) LOG_INFO("Effect %s: %u emitters", opts->effect_path, app->effect.count);
+    }
     scene_load(app, app->path_count > 0 && !opts->start_on_demo ? 1 : 0, true);
 
     app->start_time = window_time();
@@ -1102,6 +1245,8 @@ bool app_frame(App* app, const Controls* controls) {
     app->last_time = now;
     float t = (float)(now - app->start_time);
 
+    reload_effect(app, now);
+
     /* A switch asked for last frame, which said so on screen. */
     if (app->pending_model) {
         uint32_t index = app->pending_model - 1;
@@ -1227,6 +1372,7 @@ bool app_frame(App* app, const Controls* controls) {
         else renderer_draw_model(renderer, &app->level, mat4_identity());
     }
     if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
+    for (uint32_t i = 0; i < app->effect_system_count; ++i) renderer_draw_particles(renderer, &app->effect_systems[i]);
     draw_swarm(app, t);
     renderer_end_frame(renderer);
 

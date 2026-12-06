@@ -1,0 +1,52 @@
+# A campfire: flames, the smoke above them and sparks flying up.
+# Run it with: engine --effect effects/campfire.effect
+# Edit and save while the engine runs: it reloads the file (the log says
+# "Effect reloaded", or which line it can't read).
+# Units are metres and seconds; the effect is scaled where it's placed.
+
+[emitter]                     # the flames
+count = 70
+position = 0 0.15 0
+radius = 0.18
+velocity = 0 0.9 0
+spread = 0.15
+acceleration = 0 0.6 0       # hot air rises faster and faster
+drag = 0.5
+life = 0.5 0.9
+size = 0.55 0.25             # big at the base, licking up thin
+color_start = 1 1 1 0.8      # the flipbook has the flame's colours
+color_end = 1 0.8 0.6 0
+emissive = 1.5
+spin = 0                     # flames stay upright
+flipbook = fire              # its frames run over each flame's life
+
+[emitter]                     # smoke, above the flames
+count = 120
+position = 0 0.8 0
+radius = 0.15
+velocity = 0.05 0.6 0
+spread = 0.12
+acceleration = 0.1 0.1 0     # a light breeze
+drag = 0.4
+life = 3 4.5
+size = 0.4 1.8
+color_start = 0.35 0.33 0.32 0.35
+color_end = 0.55 0.55 0.56 0
+anisotropy = 0.3
+spin = 0.3
+flipbook = smoke
+
+[emitter]                     # sparks
+count = 60
+position = 0 0.3 0
+radius = 0.15
+velocity = 0 1.8 0
+spread = 0.9
+acceleration = 0 0.5 0       # carried up by the heat
+drag = 0.6
+life = 0.8 1.6
+size = 0.025 0.01
+color_start = 1 0.55 0.15 1
+color_end = 1 0.25 0.05 0
+emissive = 12
+stretch = 0.04

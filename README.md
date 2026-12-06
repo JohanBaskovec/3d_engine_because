@@ -94,6 +94,9 @@ Current state:
   sky or the light probes) and drawn without leaving the GPU, blended without sorting through
   OIT, fading softly into surfaces, and bouncing off what the depth buffer shows. Smoke and
   sparks in the demo scene, and `--smoke` in a loaded model
+- Flipbook particles (an animated sprite sheet: built-in smoke and fire drawn by the engine, or
+  a picture) and effects as data: `--effect FILE` reads emitters from a text file (`effects/`
+  has a campfire and a fountain) and reloads it when it's saved
 - A built-in demo scene for when no model is given: a tiled floor, spinning cubes, a grid of
   spheres showing how metallic and roughness change a material, overlapping tinted glass,
   coloured lights (try `--night`), smoke, and sparks thrown off one of the lights
@@ -193,6 +196,8 @@ ctest --test-dir build
 | `--sun X,Y,Z`     | Direction towards the sun (default 0.4,1,0.6)        |
 | `--lights N`      | N small coloured lights wander low over the scene, without shadows (clustered lighting's demo; try with `--night`) |
 | `--smoke X,Y,Z`   | Smoke rising from this point of the loaded models (GPU particles), scaled as the demo's would be in a scene of the model's size: a plume in a building like Sponza, a small puff by a single object |
+| `--effect FILE`   | Particle emitters from an effect file (see "Effects as data"), reloaded when the file changes; it stands beside the model, scaled like `--smoke` (in a level: in metres, beside the character; in the demo scene: left of the glass) |
+| `--effect-at X,Y,Z[,SCALE]` | Where the effect stands instead, and its scale (default 1) |
 | `--shadow-distance X` | How far from the camera shadows reach (default: fitted to the scene; 0 = off) |
 | `--show-cascades` | Tint each shadow cascade (debug view)                |
 | `--no-light-shadows` | Point and spot lights cast no shadows, whatever the preset |
@@ -432,6 +437,7 @@ src/scene/
   character         Play mode's character: speed, turning, jumps, its idle/walk/run blend and action clips
   collision         Collision with a level: a grid of its triangles, raycasts, the character's body, moving bodies
   demo_scene        The built-in demo scene
+  effect            Effect files: particle emitters as text, and placing them in a scene
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
@@ -449,7 +455,8 @@ src/render/
   probes            Light probes: the grid, the bake (cube faces, then sums) and its shadow map
   oit               Weighted blended order-independent transparency: targets, composite
   transmission      The transmission pass: a copy of the picture with mips, and its render pass
-  particles         GPU particles: systems, their simulation (compute) and drawing
+  particles         GPU particles: systems, their simulation (compute) and drawing, flipbooks
+  flipbook          The built-in flipbooks (smoke, fire), drawn on the CPU from 3D noise
   taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
   ssr               Screen-space reflections: depth and blur mip chains, the march (compute)
   light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
@@ -1444,7 +1451,8 @@ rows of the view matrix), turned by the particle's rotation: a billboard, always
 camera. A particle that isn't alive has size 0, its six corners meet, and the triangles cover
 nothing. Sparks are stretched along their velocity on screen, head at the particle and tail
 behind, the way a camera's exposure smears something fast into a streak. The fragment shader
-draws a disc, densest in the middle ((1 − r²)²), with two sizes of value noise for smoke.
+draws a disc, densest in the middle ((1 − r²)²), with two sizes of value noise for smoke, or
+a flipbook's frame (below).
 
 **Soft particles**: where a sprite cuts into the floor, its flat edge would show as a hard
 line. The fragment shader reads the depth buffer at its own pixel, turns both depths into
@@ -1468,6 +1476,78 @@ vertex shader.
 Try the demo scene (smoke where the spot light sweeps, sparks off the orange light, bouncing on
 the floor), with `--fog 1.5`, or Sponza with probes:
 `--smoke -2,0,0 --camera -9,1.6,-0.3,95,8 --sun -0.5,1,0.15`.
+
+### Flipbooks
+
+A disc with noise makes a passable puff, but not a flame: fire has a shape (wide at the base,
+licking up into tongues) that changes as it burns. A **flipbook** is the film-strip answer: a
+sprite sheet, a grid of frames, each a moment of a particle's life, and the particle shows one
+after another. The vertex shader picks the frame from the particle's age: with
+`flipbook_fps = 0` all the frames play once over its life (a flame flares up and dies, a puff
+billows out), otherwise they loop at that rate, each particle starting on a random frame so
+they don't flicker in step. It passes the fragment shader two frames' texture coordinates and
+how far it is between them, and the fragment shader blends the two: 64 frames then play
+smoothly however long the particle lives, instead of stepping from one to the next.
+
+The texture's alpha is the shape, replacing the disc; its colour multiplies the particle's (its
+glow, or the light it was lit with), so a grey smoke sheet can be tinted, and a fire sheet keeps
+its own colours. A particle that doesn't spin is born upright (flames point up), one that does
+at a random angle. Each system binds its flipbook in its own descriptor set, next to its
+particles (a system without one binds a single white texel): the fragment shader then sees set
+0's nine images, the depth buffer and the flipbook, eleven of the sixteen samplers a phone
+guarantees.
+
+The engine draws its two flipbooks itself, on the CPU (`flipbook.c`), so effects need no picture
+files: 8 × 8 frames of 64 pixels. Both are carved out of value noise in three dimensions, the
+third being time: neighbouring frames are close slices of the same noise, so the motion is
+smooth.
+
+- **smoke**: a round puff whose edge is pushed in and out by the noise, thin at the rim and
+  clumpy inside, growing over the frames while its billows slow and spread. Grey, lighter on
+  top, as if lit from above, for the particle's colour to tint.
+- **fire**: a teardrop, widest near its base, its edge pushed sideways by noise that rises
+  through it faster than the flame (tongues licking upwards), narrowing as it dies. Its colour
+  is a rough black body: from red at the edge through orange to yellow-white where it's hottest.
+
+Shapes stay clear of their frame's border: with linear filtering, a shape touching it would
+bleed into the next frame and show as lines. A picture can be used instead (any PNG or JPEG
+grid, `flipbook = sheet.png 8 4`, its colour in sRGB, its alpha linear).
+
+### Effects as data
+
+A campfire is three emitters (flames, smoke, sparks) and a dozen numbers each, and tuning them
+means trying values until it looks right: in C, a recompile each time. An **effect file** is
+those numbers as text (`effect.c`), read when the engine starts and read again whenever the file
+is saved, a second at most later (it compares the file's modification time once a second):
+
+```
+# a comment
+[emitter]                 # starts an emitter with the defaults (particle_emitter_default)
+count = 70
+position = 0 0.15 0       # relative to where the effect stands
+velocity = 0 0.9 0
+life = 0.5 0.9            # shortest and longest, in seconds
+size = 0.55 0.25          # diameter at birth and at death
+color_start = 1 1 1 0.8   # rgb and opacity
+emissive = 1.5            # glows instead of being lit
+spin = 0
+flipbook = fire           # smoke, fire, or: flipbook = sheet.png COLUMNS ROWS
+flipbook_fps = 0
+```
+
+The keys are `ParticleEmitter`'s fields (`particles.h`): `position`, `radius`, `velocity`,
+`spread`, `acceleration`, `drag`, `life`, `size`, `color_start`, `color_end`, `emissive`,
+`bounce`, `anisotropy`, `spin`, `stretch`, `count`, `flipbook` and `flipbook_fps`; up to eight
+emitters. The parser looks the numeric keys up in a table of their offsets in the struct, so a
+new field is one line. A mistake names its line (`line 12: 'velocity' wants 3 numbers`): at
+start-up the engine carries on without the effect, and while running it keeps the last one that
+read well, so a half-typed edit never takes the effect away.
+
+Effects are made in metres for the demo scene, about 20 m across, and scaled where they're
+placed: positions, sizes, speeds and accelerations scale, times don't. A reload waits for the
+GPU to finish its frames, then makes the systems again (their particle counts and flipbooks
+are fixed once made), so the particles start over. Try `--effect effects/campfire.effect` with
+`--night` or `--fog 1.5`, and edit the file while it runs.
 
 ## How ambient occlusion works
 
@@ -2254,9 +2334,10 @@ vertex.
   could read too; local fog volumes (a box of mist in a doorway); steps spent where the fog is
   (with height fog, most of a ray looking up is in clear air)
 - Reusing last frame's fog (temporal reprojection) to take fewer steps
-- Particles: flipbook textures (an animated puff or flame), emitters and effects described in
-  data rather than code, sorting them on the GPU for the low preset (a bitonic sort), light
-  from glowing sparks, particles casting shadows (into the shadow maps, as soft shadows), and
+- Particles: sorting them on the GPU for the low preset (a bitonic sort), light from glowing
+  sparks and flames (a point light that flickers with the effect), effects attached to a
+  model's nodes (a torch in a hand), curves over a particle's life instead of start and end
+  values, motion vectors for flipbook frames (smoother with fewer frames), particles casting shadows (into the shadow maps, as soft shadows), and
   collisions with what's off screen (a height map or a distance field of the scene)
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass

@@ -152,7 +152,11 @@ void main() {
         life = mix(emitter.life.x, emitter.life.y, random01(seed));
         p = emitter.position_radius.xyz + random_in_ball(seed) * emitter.position_radius.w;
         v = emitter.velocity_spread.xyz + random_in_ball(seed) * emitter.velocity_spread.w;
-        rotation = random01(seed) * 6.2831853;
+        // Turned any way, unless it doesn't spin: then upright, as a
+        // flipbook's flames must be (the number is drawn anyway, so the
+        // ones after it stay the same).
+        float turn = random01(seed) * 6.2831853;
+        rotation = emitter.misc.y != 0.0 ? turn : 0.0;
         particle.life_seed.w = random01(seed);
         particle.life_seed.y = lives;
         step_time = age;

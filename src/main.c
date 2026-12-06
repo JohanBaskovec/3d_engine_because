@@ -28,6 +28,8 @@ static void print_usage(const char* exe) {
            "  --no-light-shadows  no shadows from spot and point lights\n"
            "  --sun X,Y,Z       direction towards the sun\n"
            "  --smoke X,Y,Z     smoke rising from this point of the model (GPU particles)\n"
+           "  --effect FILE     particle emitters from an effect file (see effects/), reloaded when it changes\n"
+           "  --effect-at X,Y,Z[,SCALE]  where the effect stands (default: the middle of the ground)\n"
            "  --lights N        N small coloured lights wander over the scene (clustered lighting)\n"
            "  --ao-radius X     ambient occlusion radius in world units\n"
            "                    (default: fitted to the scene; 0 = off)\n"
@@ -226,6 +228,16 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
                 exit(EXIT_FAILURE);
             }
             opts.has_smoke = true;
+        } else if (strcmp(argv[i], "--effect") == 0 && i + 1 < argc) {
+            opts.effect_path = argv[++i];
+        } else if (strcmp(argv[i], "--effect-at") == 0 && i + 1 < argc) {
+            Vec3* p = &opts.effect_at;
+            int n = sscanf(argv[++i], "%f,%f,%f,%f", &p->x, &p->y, &p->z, &opts.effect_scale);
+            if (n < 3 || opts.effect_scale <= 0.0f) {
+                fprintf(stderr, "--effect-at expects X,Y,Z or X,Y,Z,SCALE (SCALE > 0)\n");
+                exit(EXIT_FAILURE);
+            }
+            opts.has_effect_at = true;
         } else if (argv[i][0] != '-') {
             /* Model files: argv lives as long as the program. */
             static const char* paths[64];

@@ -16,13 +16,24 @@ struct Particle {
 layout(set = 2, binding = 0) readonly buffer Particles { Particle particles[]; };
 
 layout(push_constant) uniform Draw {
-    vec4 draw; // x: stretch (seconds of motion); y: 1 = smoke (noise in particle.frag)
+    vec4 draw;     // x: stretch (seconds of motion); y: shape: 0 glowing disc, 1 smoke (noise), 2 flipbook
+    vec4 flipbook; // x, y: columns and rows; z: frames a second (0: all of them over its life)
 } pc;
 
 layout(location = 0) out vec2 v_corner;        // -1..1 across the sprite
 layout(location = 1) out vec4 v_color;         // light, opacity
-layout(location = 2) flat out vec2 v_noise;    // x: 1 = smoke; y: the particle's random number
+layout(location = 2) flat out vec2 v_noise;    // x: the shape (see pc.draw.y); y: the particle's random number
 layout(location = 3) out float v_softness;     // the distance over which it fades into surfaces
+layout(location = 4) out vec4 v_frames;        // flipbook: where this corner is in this frame (xy) and the next (zw)
+layout(location = 5) flat out float v_blend;   // how far between the two frames
+
+// Where `local` (0..1 across a frame, y down) is in frame `frame` of the
+// sheet: frames run left to right, then top to bottom.
+vec2 frame_uv(float frame, vec2 local) {
+    float row = floor(frame / pc.flipbook.x);
+    float column = frame - row * pc.flipbook.x;
+    return (vec2(column, row) + local) / pc.flipbook.xy;
+}
 
 void main() {
     Particle particle = particles[gl_VertexIndex / 6];
@@ -60,4 +71,30 @@ void main() {
     v_color = particle.color;
     v_noise = vec2(pc.draw.y, particle.life_seed.w);
     v_softness = max(radius, 1e-4);
+
+    // The flipbook's frame, from the particle's age: all of them over its
+    // life (the last one at its end), or at a rate from a random first one,
+    // round and round. Between two frames, both, blended in the fragment
+    // shader: a few frames play smoothly.
+    v_frames = vec4(0.0);
+    v_blend = 0.0;
+    if (pc.draw.y > 1.5) {
+        float frames = pc.flipbook.x * pc.flipbook.y;
+        float age = max(particle.velocity_age.w, 0.0);
+        float life = max(particle.life_seed.x, 1e-3);
+        float f = pc.flipbook.z > 0.0 ? age * pc.flipbook.z + floor(particle.life_seed.w * frames)
+                                      : clamp(age / life, 0.0, 1.0) * (frames - 1.0);
+        float first = floor(f);
+        v_blend = f - first;
+        float next = first + 1.0;
+        if (pc.flipbook.z > 0.0) {
+            first = mod(first, frames);
+            next = mod(next, frames);
+        } else {
+            next = min(next, frames - 1.0);
+        }
+        // Texture rows run downwards, the sprite's y upwards.
+        vec2 local = vec2(corner.x, -corner.y) * 0.5 + 0.5;
+        v_frames = vec4(frame_uv(first, local), frame_uv(next, local));
+    }
 }

@@ -23,27 +23,45 @@ _Static_assert(sizeof(SimulatePush) == 128, "push constants beyond 128 bytes are
 
 /* particle.vert's push constants. */
 typedef struct DrawPush {
-    Vec4 draw; /* x: stretch (seconds); y: 1 = smoke (lit, with noise) */
+    Vec4 draw;     /* x: stretch (seconds); y: the shape: 0 a glowing disc, 1 smoke (with noise), 2 a flipbook */
+    Vec4 flipbook; /* x, y: columns and rows; z: frames a second (0: over its life) */
 } DrawPush;
 
-ParticleEmitter particle_emitter_default(void) {
-    return (ParticleEmitter){
-        .radius = 0.2f,
-        .velocity = {0.0f, 0.6f, 0.0f},
-        .spread = 0.3f,
-        .acceleration = {0.0f, 0.15f, 0.0f},
-        .drag = 0.3f,
-        .life_min = 4.0f,
-        .life_max = 6.0f,
-        .size_start = 0.4f,
-        .size_end = 1.6f,
-        .color_start = {0.55f, 0.55f, 0.55f, 0.5f},
-        .color_end = {0.6f, 0.6f, 0.6f, 0.0f},
-        .bounce = -1.0f,
-        .anisotropy = 0.3f,
-        .spin = 0.4f,
-        .count = 512,
+/* Uploads pixels into a new sampled image, ready for fragment shaders. */
+static void upload_image(GpuContext* ctx, const uint8_t* rgba, uint32_t width, uint32_t height, GpuImage* out) {
+    VkDeviceSize size = (VkDeviceSize)width * height * 4;
+    GpuBuffer staging;
+    gpu_buffer_create(ctx, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging);
+    memcpy(staging.mapped, rgba, (size_t)size);
+    gpu_image_create(ctx, (VkExtent2D){width, height}, 1, VK_FORMAT_R8G8B8A8_SRGB,
+                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, out);
+    VkCommandBuffer cmd = gpu_immediate_begin(ctx);
+    gpu_image_barrier(cmd, out, 0, 1, 0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy copy = {
+        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+        .imageExtent = {width, height, 1},
     };
+    vkCmdCopyBufferToImage(cmd, staging.handle, out->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    gpu_image_barrier(cmd, out, 0, 1, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    gpu_immediate_submit(ctx, cmd);
+    gpu_buffer_destroy(ctx, &staging);
+}
+
+void particle_flipbook_create(GpuContext* ctx, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t columns,
+                              uint32_t rows, ParticleFlipbook* out) {
+    memset(out, 0, sizeof(*out));
+    upload_image(ctx, rgba, width, height, &out->image);
+    out->columns = columns < 1 ? 1 : columns;
+    out->rows = rows < 1 ? 1 : rows;
+}
+
+void particle_flipbook_destroy(GpuContext* ctx, ParticleFlipbook* flipbook) {
+    if (flipbook->image.handle) gpu_image_destroy(ctx, &flipbook->image);
+    memset(flipbook, 0, sizeof(*flipbook));
 }
 
 void particles_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, Particles* out) {
@@ -62,25 +80,28 @@ void particles_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, P
         .pBindings = screen_bindings,
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &screen_info, NULL, &out->screen_layout));
-    /* Set 2: the particles, written by the simulation and read to draw them. */
-    VkDescriptorSetLayoutBinding system_binding = {
-        .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .descriptorCount = 1,
-        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT,
+    /* Set 2: the particles, written by the simulation and read to draw
+     * them, and the system's flipbook (the fragment shader then sees set 0's
+     * nine samplers, the depth buffer and this: 11 of the 16 allowed). */
+    VkDescriptorSetLayoutBinding system_bindings[2] = {
+        {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT},
+        {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
     };
     VkDescriptorSetLayoutCreateInfo system_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1,
-        .pBindings = &system_binding,
+        .bindingCount = (uint32_t)ARRAY_COUNT(system_bindings),
+        .pBindings = system_bindings,
     };
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &system_info, NULL, &out->system_layout));
 
     /* One screen set (two samplers), shared by the frames in flight like
-     * the images it points at, and a set per system (one storage buffer),
-     * freed with it. */
+     * the images it points at, and a set per system (one storage buffer and
+     * one sampler), freed with it. */
     VkDescriptorPoolSize sizes[2] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = (uint32_t)ARRAY_COUNT(screen_bindings)},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = (uint32_t)ARRAY_COUNT(screen_bindings) + PARTICLE_SYSTEMS_MAX},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = PARTICLE_SYSTEMS_MAX},
     };
     VkDescriptorPoolCreateInfo pool_info = {
@@ -99,6 +120,23 @@ void particles_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, P
     };
     VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &out->screen_set));
 
+    /* Flipbooks: filtered between texels, not wrapped (a frame's edge
+     * would bleed into the frame on the far side). One mip: smaller
+     * sprites alias a little, but a mip chain would blur frames into their
+     * neighbours. */
+    VkSamplerCreateInfo sampler = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    VK_CHECK(vkCreateSampler(ctx->device, &sampler, NULL, &out->flipbook_sampler));
+    const uint8_t white[4] = {255, 255, 255, 255};
+    particle_flipbook_create(ctx, white, 1, 1, 1, 1, &out->blank);
+
     /* Set 0 is the per-frame scene data: camera, sun, shadow maps, lights, probes. */
     VkDescriptorSetLayout layouts[3] = {scene_set_layout, out->screen_layout, out->system_layout};
     pipeline_create_compute(ctx, SHADER_DIR "/particles.comp.spv", layouts, 3, sizeof(SimulatePush),
@@ -108,6 +146,8 @@ void particles_create(GpuContext* ctx, VkDescriptorSetLayout scene_set_layout, P
 void particles_destroy(GpuContext* ctx, Particles* p) {
     if (p->system_count > 0) LOG_WARN("%u particle systems still alive", p->system_count);
     pipeline_destroy(ctx, &p->simulate_pipeline);
+    particle_flipbook_destroy(ctx, &p->blank);
+    vkDestroySampler(ctx->device, p->flipbook_sampler, NULL);
     vkDestroyDescriptorPool(ctx->device, p->pool, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, p->system_layout, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, p->screen_layout, NULL);
@@ -194,15 +234,18 @@ void particle_system_create(GpuContext* ctx, Particles* p, const ParticleEmitter
     };
     VK_CHECK(vkAllocateDescriptorSets(ctx->device, &alloc, &out->set));
     VkDescriptorBufferInfo buffer_info = {.buffer = out->buffer.handle, .range = VK_WHOLE_SIZE};
-    VkWriteDescriptorSet write = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = out->set,
-        .dstBinding = 0,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .pBufferInfo = &buffer_info,
+    const ParticleFlipbook* flipbook = emitter->flipbook ? emitter->flipbook : &p->blank;
+    VkDescriptorImageInfo image_info = {.sampler = p->flipbook_sampler,
+                                        .imageView = flipbook->image.view,
+                                        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    /* One write per binding (see "Descriptor writes" in CLAUDE.md). */
+    VkWriteDescriptorSet writes[2] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = out->set, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = out->set, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info},
     };
-    vkUpdateDescriptorSets(ctx->device, 1, &write, 0, NULL);
+    vkUpdateDescriptorSets(ctx->device, (uint32_t)ARRAY_COUNT(writes), writes, 0, NULL);
     ++p->system_count;
 }
 
@@ -266,7 +309,12 @@ void particles_draw(Particles* p, VkCommandBuffer cmd, VkDescriptorSet scene_set
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 2, sets, 0, NULL);
     for (uint32_t i = 0; i < count; ++i) {
         const ParticleSystem* s = systems[i];
-        DrawPush push = {.draw = vec4(s->emitter.stretch, s->emitter.emissive > 0.0f ? 0.0f : 1.0f, 0.0f, 0.0f)};
+        const ParticleEmitter* e = &s->emitter;
+        float shape = e->flipbook ? 2.0f : e->emissive > 0.0f ? 0.0f : 1.0f;
+        DrawPush push = {.draw = vec4(e->stretch, shape, 0.0f, 0.0f)};
+        if (e->flipbook) {
+            push.flipbook = vec4((float)e->flipbook->columns, (float)e->flipbook->rows, e->flipbook_fps, 0.0f);
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 2, 1, &s->set, 0, NULL);
         vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
         vkCmdDraw(cmd, simulated(s, density) * 6, 1, 0, 0);

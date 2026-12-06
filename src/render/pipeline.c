@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #include "core/array.h"
 #include "core/file.h"
@@ -70,18 +69,6 @@ typedef struct PipelineWorker {
     bool stop;
 } PipelineWorker;
 
-/* When a file was last written (nanoseconds; 0 if it can't be found, as
- * on Android, where the shaders are inside the APK). */
-static int64_t file_time(const char* path) {
-    struct stat st;
-    if (stat(path, &st) != 0) return 0;
-#if defined(__linux__) || defined(__ANDROID__)
-    return (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
-#else
-    return (int64_t)st.st_mtime * 1000000000;
-#endif
-}
-
 static char* copy_string(const char* text) {
     size_t size = strlen(text) + 1;
     char* copy = malloc(size);
@@ -122,7 +109,7 @@ static PipelineRecipe* recipe_new(GpuContext* ctx, Pipeline* owner, const VkSpec
 static void recipe_add_shader(PipelineRecipe* recipe, const char* path) {
     uint32_t i = recipe->shader_count++;
     recipe->shader_paths[i] = copy_string(path);
-    recipe->built_time[i] = recipe->seen_time[i] = file_time(path);
+    recipe->built_time[i] = recipe->seen_time[i] = file_modified_time(path);
 }
 
 static void recipe_free(GpuContext* ctx, PipelineRecipe* recipe) {
@@ -608,7 +595,7 @@ uint32_t pipeline_reload_changed(GpuContext* ctx) {
     for (PipelineRecipe* r = ctx->pipelines; r; r = r->next) {
         r->ready = false;
         for (uint32_t i = 0; i < r->shader_count; ++i) {
-            int64_t t = file_time(r->shader_paths[i]);
+            int64_t t = file_modified_time(r->shader_paths[i]);
             if (t != r->seen_time[i]) settled = false;
             r->seen_time[i] = t;
             if (t != r->built_time[i]) r->ready = true;

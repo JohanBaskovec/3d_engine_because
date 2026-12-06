@@ -10,6 +10,11 @@
  * file_set_asset_manager), absolute ones on the file system. */
 void* file_read_all(const char* path, size_t* out_size);
 
+/* When a file on the file system was last written, in nanoseconds (to the
+ * second where the system keeps no finer time); 0 if it can't be found, as
+ * for files inside the APK. Hot reload compares these. */
+int64_t file_modified_time(const char* path);
+
 #ifdef __ANDROID__
 struct AAssetManager;
 /* Android: files shipped with the app (shaders) live inside the APK, not on

@@ -1,8 +1,10 @@
+#define _POSIX_C_SOURCE 200809L /* stat's nanoseconds */
 #include "core/file.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* From the file system: the only kind of file on desktops, and on Android
  * the ones outside the APK (absolute paths, such as a model the user picked,
@@ -75,3 +77,13 @@ uint32_t file_list_assets(const char* folder, char** out, uint32_t max) {
 #else
 void* file_read_all(const char* path, size_t* out_size) { return read_from_file_system(path, out_size); }
 #endif
+
+int64_t file_modified_time(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+#if defined(__linux__) || defined(__ANDROID__)
+    return (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+#else
+    return (int64_t)st.st_mtime * 1000000000;
+#endif
+}

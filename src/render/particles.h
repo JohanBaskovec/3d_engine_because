@@ -28,7 +28,8 @@
  *                    no vertex buffer. Fast sparks are stretched along their
  *                    motion. A particle that isn't alive has size 0, so its
  *                    triangles cover nothing.
- *   particle.frag    a soft disc (smoke adds a little noise), faded where it
+ *   particle.frag    a soft disc (smoke adds a little noise), or a frame of
+ *                    a flipbook (below), faded where it
  *                    gets close to the surface behind it ("soft particles":
  *                    otherwise a sprite cutting into the floor shows a hard
  *                    line), then into weighted blended OIT's targets
@@ -41,6 +42,16 @@
  * the emitter with new random numbers (a hash of its index and how many
  * lives it has had). Their first births are spread over a lifetime, so a
  * system emits count / (average lifetime) particles a second from the start.
+ *
+ * Flipbooks: a sprite sheet, a grid of frames drawn the way an animated
+ * cartoon is, read left to right and top to bottom: a puff of smoke
+ * billowing out, a flame flickering. Each particle shows one frame, worked
+ * out in particle.vert from its age (all the frames over its life, or at a
+ * rate, starting on a random frame), and blends with the next frame by how
+ * far it is between them, so a few frames play smoothly. The texture's
+ * colour tints the particle's (its light, or its glow); its alpha is the
+ * shape. The engine makes two itself (flipbook.c: smoke and fire), and
+ * effect files can name a picture.
  *
  * Collisions are screen-space: a particle that moves behind the surface the
  * depth buffer shows at its position, by less than a small thickness, has
@@ -58,6 +69,12 @@ typedef struct GpuParticle {
     Vec4 color;         /* rgb: light it sends to the camera (linear HDR); a: opacity */
     Vec4 life_seed;     /* x: lifetime (0 = never born), y: lives so far, z: rotation, w: random 0..1 */
 } GpuParticle;
+
+/* A sprite sheet on the GPU: `columns` x `rows` frames. */
+typedef struct ParticleFlipbook {
+    GpuImage image;
+    uint32_t columns, rows;
+} ParticleFlipbook;
 
 /* Where and how a system's particles are born and behave. Units are those
  * of the scene (metres), seconds and radians. */
@@ -77,10 +94,30 @@ typedef struct ParticleEmitter {
     float spin;          /* radians per second, alternately one way and the other */
     float stretch;       /* seconds of motion a sprite is stretched over (0 = round) */
     uint32_t count;      /* particles, at most PARTICLE_COUNT_MAX */
+    const ParticleFlipbook* flipbook; /* NULL: a soft disc. Like count, fixed once the system exists */
+    float flipbook_fps;  /* frames a second, from a random one; 0: all of them over each particle's life */
 } ParticleEmitter;
 
 /* A ready-to-fill emitter: a puff of grey smoke at the origin. */
-ParticleEmitter particle_emitter_default(void);
+static inline ParticleEmitter particle_emitter_default(void) {
+    return (ParticleEmitter){
+        .radius = 0.2f,
+        .velocity = {0.0f, 0.6f, 0.0f},
+        .spread = 0.3f,
+        .acceleration = {0.0f, 0.15f, 0.0f},
+        .drag = 0.3f,
+        .life_min = 4.0f,
+        .life_max = 6.0f,
+        .size_start = 0.4f,
+        .size_end = 1.6f,
+        .color_start = {0.55f, 0.55f, 0.55f, 0.5f},
+        .color_end = {0.6f, 0.6f, 0.6f, 0.0f},
+        .bounce = -1.0f,
+        .anisotropy = 0.3f,
+        .spin = 0.4f,
+        .count = 512,
+    };
+}
 
 typedef struct ParticleSystem {
     ParticleEmitter emitter; /* may change between frames, except `count` */
@@ -93,7 +130,9 @@ typedef struct ParticleSystem {
 /* What every system shares. */
 typedef struct Particles {
     VkDescriptorSetLayout screen_layout; /* set 1: depth, normals */
-    VkDescriptorSetLayout system_layout; /* set 2: one system's particles */
+    VkDescriptorSetLayout system_layout; /* set 2: one system's particles and its flipbook */
+    VkSampler flipbook_sampler;
+    ParticleFlipbook blank;              /* one white texel: what a system without a flipbook binds */
     VkDescriptorPool pool;               /* the screen set, and one set per system */
     VkDescriptorSet screen_set;
     Pipeline simulate_pipeline;
@@ -111,6 +150,12 @@ void particles_destroy_pipelines(GpuContext* ctx, Particles* p);
  * in their read-only layouts); `sampler` must filter with nearest. */
 void particles_resize(GpuContext* ctx, Particles* p, VkImageView depth_view, VkImageView normal_view,
                       VkSampler sampler);
+
+/* A flipbook from RGBA8 pixels (sRGB colour, linear alpha), width x height,
+ * cut into columns x rows frames. Not during a frame. */
+void particle_flipbook_create(GpuContext* ctx, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t columns,
+                              uint32_t rows, ParticleFlipbook* out);
+void particle_flipbook_destroy(GpuContext* ctx, ParticleFlipbook* flipbook);
 
 /* Not during a frame: waits for nothing, so destroy only once the GPU is idle. */
 void particle_system_create(GpuContext* ctx, Particles* p, const ParticleEmitter* emitter, ParticleSystem* out);

@@ -1,0 +1,261 @@
+# A game of chess in progress, on a table. The pieces, board and table were
+# modelled with Forma (tools/chess/make_chess.py writes their GLB files into
+# assets/models/chess/; run it first). The pieces stand in the board's space,
+# so moving or turning the board takes them along. Units are metres.
+#
+# The position: 1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Bxc6 dxc6 5.O-O, the Ruy Lopez's
+# exchange variation, black to move. The two pieces taken lie by the board.
+
+[scene]
+camera = 0.25 1.08 0.44 -29 -35
+sun = 0.6 0.55 0.3              # low afternoon sun through a window
+sun_intensity = 2
+
+[entity]
+name = room
+model = ../assets/models/chess/room.glb
+
+[entity]
+name = table
+model = ../assets/models/chess/table.glb
+
+[entity]
+name = board
+parent = table
+model = ../assets/models/chess/board.glb
+position = 0 0.75 0
+rotation = 3 0 0
+
+# A warm lamp hanging over the table.
+[entity]
+name = lamp
+parent = table
+position = -0.15 1.55 -0.1
+light = point
+color = 1 0.78 0.55
+intensity = 4
+shadow = true
+
+[entity]
+name = white_king_g1
+parent = board
+model = ../assets/models/chess/white_king.glb
+position = 0.1409 0.0210 0.1971
+rotation = 142.6 0 0
+
+[entity]
+name = white_queen_d1
+parent = board
+model = ../assets/models/chess/white_queen.glb
+position = -0.0306 0.0210 0.1969
+rotation = 144.6 0 0
+
+[entity]
+name = white_rook_a1
+parent = board
+model = ../assets/models/chess/white_rook.glb
+position = -0.1970 0.0210 0.2013
+rotation = 275.5 0 0
+
+[entity]
+name = white_rook_f1
+parent = board
+model = ../assets/models/chess/white_rook.glb
+position = 0.0838 0.0210 0.1997
+rotation = 99.6 0 0
+
+[entity]
+name = white_bishop_c1
+parent = board
+model = ../assets/models/chess/white_bishop.glb
+position = -0.0875 0.0210 0.1971
+rotation = 77.2 0 0
+
+[entity]
+name = white_knight_b1
+parent = board
+model = ../assets/models/chess/white_knight.glb
+position = -0.1399 0.0210 0.2015
+rotation = 71.0 0 0
+
+[entity]
+name = white_knight_f3
+parent = board
+model = ../assets/models/chess/white_knight.glb
+position = 0.0837 0.0210 0.0844
+rotation = 69.6 0 0
+
+[entity]
+name = white_pawn_a2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = -0.1974 0.0210 0.1448
+rotation = 31.2 0 0
+
+[entity]
+name = white_pawn_b2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = -0.1419 0.0210 0.1435
+rotation = 182.1 0 0
+
+[entity]
+name = white_pawn_c2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = -0.0874 0.0210 0.1423
+rotation = 32.2 0 0
+
+[entity]
+name = white_pawn_d2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = -0.0259 0.0210 0.1447
+rotation = 197.1 0 0
+
+[entity]
+name = white_pawn_e4
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = 0.0273 0.0210 0.0310
+rotation = 206.1 0 0
+
+[entity]
+name = white_pawn_f2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = 0.0878 0.0210 0.1446
+rotation = 183.0 0 0
+
+[entity]
+name = white_pawn_g2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = 0.1420 0.0210 0.1431
+rotation = 155.2 0 0
+
+[entity]
+name = white_pawn_h2
+parent = board
+model = ../assets/models/chess/white_pawn.glb
+position = 0.1975 0.0210 0.1413
+rotation = 292.5 0 0
+
+[entity]
+name = black_king_e8
+parent = board
+model = ../assets/models/chess/black_king.glb
+position = 0.0258 0.0210 -0.2022
+rotation = 225.5 0 0
+
+[entity]
+name = black_queen_d8
+parent = board
+model = ../assets/models/chess/black_queen.glb
+position = -0.0298 0.0210 -0.1993
+rotation = 169.6 0 0
+
+[entity]
+name = black_rook_a8
+parent = board
+model = ../assets/models/chess/black_rook.glb
+position = -0.2004 0.0210 -0.1965
+rotation = 70.4 0 0
+
+[entity]
+name = black_rook_h8
+parent = board
+model = ../assets/models/chess/black_rook.glb
+position = 0.1990 0.0210 -0.2013
+rotation = 227.8 0 0
+
+[entity]
+name = black_bishop_c8
+parent = board
+model = ../assets/models/chess/black_bishop.glb
+position = -0.0868 0.0210 -0.2004
+rotation = 268.9 0 0
+
+[entity]
+name = black_bishop_f8
+parent = board
+model = ../assets/models/chess/black_bishop.glb
+position = 0.0844 0.0210 -0.1991
+rotation = 325.6 0 0
+
+[entity]
+name = black_knight_g8
+parent = board
+model = ../assets/models/chess/black_knight.glb
+position = 0.1401 0.0210 -0.2021
+rotation = -84.7 0 0
+
+[entity]
+name = black_pawn_a6
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = -0.1988 0.0210 -0.0871
+rotation = 119.2 0 0
+
+[entity]
+name = black_pawn_b7
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = -0.1444 0.0210 -0.1427
+rotation = 15.4 0 0
+
+[entity]
+name = black_pawn_c7
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = -0.0843 0.0210 -0.1401
+rotation = 343.7 0 0
+
+[entity]
+name = black_pawn_c6
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = -0.0841 0.0210 -0.0827
+rotation = 6.5 0 0
+
+[entity]
+name = black_pawn_e5
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = 0.0272 0.0210 -0.0257
+rotation = 279.1 0 0
+
+[entity]
+name = black_pawn_f7
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = 0.0850 0.0210 -0.1398
+rotation = 223.4 0 0
+
+[entity]
+name = black_pawn_g7
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = 0.1444 0.0210 -0.1437
+rotation = 68.9 0 0
+
+[entity]
+name = black_pawn_h7
+parent = board
+model = ../assets/models/chess/black_pawn.glb
+position = 0.1992 0.0210 -0.1447
+rotation = 137.4 0 0
+
+[entity]
+name = taken_black_knight
+parent = table
+model = ../assets/models/chess/black_knight.glb
+position = 0.33 0.7663 0.16
+rotation = 205 0 101
+
+[entity]
+name = taken_white_bishop
+parent = table
+model = ../assets/models/chess/white_bishop.glb
+position = -0.33 0.7658 -0.15
+rotation = 20 0 98

@@ -105,7 +105,8 @@ Current state:
   dropped on the window opens
 - Scene files: a `.scene` text file places entities (a model, a light, an effect, or nothing
   but a transform) in a hierarchy, with spins and animations, reloaded when saved
-  (`scenes/courtyard.scene`)
+  (`scenes/courtyard.scene`, and `scenes/chess.scene`: a game on a table, its chess set modelled
+  with [Forma](https://github.com/wrong-nebula/forma) by `tools/chess/make_chess.py`)
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
   on screen and saved to a text file. It starts on the low preset with the stats overlay on.
   The APK carries a few sample models, and opens `.glb` files with the system's file picker or
@@ -158,6 +159,8 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ./build/engine --env assets/environments/helipad.hdr assets/models/DamagedHelmet.glb
 ./build/engine --floor assets/models/Fox.glb   # press N to switch between its animations
 ./build/engine scenes/courtyard.scene          # a scene file: several models, lights and effects
+tools/chess/make_chess.py                      # models a chess set with Forma (needs Node.js)
+./build/engine scenes/chess.scene              # ...and sets it up on a table, mid-game
 ```
 
 The environments come from Khronos'
@@ -492,7 +495,7 @@ src/render/
   renderer          Frame loop, synchronization, samplers, draw calls, GPU timing
 tests/              Unit tests (CTest)
 third_party/        cgltf, stb_image and stb_easy_font (single-header libraries)
-tools/              Helper scripts
+tools/              Helper scripts; tools/chess/ models the chess scene's set with Forma
 android/            Gradle project for the APK (manifest, icon, shader compilation, bundled models)
 .github/workflows/  CI: desktop builds and tests, the APK and its releases
 ```
@@ -599,6 +602,38 @@ renderer recognises last frame's draws (for TAA's motion vectors) by its address
 What it isn't, yet: an entity-component system in the data-oriented sense (components in
 arrays of their own, systems running over them), and there is no scripting, no physics bodies,
 and play mode's character isn't an entity: play mode is for a single model.
+
+### The chess scene: models from a script
+
+`scenes/chess.scene` is a game in progress on a table in a room: the Ruy Lopez's exchange
+variation after five moves, with the two pieces taken lying by the board. The pieces are
+children of the board, which is a child of the table, so moving the table moves everything on
+it, and the scene is written by `tools/chess/make_chess.py`, which places them from the position
+in algebraic notation, each a few millimetres off centre and turned at random, as a hand
+leaves them.
+
+The models come from the same script, through [Forma](https://github.com/wrong-nebula/forma)
+(GPL-3.0, fetched by npx when the script runs, not part of the engine), a headless modelling
+engine driven by a text language, where a model is a pipeline of operations:
+`revolve(profile) | cut(box(...)) | add(sphere(...))`. Most chess pieces are *solids of
+revolution*: a profile, the piece's outline from the axis out, turned round the axis like wood
+on a lathe. The script works out each profile in Python (a plinth with a rounded edge, a bead,
+a cove, a tapering stem as a Bézier curve, collars, a ball or a crown) and hands Forma the
+points. What isn't round is *constructive solid geometry*, booleans between solids: boxes cut
+the rook's battlements and the bishop's slit, balls cut round the queen's crown leave its
+points, and two boxes make the king's cross. The knight's head is an outline of a horse's head
+(a Catmull-Rom spline through a few dozen points), lofted through its thickness: copies of the
+outline, inset near the faces to round the edges and shortened towards the muzzle, joined into
+one solid. The board's squares are 64 boxes in two woods, its letters and numbers 3D text.
+
+Forma checks every result is a closed, watertight solid with no faces passing through each
+other (`--strict`), and refuses it otherwise, which catches mistakes in a profile at once (a
+curve doubling back on itself). It writes a GLB in metres, Y up, with smooth normals where
+the surface curves and sharp edges where it creases. Its materials stop at base colour,
+metalness and roughness, so the script adds a clear coat to the GLB's JSON afterwards
+(`KHR_materials_clearcoat`): the lacquer that makes the ebony pieces shine. What Forma did less
+well: its bevel doesn't take the knight's concave outline (hence the loft), and booleans after
+its lattice deform fail, so the knight's taper is in the loft's sections instead.
 
 ## How compressed textures work
 

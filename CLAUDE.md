@@ -128,7 +128,10 @@ works, slowly: the demo runs at about 8 fps.
   levels stay single-model. Parsing and transforms are CPU-only and unit-tested. A `Model` in a
   `World` never moves (TAA matches draws by its address): reload frees slots and reuses them.
   Check scene changes with `scenes/courtyard.scene` (it needs `tools/fetch_sample_models.sh`)
-  under `--validation`, editing it while it runs and switching with M.
+  under `--validation`, editing it while it runs and switching with M. `scenes/chess.scene`
+  (about 40 entities, one model shared by many) needs `tools/chess/make_chess.py` first, which
+  models the set with Forma through npx (Node.js) and also writes that scene (`--scene`):
+  change the script, not the generated file.
 - **Levels** (`--level`, `collision.c`): loaded once in `app_init`, drawn only with a loaded
   model (not the demo). In a level, `scene_load` scales the model (`Character.scale`, the gaits'
   speeds, `model_height`/`model_size`) and the lighting fits the level's bounds instead of the

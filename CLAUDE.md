@@ -20,7 +20,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
-  texture cache). Add tests there for new CPU-side math.
+  texture cache, adaptive resolution). Add tests there for new CPU-side math.
 
 ## Running without a display
 
@@ -135,7 +135,8 @@ works, slowly: the demo runs at about 8 fps.
   shadow map size must be rebuilt by `renderer_set_render_scale` / `renderer_set_shadow_quality`
   / `renderer_set_light_shadow_size` / `renderer_set_bloom_scale`. With a render scale below 1
   (and no TAA) FXAA runs at the render size into `postfx.aa` before the final pass scales up:
-  check medium, not only high.
+  check medium, not only high. Adaptive resolution (`--target-fps`, on by default on Android only)
+  changes the render scale while running, so pixel checks must run without it.
 - **Light clusters** (`light_clusters.c`): fragments, the fog's steps and particles only see
   the lights of their cluster, and the lists keep light order, so the picture is the same as
   looping over every light: check that by swapping the cluster loop in `mesh.glsl` for one over

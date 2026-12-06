@@ -159,6 +159,10 @@ static void handle_command(struct android_app* android, int32_t command) {
                 AppOptions opts = app_default_options();
                 opts.stats = true; /* no window title to show them in */
                 opts.quality = QUALITY_LOW;
+                /* A phone's GPU time varies with the model and the view far
+                 * more than a desktop's: hold 30 fps by lowering the
+                 * resolution where it must (see adaptive_resolution.h). */
+                opts.target_fps = 30.0f;
                 opts.quality_hint = "tap the left half to change";
                 /* The models packed into the APK, after the demo scene. */
                 char* bundled[MAX_BUNDLED_MODELS];

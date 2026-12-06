@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 #include "platform/window.h"
+#include "render/adaptive_resolution.h"
 #include "render/model.h"
 #include "render/renderer.h"
 #include "scene/character.h"
@@ -77,6 +78,8 @@ typedef struct AppOptions {
     bool no_texture_cache;       /* compress them on every load */
     Quality quality;        /* the preset to start with */
     float render_scale;     /* resolution, as a fraction of the window's; 0 = the preset's */
+    float target_fps;       /* adaptive resolution: lower the render scale (from the one above) to keep
+                               the GPU's time per frame under 1/target_fps; 0 = off */
     bool stats;             /* frame rate and GPU times over the picture */
     const char* quality_hint; /* how to change the preset, for the overlay */
     const char* model_hint;   /* how to change the model, for the overlay */
@@ -111,6 +114,7 @@ typedef struct App {
     Renderer renderer;
     FlyCamera camera;
     Lighting lighting;
+    AdaptiveResolution adaptive; /* see opts.target_fps */
 
     /* The models to switch between: the demo scene is number 0, then
      * paths[i] is number i + 1. Files the user opens are added at the end. */

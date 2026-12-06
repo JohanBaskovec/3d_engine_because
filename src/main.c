@@ -43,6 +43,8 @@ static void print_usage(const char* exe) {
            "  --render-scale X  render at X times the window's resolution, 0.25 to 1\n"
            "                    (default: the quality preset's); the picture is scaled\n"
            "                    up to the window\n"
+           "  --target-fps N    adaptive resolution: lower the render scale (down to half\n"
+           "                    the preset's) while the GPU takes longer than 1/N s a frame\n"
            "  --stats           show frame rate and GPU time per pass over the picture\n"
            "  --floor           put a floor under the model\n"
            "  --animation N     play the model's animation N (default 0; -1 = rest pose)\n"
@@ -188,6 +190,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.stats = true;
         } else if (strcmp(argv[i], "--render-scale") == 0 && i + 1 < argc) {
             opts.render_scale = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--target-fps") == 0 && i + 1 < argc) {
+            opts.target_fps = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--show-ao") == 0) {
             opts.show_ao = true;
         } else if (strcmp(argv[i], "--show-cascades") == 0) {

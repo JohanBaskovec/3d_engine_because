@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "render/adaptive_resolution.h"
 #include "render/animation.h"
 #include "render/light_clusters.h"
 #include "render/texture_cache.h"
@@ -1128,7 +1129,66 @@ static void test_texture_cache(void) {
     if (system(command) != 0) printf("could not remove %s\n", dir);
 }
 
+/* Adaptive resolution: down in one jump to what fits, up one step at a time
+ * after three calm measurements, never past its bounds, and nothing when off. */
+static void test_adaptive_resolution(void) {
+    AdaptiveResolution a;
+    adaptive_resolution_reset(&a, 20.0f, 1.0f);
+    check_near("adaptive starts at the max", adaptive_resolution_scale(&a), 1.0f);
+    check_near("adaptive skips its first measurement", adaptive_resolution_update(&a, 80.0f), 1.0f);
+    check_near("adaptive skips its second measurement", adaptive_resolution_update(&a, 80.0f), 1.0f);
+    /* 40 ms against 20: sqrt(0.95 * 0.5) = 0.689 of the scale, rounded down to 65%. */
+    check_near("adaptive jumps down to what fits", adaptive_resolution_update(&a, 40.0f), 0.65f);
+    check_near("adaptive skips the measurement after a change", adaptive_resolution_update(&a, 40.0f), 0.65f);
+    /* Just over: at least one step down. */
+    check_near("adaptive steps down when barely over", adaptive_resolution_update(&a, 20.5f), 0.60f);
+    adaptive_resolution_update(&a, 10.0f); /* skipped */
+    /* 16 ms at 60% predicts 16 * (65/60)^2 = 18.8 for 65%, over 85% of 20: stay. */
+    for (int i = 0; i < 5; ++i) adaptive_resolution_update(&a, 16.0f);
+    check_near("adaptive stays without headroom", adaptive_resolution_scale(&a), 0.60f);
+    /* 12 ms predicts 14.1: room, but only after three in a row. */
+    check_near("adaptive waits (1)", adaptive_resolution_update(&a, 12.0f), 0.60f);
+    check_near("adaptive waits (2)", adaptive_resolution_update(&a, 12.0f), 0.60f);
+    check_near("adaptive steps up after three", adaptive_resolution_update(&a, 12.0f), 0.65f);
+    /* A busy measurement in between starts the count over. */
+    adaptive_resolution_update(&a, 12.0f); /* skipped */
+    adaptive_resolution_update(&a, 12.0f);
+    adaptive_resolution_update(&a, 12.0f);
+    adaptive_resolution_update(&a, 19.0f);
+    adaptive_resolution_update(&a, 12.0f);
+    check_near("adaptive count starts over", adaptive_resolution_update(&a, 12.0f), 0.65f);
+    check_near("adaptive then steps up", adaptive_resolution_update(&a, 12.0f), 0.70f);
+    /* A step down that saves nothing: stop there, until the time grows by a quarter. */
+    adaptive_resolution_reset(&a, 20.0f, 1.0f);
+    adaptive_resolution_update(&a, 40.0f); /* skipped */
+    adaptive_resolution_update(&a, 40.0f); /* skipped */
+    check_near("adaptive down before getting stuck", adaptive_resolution_update(&a, 40.0f), 0.65f);
+    adaptive_resolution_update(&a, 40.0f); /* skipped */
+    check_near("adaptive stuck when a step saved nothing", adaptive_resolution_update(&a, 39.0f), 0.65f);
+    check_near("adaptive stays stuck", adaptive_resolution_update(&a, 45.0f), 0.65f);
+    check_near("adaptive unstuck by a busier scene", adaptive_resolution_update(&a, 50.0f), 0.50f);
+    adaptive_resolution_update(&a, 15.0f); /* skipped */
+    check_near("adaptive not stuck after a step that paid", adaptive_resolution_update(&a, 15.0f), 0.50f);
+    /* Never below half the max, nor above it. */
+    adaptive_resolution_reset(&a, 10.0f, 0.75f);
+    check_near("adaptive rounds the max to a step", adaptive_resolution_scale(&a), 0.75f);
+    adaptive_resolution_update(&a, 1000.0f); /* skipped */
+    adaptive_resolution_update(&a, 1000.0f); /* skipped */
+    check_near("adaptive stops at half the max", adaptive_resolution_update(&a, 1000.0f), 0.40f);
+    adaptive_resolution_reset(&a, 10.0f, 1.0f);
+    for (int i = 0; i < 10; ++i) adaptive_resolution_update(&a, 1.0f);
+    check_near("adaptive stays at the max", adaptive_resolution_scale(&a), 1.0f);
+    adaptive_resolution_reset(&a, 10.0f, 0.3f);
+    adaptive_resolution_update(&a, 1000.0f);
+    adaptive_resolution_update(&a, 1000.0f);
+    check_near("adaptive never below 25%", adaptive_resolution_update(&a, 1000.0f), 0.25f);
+    adaptive_resolution_reset(&a, 0.0f, 1.0f);
+    for (int i = 0; i < 3; ++i) adaptive_resolution_update(&a, 1000.0f);
+    check_near("adaptive off changes nothing", adaptive_resolution_scale(&a), 1.0f);
+}
+
 int main(void) {
+    test_adaptive_resolution();
     test_texture_cache();
     test_inverse_and_halton();
     test_step_and_linear();

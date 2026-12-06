@@ -59,6 +59,8 @@ Current state:
   cascades and their size, light shadows, SSAO, bloom, FXAA, OIT, the fog's steps and resolution, the
   light probes' baking speed and how many particles are drawn. The picture can be rendered at a fraction of
   the screen's resolution and scaled up
+- Adaptive resolution (`--target-fps`, on by default on Android at 30 fps): the render scale goes
+  down while the GPU takes too long per frame, and back up when there's room
 - GPU time per pass, measured with timestamp queries, and an on-screen stats overlay
 - Shader hot reload on desktop: rebuild the shaders (`cmake --build build`) while the engine
   runs, and the pipelines that use them are made again in place
@@ -204,6 +206,7 @@ ctest --test-dir build
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
 | `--quality Q`     | Quality preset: `low`, `medium` or `high` (default high; P cycles them) |
 | `--render-scale X` | Render at X times the window's resolution, 0.25 to 1 (default: the preset's); the picture is scaled up to the window |
+| `--target-fps N`  | Adaptive resolution: lower the render scale (down to half the preset's, or `--render-scale`'s) while the GPU takes longer than 1/N s per frame, and raise it again when there's room (off by default on desktop; 30 on Android) |
 | `--stats`         | Show the frame rate, GPU time per pass and the preset over the picture |
 | `--floor`         | Put a floor under the model (about ten times its size) |
 | `--animation N`   | Play the model's animation N (default 0; -1 = rest pose) |
@@ -440,6 +443,7 @@ src/render/
   taa               Temporal anti-aliasing: jitter, history images and the resolve (compute)
   ssr               Screen-space reflections: depth and blur mip chains, the march (compute)
   light_clusters    Clustered light culling: which lights reach each cell of the view (CPU)
+  adaptive_resolution  The render scale that keeps the GPU's time under a target (CPU)
   postfx            Auto exposure, bloom, tone mapping and FXAA: HDR target -> swapchain
   overlay           Text over the picture (the stats), drawn in the final pass
   model             Vertex format, materials, nodes, skins and animations: Model and ModelBuilder
@@ -1849,6 +1853,23 @@ replaces the preset's scale. A preset change waits for the GPU to go idle, then 
 targets and, for a new shadow map size, the shadow images (and points the descriptor sets at
 them).
 
+**Adaptive resolution** (`adaptive_resolution.c`, with `--target-fps`; on Android at 30 fps):
+once a second, the app feeds the GPU's time per frame (averaged over that second, without the
+light probes' baking, which only lasts a few seconds and doesn't depend on the resolution) to
+a small controller that picks the render scale, in steps of 5%, between the preset's scale and
+half of it. Most of a frame's GPU time is per pixel, and pixels go with the square of the
+scale, so when a frame takes longer than the target it jumps straight down to the step that
+should fit: `scale × sqrt(0.95 × target / time)`, rounded down. Going back up is slower: one
+step at a time, only once three seconds in a row predict that the step up would still leave
+15% of the target free, so it doesn't go up and come straight back down. Each change recreates
+the screen-sized targets, a stall of a frame or two, which is why it waits for a whole
+second's average and ignores the second after a change. And when a step down saved less than a
+third of what it should have, the time isn't going into pixels (lots of shadow casters, or a
+software renderer such as lavapipe, which shares the CPU with everything else): it stops going
+down, rather than blur the picture for nothing, until the time drops under the target or grows
+by a quarter. The stats overlay shows the current scale. Pixel checks run without it (it's off
+on desktop unless asked for).
+
 **GPU timing**: `vkCmdWriteTimestamp` stores the GPU's clock into a query once all earlier
 commands reach a pipeline stage (`BOTTOM_OF_PIPE`: finished). Each frame writes one at the
 start and one after each part, into its own query pool, and reads them back after its fence
@@ -2132,8 +2153,9 @@ vertex.
   inputs, which now need a restart
 - Guessing which shader variants a model will need when it loads (its materials, whether it
   will have probes) and queueing them on the pipeline thread before its first frame
-- Adaptive resolution: lower the render scale when frames take too long, raise it when there's
-  headroom
+- Adaptive resolution without recreating targets: allocate them at the largest scale and render
+  into a corner of them (every pass's coordinates then need the scale), so the scale can change
+  every frame instead of every few seconds
 - A sharper upscale than bilinear when the render scale is below 1 (like FSR 1's edge-adaptive
   filter and sharpening)
 - `mediump` in the lighting shader, where it's safe (colours, not positions or the GGX

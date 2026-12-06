@@ -78,7 +78,11 @@ static void apply_quality(App* app, Quality quality) {
     const QualityPreset* preset = app_quality_preset(quality);
     app->quality = quality;
     LOG_INFO("Quality: %s", preset->name);
-    renderer_set_render_scale(renderer, app->opts.render_scale > 0.0f ? app->opts.render_scale : preset->render_scale);
+    float scale = app->opts.render_scale > 0.0f ? app->opts.render_scale : preset->render_scale;
+    renderer_set_render_scale(renderer, scale);
+    /* Adaptive resolution starts over from the preset's scale, its ceiling. */
+    adaptive_resolution_reset(&app->adaptive, app->opts.target_fps > 0.0f ? 1000.0f / app->opts.target_fps : 0.0f,
+                              renderer->render_scale);
     renderer_set_shadow_quality(renderer, preset->shadow_cascades, preset->shadow_map_size);
     renderer_set_light_shadow_size(renderer, app->opts.no_light_shadows ? 0 : preset->light_shadow_size);
     renderer->fxaa = preset->fxaa && !app->opts.no_fxaa;
@@ -1071,6 +1075,19 @@ bool app_frame(App* app, const Controls* controls) {
         app->overlay_has_gpu_ms = has_gpu_times;
         if (has_gpu_times) memcpy(app->overlay_gpu_ms, gpu_ms, sizeof(gpu_ms));
         if (app->opts.stats) update_overlay(app, fps, has_gpu_times ? gpu_ms : NULL);
+        if (has_gpu_times && app->adaptive.target_ms > 0.0f) {
+            /* Probe baking is left out: it only lasts a few seconds after a
+             * load, and its cost doesn't depend on the render scale. */
+            float measured = gpu_total - gpu_ms[GPU_TIMER_PROBES];
+            uint32_t before = app->adaptive.percent;
+            float scale = adaptive_resolution_update(&app->adaptive, measured);
+            if (app->adaptive.percent != before) {
+                LOG_INFO("Adaptive resolution: %.0f%% -> %.0f%% (GPU %.1f ms, target %.1f)",
+                         renderer->render_scale * 100.0f,
+                         scale * 100.0f, measured, app->adaptive.target_ms);
+                renderer_set_render_scale(renderer, scale);
+            }
+        }
         app->status_timer = now;
         app->status_frames = 0;
     }

@@ -21,11 +21,15 @@ Current state:
   walking)
 - Play mode: walk a model with walk and run cycles around, with a camera that follows it.
   Idle, walk and run blend by its speed, measured from the animations so the feet keep up with
-  the ground; cycles that move themselves forward (root motion) are held in place
+  the ground; cycles that move themselves forward (root motion) are held in place. It jumps
+  (with a jump buffer and coyote time), leans into turns, dips on landing, and plays the
+  model's start, stop, turn, jump, fall and land clips when its state changes
 - Levels to walk through (`--level`): the character collides with the level's walls, climbs
   steps, slides down slopes too steep to walk and falls off ledges, on the CPU, against a grid
   of the level's triangles; the follow camera stays in front of walls. Foot IK puts the feet
   on steps and slopes, and four-legged models tilt to the ground
+- Moving platforms: whatever a level's own glTF animations move (platforms, lifts, turntables)
+  collides as it moves and carries the character standing on it
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -225,6 +229,7 @@ ctest --test-dir build
 | `--character-height H` | In a level, scale models to this height, in the level's units (default 1.2) |
 | `--no-foot-ik`    | In a level, leave the feet as animated instead of on the ground |
 | `--spawn X,Y,Z[,H]` | In a level, stand models on the floor below this point (default: below the level's middle), facing H degrees (0 = +Z, 90 = +X) |
+| `--clips LIST`    | Play mode's action clips by (part of) their animations' names, e.g. `stop=Wave,turn=No`: `start`, `stop`, `turn` (both sides), `turn_left`, `turn_right`, `jump`, `fall`, `land` (default: animations named so) |
 
 Give several models to switch between them with M (the demo scene comes first, then the models
 in the order given; it starts on the first model): `./build/engine --floor a.glb b.gltf`.
@@ -247,7 +252,7 @@ shows the same over the picture, with the GPU time split by pass.
 | N                      | Cross-fade to the next animation (animated models), then to a walk/run blend and play mode if it has those |
 
 In play mode, W / A / S / D walk the model, relative to where the camera looks, Shift runs,
-the right mouse button turns the camera around it, and the wheel zooms.
+Space jumps, the right mouse button turns the camera around it, and the wheel zooms.
 | P                      | Next quality preset (low, medium, high) |
 | F                      | Volumetric fog on or off |
 | I                      | Light probes on or off (indirect light) |
@@ -360,6 +365,7 @@ Hold the phone sideways.
 |----------------------------|------------------------------------------------|
 | Left half: slide a finger  | Move, like a joystick centred where the finger came down (slide less to go slower) |
 | Right half: drag           | Look around                                    |
+| Right half: quick flick up | Jump (play mode)                               |
 | Right half: quick tap      | Cross-fade to the next animation (then a walk/run blend, then play mode) |
 | Left half: quick tap       | Next quality preset (low, medium, high)        |
 | Right half: two-finger tap | Volumetric fog on or off (not on the low preset) |
@@ -423,8 +429,8 @@ src/platform/
   error_screen      The error screen, drawn by the CPU (text from stb_easy_font)
 src/scene/
   fly_camera        Free-flying camera controller, driven by Controls
-  character         Play mode's character: speed, turning, and its idle/walk/run blend
-  collision         Collision with a level: a grid of its triangles, raycasts, the character's body
+  character         Play mode's character: speed, turning, jumps, its idle/walk/run blend and action clips
+  collision         Collision with a level: a grid of its triangles, raycasts, the character's body, moving bodies
   demo_scene        The built-in demo scene
 src/render/
   gpu_context       Instance, validation, device selection, queues
@@ -2106,6 +2112,80 @@ falls off ledges. All of it is on the CPU, in `collision.c`, against the level's
   the camera comes in front of it, so walls never hide the character (backed against a wall,
   the camera can end up inside the model).
 
+### Jumping
+
+Space (a flick up on a phone) jumps: the feet rise by a third of the model's height. To rise
+h against gravity g takes a take-off speed of √(2gh) (from v² = 2gh); from then on gravity
+slows it, stops it and brings it down, a parabola.
+
+- **Going up through the level**: `collision_move_character` has no floor to find while the
+  character rises. A ray up from its top sphere looks for a ceiling: the head stops a radius
+  short of it, and the jump turns into a fall.
+- **Forgiving timing**, as games do. A jump pressed a moment before landing (0.15 s) waits and
+  happens on landing: the **jump buffer**. One pressed just after running off a ledge (0.12 s)
+  still goes: **coyote time**, after the cartoon coyote who only falls once he notices. Without
+  them, a jump at an edge feels like it was swallowed.
+- **In the air** the character keeps its momentum: it turns, speeds up and slows down at 30% of
+  the usual rate (some steering, but not a U-turn), and the walk and run cycles hold their
+  stride instead of running on the spot.
+- Without a level the box's floor is flat, and gravity is scaled as if the model were 1.7 m
+  tall, so a jump lasts as long whatever the model's units.
+
+### Moving platforms
+
+A level's own glTF animations (a platform sliding back and forth, a lift, a turntable, made in
+Blender like any animation) play all the time, and what they move collides as it moves.
+
+- **Static and moving**: the nodes an animation targets, and everything under them, are taken
+  out of the level's static mesh. Each of their primitives becomes a `CollisionBody`: its
+  triangles in its own space, placed in the world each frame by its node's animated transform
+  (`collision_body_move`), which keeps last frame's too. A body is a few dozen triangles, so its
+  grid is simply rebuilt every frame. Raycasts and the body's pushes go through the static mesh
+  and every body (`CollisionWorld`); the floor test also says what the character stands on.
+- **Being carried**: standing on a body, the character first moves as the body did since last
+  frame: back into the body's space as it was (the inverse of last frame's transform), then out
+  as it is now (`collision_body_carry`). A point at rest on the body follows it exactly, turns
+  included, and the heading turns with it. The vertical part is applied as is (a lift faster
+  than a step a frame still carries it); the horizontal part goes through the collisions with
+  the character's own move, so a platform can't push it into a wall.
+- **Jumping off** keeps the platform's velocity: the character goes on over the ground at the
+  speed it was carried, and a rising lift adds its speed to the jump's.
+- **Each animation moves its own nodes**: a MIX layer at full weight replaces the whole pose
+  (that's how a cross-fade starts), so each level animation is masked to the nodes it targets
+  and they stack instead (`animate_level`).
+- Limits: bodies don't push each other or the character up from below (a lift catches it
+  only if it stands on it), and the light probes are baked with the level as it was at the
+  start.
+
+### Actions: start, stop, turn, jump, fall, land
+
+Besides its cycles, a model may have clips for moments: setting off, stopping, turning on the
+spot, taking off, falling, landing. `character_update` notices when the state changes and
+plays the matching clip once over the cycles (`CharacterAction`):
+
+- **start**: standing still, pushed to move; **stop**: from a walk or faster, let go;
+  **turn left/right**: standing, pushed more than about 45° away from its heading;
+  **jump**: taking off; **fall**: off the ground for longer than a step down takes, or near the
+  end of the jump's clip (a looping clip); **land**: back on the ground after a real fall, when
+  not running on (the cycles carry that).
+- Clips are found by name (`start`, `stop`, `turn` with `left` or `right`, `jump`, `fall`,
+  `land`), or given with `--clips stop=Wave,turn=No`. RobotExpressive's `Jump` is found by its
+  name.
+- **Fading**: a clip fades in over 0.15 s, and out over its last 0.15 s while holding its last
+  frame. The clip it replaces fades out from where it was, so there are two slots: the cycles
+  share what the clips leave (`character_shares`). The jump's clip holds its last frame while
+  in the air; with a falling clip, the fall fades in as the jump ends.
+- A model without a clip for an action plays its cycles as before. Changing its mind (moving
+  again during a stop clip) hands back to the cycles at once.
+- **Procedural touches**, with or without clips: the body **leans into turns** by the angle
+  that balances the turn's centripetal acceleration against gravity, atan(speed × turn rate / g),
+  at most 20°, as a runner or a cyclist does. A **landing dips** the body: a critically damped
+  spring (no bounce) kicked by half the landing speed. In a level foot IK keeps the feet on the
+  ground, so the dip bends the knees.
+- Limits: a clip with a crouch before the take-off (RobotExpressive's) plays it in the air:
+  delaying the take-off to match would make the jump feel late. Clips' own root motion isn't
+  used (the character's movement stays in charge).
+
 ### Feet on the ground: foot IK
 
 The walk was animated on flat ground. On stairs, the character's middle stands on one step while
@@ -2142,7 +2222,12 @@ and before drawing, every frame, in a level:
 ray-triangle test, raycasts through the grid (a nearer hit in a later column, a ray across the
 whole grid), and the character: floors, walls (one big move doesn't pass through), sliding,
 a step it climbs and one it can't, stepping down, falling off a ledge and landing, a slope
-too steep to walk up or stand on, and a low ceiling. For foot IK it checks which chains are
+too steep to walk up or stand on, and a low ceiling. For jumps and platforms (`test_jumping`):
+the height and length of a jump, the jump buffer and coyote time (each in time and too late),
+momentum in the air, a ceiling, being carried by a sliding platform, a lift (slow and faster
+than a step a frame), a turntable (position and heading), jumping off with the platform's
+speed; the action clips (found by name, fading, the jump held or fading into the fall, the
+landing, back to the cycles), the lean and the landing's dip. For foot IK it checks which chains are
 legs (not toes, a tail, or a hand that doesn't carry the walk; with and without root motion),
 that the foot reaches targets with the hip in place and the bones' lengths kept, the knee's
 bend, a target out of reach, and the joint matrices.
@@ -2185,9 +2270,10 @@ vertex.
 - Textures already compressed in the file (KTX2/Basis)
 - Foot IK: lock planted feet in place while the body moves on, turn feet to
   the slope, and IK for arms (reaching, holding)
-- Collision: jumping, moving platforms, a sphere cast for the camera (a ray lets it get too
-  close to edges), and collision between characters
-- Turning on the spot and starting/stopping animations, picked by the character's state
+- Collision: a sphere cast for the camera (a ray lets it get too close to edges), collision
+  between characters, and bodies that push the character (a lift rising into it from below)
+- Motion matching, or a blend space of start and stop clips by angle, instead of one clip per
+  action; clips' root motion driving the character during them
 - A memory allocator that sub-allocates from big blocks (or VulkanMemoryAllocator)
 - Caching light shadow maps: a light and casters that haven't moved could keep last frame's
   map instead of redrawing it

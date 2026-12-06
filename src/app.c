@@ -185,9 +185,10 @@ static bool is_play(const App* app, int32_t motion) {
  * (1: replacing it). */
 static uint32_t motion_layers(const App* app, int32_t motion, float time, float fade, AnimationLayer* out) {
     if (is_play(app, motion)) {
-        /* Idle, walk and run, shared out by the character's speed. */
-        int32_t animations[3];
-        float times[3], shares[3], weights[3];
+        /* Idle, walk and run, shared out by the character's speed, and the
+         * clips of its actions. */
+        int32_t animations[CHARACTER_MAX_SHARES];
+        float times[CHARACTER_MAX_SHARES], shares[CHARACTER_MAX_SHARES], weights[CHARACTER_MAX_SHARES];
         uint32_t count = character_shares(&app->character, &app->gaits, &app->model, animations, times, shares);
         for (uint32_t i = 0; i < count; ++i) shares[i] *= fade;
         animation_mix_weights(shares, count, weights);
@@ -230,6 +231,43 @@ static const char* motion_name(const App* app, int32_t motion) {
     return is_blend(app, motion) ? "blend" : app->model.animations[motion].name;
 }
 
+/* --clips: "start=NAME,land=NAME,...", the clips of the character's
+ * actions, by (part of) their animation's name; "turn" sets both turns. */
+static void set_action_clips(App* app, const char* list) {
+    const char* p = list;
+    while (*p) {
+        const char* end = strchr(p, ',');
+        size_t length = end ? (size_t)(end - p) : strlen(p);
+        char item[160];
+        if (length >= sizeof(item)) length = sizeof(item) - 1;
+        memcpy(item, p, length);
+        item[length] = '\0';
+        p += length + (end ? 1 : 0);
+        char* name = strchr(item, '=');
+        if (!name) {
+            app_show_message(app, "--clips: '%s' should be ACTION=ANIMATION", item);
+            continue;
+        }
+        *name++ = '\0';
+        int32_t animation = model_find_animation(&app->model, name);
+        if (animation < 0) {
+            app_show_message(app, "--clips: no animation named like '%s'", name);
+            continue;
+        }
+        bool found = false;
+        for (uint32_t a = 1; a < CHARACTER_ACTION_COUNT; ++a) {
+            const char* action = character_action_name(a);
+            bool turn = strcmp(item, "turn") == 0 && strncmp(action, "turn", 4) == 0;
+            if (turn || strcmp(item, action) == 0 || (strncmp(action, "turn ", 5) == 0 && strncmp(item, "turn_", 5) == 0 &&
+                                                      strcmp(item + 5, action + 5) == 0)) {
+                app->gaits.actions[a] = animation;
+                found = true;
+            }
+        }
+        if (!found) app_show_message(app, "--clips: no action '%s' (start, stop, turn, jump, fall, land)", item);
+    }
+}
+
 /* The blend of two cycles (walk and run, say) and the additive layer, for
  * the model just loaded. The blend is one more motion that N cycles to,
  * after the model's own animations. */
@@ -254,14 +292,20 @@ static void setup_blending(App* app, bool first) {
     }
 
     /* Play mode needs walk and run cycles, and how fast each moves. */
-    app->character = (Character){0};
+    app->character = (Character){.ground_body = -1, .clips = {{.animation = -1}, {.animation = -1}}};
     app->has_gaits = app->posed && character_find_gaits(model, &app->gaits);
     if (app->has_gaits) {
-        const CharacterGaits* g = &app->gaits;
+        CharacterGaits* g = &app->gaits;
+        if (opts->clips) set_action_clips(app, opts->clips);
         LOG_INFO("Gaits: '%s' at %.3g units/s, '%s' at %.3g units/s, idle '%s'%s", model->animations[g->walk].name,
                  g->walk_speed, model->animations[g->run].name, g->run_speed,
                  g->idle >= 0 ? model->animations[g->idle].name : "(rest pose)",
                  g->root_node >= 0 ? ", root motion" : ", in place");
+        for (uint32_t a = 1; a < CHARACTER_ACTION_COUNT; ++a) {
+            if (g->actions[a] >= 0) {
+                LOG_INFO("Action '%s': '%s'", character_action_name(a), model->animations[g->actions[a]].name);
+            }
+        }
     }
     if (first && opts->play) {
         if (app->has_gaits) app->animation = count + 1;
@@ -295,7 +339,7 @@ static void keep_camera_in_view(App* app, Vec3 target) {
     float t;
     Vec3 normal;
     float margin = 0.1f * app->model_size;
-    if (collision_raycast(&app->collision, target, back, distance + margin, &t, &normal)) {
+    if (collision_world_raycast(&app->world, target, back, distance + margin, &t, &normal, NULL)) {
         cam->position = vec3_add(target, vec3_scale(back, fmaxf(0.0f, t - margin)));
     }
 }
@@ -317,6 +361,7 @@ static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
     app->character.position = app->spawn;
     app->character.heading = app->opts.spawn_heading;
     app->character.on_ground = true; /* the spawn point is on the floor */
+    app->character.ground_body = -1;
     app->character.scale = scale;
     app->gaits.walk_speed *= scale;
     app->gaits.run_speed *= scale;
@@ -341,6 +386,35 @@ static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
              app->spawn.x, app->spawn.y, app->spawn.z, app->shape.radius);
 }
 
+static void free_level_bodies(App* app) {
+    for (uint32_t i = 0; i < app->body_count; ++i) collision_body_free(&app->bodies[i]);
+    free(app->bodies);
+    app->bodies = NULL;
+    app->body_count = 0;
+    app->world = (CollisionWorld){0};
+    if (app->level_animated) model_pose_free(&app->level_pose);
+    free(app->level_layers);
+    free(app->level_masks);
+    app->level_layers = NULL;
+    app->level_masks = NULL;
+    app->level_animated = false;
+}
+
+/* The level's animations, at level_time: all of them at once (a file with
+ * a platform and a lift often has an animation for each), and the moving
+ * bodies follow their nodes. A MIX layer at full weight replaces the whole
+ * pose, so each is masked to the nodes it moves: they stack instead. */
+static void animate_level(App* app, float dt) {
+    if (!app->level_animated) return;
+    Model* level = &app->level;
+    app->level_time += dt;
+    for (uint32_t i = 0; i < level->animation_count; ++i) app->level_layers[i].time = app->level_time;
+    model_pose_layers(level, &app->level_pose, app->level_layers, level->animation_count);
+    for (uint32_t i = 0; i < app->body_count; ++i) {
+        collision_body_move(&app->bodies[i], app->level_pose.node_world[app->bodies[i].node]);
+    }
+}
+
 /* --level: a model kept for the whole run, with a collision mesh made from
  * its static, solid surfaces (not what's blended, transmissive or cut out
  * by alpha, like leaves; not what's skinned). Models are placed on its
@@ -352,13 +426,53 @@ static void load_level(App* app, const char* path) {
         memset(level, 0, sizeof(*level));
         return;
     }
-    /* World-space triangles: every draw's primitive through its transform. */
+    /* The nodes its animations move, and everything under them: their
+     * draws become moving bodies, the rest the static mesh. */
+    bool* moving = calloc(level->node_count ? level->node_count : 1, sizeof(bool));
+    if (!moving) FATAL("Out of memory");
+    for (uint32_t a = 0; a < level->animation_count; ++a) {
+        for (uint32_t c = 0; c < level->animations[a].channel_count; ++c) {
+            uint32_t node = level->animations[a].channels[c].node;
+            if (node < level->node_count) moving[node] = true;
+        }
+    }
+    for (uint32_t n = 0; n < level->node_count; ++n) {
+        for (int32_t up = level->nodes[n].parent; up >= 0 && !moving[n]; up = level->nodes[up].parent) {
+            if (moving[up]) moving[n] = true;
+        }
+    }
+    app->level_animated = level->animation_count > 0;
+    if (app->level_animated) {
+        uint32_t nodes = level->node_count, count = level->animation_count;
+        app->level_layers = calloc(count, sizeof(AnimationLayer));
+        app->level_masks = calloc((size_t)nodes * count, sizeof(float));
+        if (!app->level_layers || !app->level_masks) FATAL("Out of memory");
+        for (uint32_t a = 0; a < count; ++a) {
+            float* mask = app->level_masks + (size_t)a * nodes;
+            for (uint32_t c = 0; c < level->animations[a].channel_count; ++c) {
+                uint32_t node = level->animations[a].channels[c].node;
+                if (node < nodes) mask[node] = 1.0f;
+            }
+            app->level_layers[a] = (AnimationLayer){.animation = (int32_t)a, .weight = 1.0f, .node_mask = mask};
+        }
+        model_pose_init(level, &app->level_pose);
+        app->body_count = 0;
+        animate_level(app, 0.0f); /* the first frame, where the bodies start */
+    }
+
+    /* World-space triangles: every static draw's primitive through its
+     * transform. Moving ones keep theirs in their node's space. */
     uint32_t vertex_total = 0, index_total = 0;
+    app->body_count = 0;
     for (uint32_t i = 0; i < level->draw_count; ++i) {
         const ModelDraw* d = &level->draws[i];
         const Primitive* p = &level->primitives[d->primitive];
         const Material* material = &level->materials[p->material];
         if (d->skin >= 0 || !material_is_solid(material) || material->alpha_mode == ALPHA_MODE_MASK) continue;
+        if (d->node < level->node_count && moving[d->node]) {
+            ++app->body_count;
+            continue;
+        }
         vertex_total += p->vertex_count;
         index_total += p->index_count;
     }
@@ -366,11 +480,25 @@ static void load_level(App* app, const char* path) {
     uint32_t* indices = malloc(sizeof(uint32_t) * (index_total ? index_total : 1));
     if (!positions || !indices) FATAL("Out of memory");
     uint32_t vertex_count = 0, index_count = 0;
+    app->bodies = app->body_count ? calloc(app->body_count, sizeof(CollisionBody)) : NULL;
+    if (app->body_count && !app->bodies) FATAL("Out of memory");
+    uint32_t body_count = 0;
     for (uint32_t i = 0; i < level->draw_count; ++i) {
         const ModelDraw* d = &level->draws[i];
         const Primitive* p = &level->primitives[d->primitive];
         const Material* material = &level->materials[p->material];
         if (d->skin >= 0 || !material_is_solid(material) || material->alpha_mode == ALPHA_MODE_MASK) continue;
+        if (d->node < level->node_count && moving[d->node]) {
+            /* A body: the primitive's own vertices, placed by its node. */
+            CollisionBody* b = &app->bodies[body_count];
+            if (collision_body_init(b, level->cpu_positions + p->vertex_offset, p->vertex_count,
+                                    level->cpu_indices + p->first_index, p->index_count,
+                                    app->level_pose.node_world[d->node])) {
+                b->node = d->node;
+                ++body_count;
+            }
+            continue;
+        }
         /* Indices count from the primitive's first vertex (vertex_offset). */
         for (uint32_t v = 0; v < p->vertex_count; ++v) {
             Vec3 local = level->cpu_positions[(uint32_t)p->vertex_offset + v];
@@ -386,6 +514,10 @@ static void load_level(App* app, const char* path) {
     bool built = collision_mesh_build(&app->collision, positions, indices, index_count);
     free(positions);
     free(indices);
+    free(moving);
+    app->body_count = body_count;
+    app->world = (CollisionWorld){.level = &app->collision, .bodies = app->bodies, .body_count = body_count};
+    if (body_count) LOG_INFO("Level: %u moving bodies, carried by its %u animations", body_count, level->animation_count);
     /* The GPU has its own copy: the CPU's is no longer needed. */
     free(level->cpu_positions);
     free(level->cpu_indices);
@@ -393,6 +525,7 @@ static void load_level(App* app, const char* path) {
     level->cpu_indices = NULL;
     if (!built) {
         app_show_message(app, "The level %s has no solid surfaces to stand on", file_name(path));
+        free_level_bodies(app);
         model_destroy(&app->renderer, level);
         return;
     }
@@ -407,7 +540,7 @@ static void load_level(App* app, const char* path) {
     float t;
     Vec3 normal;
     float reach = above.y - m->bounds_min.y + 1.0f;
-    if (collision_raycast(m, above, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal)) {
+    if (collision_world_raycast(&app->world, above, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal, NULL)) {
         app->spawn = vec3(above.x, above.y - t, above.z);
     } else {
         app->spawn = app->opts.has_spawn ? app->opts.spawn : vec3(center.x, m->bounds_min.y, center.z);
@@ -730,11 +863,19 @@ static void update_overlay(App* app, double fps, const float* gpu_ms) {
     if (app->posed && app->model.animation_count > 0) {
         const Model* model = &app->model;
         if (is_play(app, app->animation)) {
-            int32_t animations[3];
-            float times[3], shares[3];
-            character_shares(&app->character, &app->gaits, model, animations, times, shares);
-            append(text, sizeof(text), "\nPlaying at %.2g units/s: idle %.0f%%, walk %.0f%%, run %.0f%%",
-                   app->character.speed, 100.0f * shares[0], 100.0f * shares[1], 100.0f * shares[2]);
+            int32_t animations[CHARACTER_MAX_SHARES];
+            float times[CHARACTER_MAX_SHARES], shares[CHARACTER_MAX_SHARES];
+            const Character* c = &app->character;
+            uint32_t count = character_shares(c, &app->gaits, model, animations, times, shares);
+            append(text, sizeof(text), "\nPlaying at %.2g units/s: idle %.0f%%, walk %.0f%%, run %.0f%%", c->speed,
+                   100.0f * shares[0], 100.0f * shares[1], 100.0f * shares[2]);
+            for (uint32_t i = 3; i < count; ++i) {
+                append(text, sizeof(text), ", %s %.0f%%", model->animations[animations[i]].name, 100.0f * shares[i]);
+            }
+            if (!c->on_ground) append(text, sizeof(text), "\n  In the air");
+            if (c->action != CHARACTER_ACTION_NONE) {
+                append(text, sizeof(text), "\n  Action: %s", character_action_name(c->action));
+            }
             if (app->opts.play_hint) append(text, sizeof(text), "\n  %s", app->opts.play_hint);
         } else if (is_blend(app, app->animation)) {
             append(text, sizeof(text), "\n%s %.0f%% + %s %.0f%%", model->animations[app->blend_a].name,
@@ -810,7 +951,7 @@ static void start_follow_camera(App* app) {
 static bool ground_below(App* app, Vec3 top, float reach, float* y) {
     float t;
     Vec3 normal;
-    if (!collision_raycast(&app->collision, top, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal)) return false;
+    if (!collision_world_raycast(&app->world, top, vec3(0.0f, -1.0f, 0.0f), reach, &t, &normal, NULL)) return false;
     if (normal.y < app->shape.max_slope) return false;
     *y = top.y - t;
     return true;
@@ -836,8 +977,10 @@ static void place_feet(App* app, float dt) {
     }
     app->body_tilt += (tilt - app->body_tilt) * follow;
     /* Turned nose up about the character's feet (model x is its right). */
-    Mat4 base = mat4_mul(mat4_mul(mat4_translate(c->position), mat4_rotate(vec3(0.0f, 1.0f, 0.0f), c->heading)),
-                         mat4_rotate(vec3(1.0f, 0.0f, 0.0f), -app->body_tilt));
+    Mat4 base = mat4_mul(mat4_translate(c->position), mat4_rotate(vec3(0.0f, 1.0f, 0.0f), c->heading));
+    /* Leaning into a turn (character_transform), about the feet too. */
+    if (c->lean != 0.0f) base = mat4_mul(base, mat4_rotate(vec3(0.0f, 0.0f, 1.0f), -c->lean));
+    base = mat4_mul(base, mat4_rotate(vec3(1.0f, 0.0f, 0.0f), -app->body_tilt));
     base = mat4_mul(base, mat4_mul(mat4_scale(vec3(scale, scale, scale)),
                                    mat4_translate(vec3(0.0f, app->feet_offset, 0.0f))));
 
@@ -858,17 +1001,22 @@ static void place_feet(App* app, float dt) {
         app->leg_offsets[i] += (offset - app->leg_offsets[i]) * follow;
         body = fminf(body, app->leg_offsets[i]);
     }
-    app->model_transform = mat4_mul(mat4_translate(vec3(0.0f, body, 0.0f)), base);
+    /* A landing's dip lowers the body further; the feet stay on the ground,
+     * so the legs bend to take it. */
+    float dip = c->on_ground ? c->dip : 0.0f;
+    app->model_transform = mat4_mul(mat4_translate(vec3(0.0f, body + dip, 0.0f)), base);
     /* The targets, in model space: a world height is 1/scale model units, up
      * the tilted model's y (which is up, give or take the tilt's cosine). */
     for (uint32_t i = 0; i < app->leg_count; ++i) {
-        float raise = (app->leg_offsets[i] - body) / (scale * cosf(app->body_tilt));
+        float raise = (app->leg_offsets[i] - body - dip) / (scale * cosf(app->body_tilt));
         if (raise > 1e-6f * app->model_height / scale) {
             model_pose_two_bone_ik(model, pose, &app->legs[i], vec3_add(feet[i], vec3(0.0f, raise, 0.0f)));
         }
     }
     model_pose_refresh(model, pose);
 }
+
+#define JUMP_HEIGHT 0.35f /* times the model's height */
 
 /* A frame of play mode: looking turns the camera around the character,
  * moving walks it, relative to where the camera looks. */
@@ -888,11 +1036,17 @@ static void play_update(App* app, const Controls* controls, float dt) {
     if (length > 1.0f) input = (Vec2){input.x / length, input.y / length};
     const CharacterGaits* g = &app->gaits;
     float target_speed = controls->fast || controls->analog_move ? g->run_speed : g->walk_speed;
-    CharacterBounds bounds = {.lo = app->play_lo, .hi = app->play_hi};
+    /* Jumps lift the feet about a third of the model's height. Without a
+     * level, gravity is scaled with the model as if it were 1.7 m tall, so
+     * a jump takes as long whatever its units. */
+    CharacterBounds bounds = {.lo = app->play_lo, .hi = app->play_hi, .jump_height = JUMP_HEIGHT * app->model_height};
     if (app->has_level) {
-        bounds.level = &app->collision;
+        bounds.world = &app->world;
         bounds.shape = app->shape;
+    } else {
+        bounds.shape = (CharacterShape){.height = app->model_height, .gravity = 9.8f * app->model_height / 1.7f};
     }
+    if (controls->jump) character_jump(&app->character);
     character_update(&app->character, g, &app->model, input, target_speed, cam->yaw, dt, &bounds);
     app->model_transform = character_model_transform(app);
     place_follow_camera(app);
@@ -1005,6 +1159,7 @@ bool app_frame(App* app, const Controls* controls) {
     }
     /* In play mode the controls move the character, and the camera follows;
      * otherwise they fly the camera (from wherever play mode left it). */
+    if (app->has_level && app->has_model) animate_level(app, dt * app->opts.anim_speed);
     if (app->posed && is_play(app, app->animation)) play_update(app, controls, dt);
     else fly_camera_update(&app->camera, controls, dt);
     if (app->posed) {
@@ -1015,7 +1170,7 @@ bool app_frame(App* app, const Controls* controls) {
             app->blend_clock += step;
             app->blend_weight = 0.5f - 0.5f * cosf(2.0f * VM_PI * app->blend_clock / BLEND_SWEEP_SECONDS);
         }
-        AnimationLayer layers[8]; /* fading from the blend (2) to play (3), and the additive layer */
+        AnimationLayer layers[8]; /* fading from the blend (2) to play (5), and the additive layer */
         uint32_t n = 0;
         if (app->fade < 1.0f) {
             n += motion_layers(app, app->fade_from, app->fade_from_time, 1.0f, layers + n);
@@ -1067,7 +1222,10 @@ bool app_frame(App* app, const Controls* controls) {
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
     else if (!app->has_model) demo_scene_draw(renderer, &app->demo, t);
-    if (app->has_level && app->has_model) renderer_draw_model(renderer, &app->level, mat4_identity());
+    if (app->has_level && app->has_model) {
+        if (app->level_animated) renderer_draw_model_posed(renderer, &app->level, &app->level_pose, mat4_identity());
+        else renderer_draw_model(renderer, &app->level, mat4_identity());
+    }
     if (app->has_smoke) renderer_draw_particles(renderer, &app->smoke);
     draw_swarm(app, t);
     renderer_end_frame(renderer);
@@ -1118,6 +1276,7 @@ void app_shutdown(App* app) {
     scene_unload(app);
     if (app->floor_created) model_destroy(renderer, &app->floor);
     if (app->has_level) {
+        free_level_bodies(app);
         model_destroy(renderer, &app->level);
         collision_mesh_free(&app->collision);
     }

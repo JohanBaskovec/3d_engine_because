@@ -23,7 +23,9 @@ static uint32_t clamp_cell(float v, uint32_t n) {
     return i < n ? i : n - 1;
 }
 
-bool collision_mesh_build(CollisionMesh* m, const Vec3* positions, const uint32_t* indices, uint32_t index_count) {
+/* collision_mesh_build, saying so in the log or not (a moving body is
+ * rebuilt every frame). */
+static bool build(CollisionMesh* m, const Vec3* positions, const uint32_t* indices, uint32_t index_count, bool log) {
     memset(m, 0, sizeof(*m));
     uint32_t capacity = index_count / 3;
     if (capacity == 0) return false;
@@ -93,8 +95,14 @@ bool collision_mesh_build(CollisionMesh* m, const Vec3* positions, const uint32_
     }
     m->stamps = calloc(m->triangle_count, sizeof(uint32_t));
     if (!m->stamps) FATAL("Out of memory");
-    LOG_INFO("Collision mesh: %u triangles in %ux%u columns of %.3g", m->triangle_count, m->nx, m->nz, m->cell);
+    if (log) {
+        LOG_INFO("Collision mesh: %u triangles in %ux%u columns of %.3g", m->triangle_count, m->nx, m->nz, m->cell);
+    }
     return true;
+}
+
+bool collision_mesh_build(CollisionMesh* m, const Vec3* positions, const uint32_t* indices, uint32_t index_count) {
+    return build(m, positions, indices, index_count, true);
 }
 
 void collision_mesh_free(CollisionMesh* m) {
@@ -221,6 +229,7 @@ bool collision_raycast(CollisionMesh* m, Vec3 origin, Vec3 dir, float max_t, flo
 /* Pushes a sphere (centre feet + up * height) sideways out of the triangles
  * it overlaps, moving *feet. */
 static void push_sphere_out(CollisionMesh* m, const CharacterShape* s, Vec3* feet, float height) {
+    if (m->triangle_count == 0) return;
     float r = s->radius;
     Vec3 center = vec3_add(*feet, vec3(0.0f, height, 0.0f));
     uint32_t x0 = clamp_cell((center.x - r - m->bounds_min.x) / m->cell, m->nx);
@@ -266,10 +275,38 @@ static void push_sphere_out(CollisionMesh* m, const CharacterShape* s, Vec3* fee
     }
 }
 
-Vec3 collision_move_character(CollisionMesh* m, const CharacterShape* s, Vec3 feet, Vec3 move,
-                              float* vertical_speed, float dt, bool* on_ground) {
+/* The world's meshes, one at a time: the level's (body -1), then each
+ * moving body's (0, 1, ...). */
+static CollisionMesh* world_mesh(CollisionWorld* w, int32_t body) {
+    if (body < 0) return w->level;
+    return &w->bodies[body].mesh;
+}
+
+bool collision_world_raycast(CollisionWorld* w, Vec3 origin, Vec3 dir, float max_t, float* t_out, Vec3* normal_out,
+                             int32_t* body_out) {
+    bool hit = false;
+    for (int32_t k = -1; k < (int32_t)w->body_count; ++k) {
+        CollisionMesh* m = world_mesh(w, k);
+        float t;
+        Vec3 n;
+        /* Each mesh only has to beat the nearest hit so far. */
+        if (m && collision_raycast(m, origin, dir, hit ? *t_out : max_t, &t, &n)) {
+            hit = true;
+            *t_out = t;
+            *normal_out = n;
+            if (body_out) *body_out = k;
+        }
+    }
+    return hit;
+}
+
+Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* s, Vec3 feet, Vec3 move, float* vertical_speed,
+                              float dt, bool* on_ground, int32_t* ground_body) {
     move.y = 0.0f;
     float r = s->radius;
+    int32_t ignored;
+    if (!ground_body) ground_body = &ignored;
+    *ground_body = -1;
     /* The spheres: the lowest just above step_height, then every radius up
      * to the top. */
     float lowest = s->step_height + r, highest = fmaxf(lowest, s->height - r);
@@ -284,27 +321,49 @@ Vec3 collision_move_character(CollisionMesh* m, const CharacterShape* s, Vec3 fe
         for (int round = 0; round < 3; ++round) {
             for (int k = 0; k < spheres; ++k) {
                 float h = spheres > 1 ? lowest + (highest - lowest) * (float)k / (float)(spheres - 1) : lowest;
-                push_sphere_out(m, s, &feet, h);
+                for (int32_t b = -1; b < (int32_t)w->body_count; ++b) {
+                    CollisionMesh* m = world_mesh(w, b);
+                    if (m) push_sphere_out(m, s, &feet, h);
+                }
             }
         }
+    }
+
+    float speed = *vertical_speed - s->gravity * dt;
+    if (speed > 0.0f) {
+        /* Going up (a jump): no floor to look for, but a ceiling. A ray up
+         * from the top sphere's centre: the head stops a radius short of
+         * what it meets, and the jump turns into a fall. */
+        float rise = speed * dt, t;
+        Vec3 n;
+        Vec3 head = vec3_add(feet, vec3(0.0f, highest, 0.0f));
+        if (collision_world_raycast(w, head, vec3(0.0f, 1.0f, 0.0f), r + rise, &t, &n, NULL)) {
+            rise = fmaxf(0.0f, t - r);
+            speed = 0.0f;
+        }
+        feet.y += rise;
+        *vertical_speed = speed;
+        *on_ground = false;
+        return feet;
     }
 
     /* The floor. Standing, it follows the ground down to step_height below;
      * falling, as far as it falls this frame. */
     bool standing = *vertical_speed == 0.0f;
-    float speed = *vertical_speed - s->gravity * dt;
     float drop = fmaxf(0.0f, -speed * dt);
     float below = fmaxf(standing ? s->step_height : 0.0f, drop);
     for (int attempt = 0; attempt < 3; ++attempt) {
         Vec3 origin = vec3_add(feet, vec3(0.0f, s->step_height, 0.0f));
         float t;
         Vec3 n;
-        if (!collision_raycast(m, origin, vec3(0.0f, -1.0f, 0.0f), s->step_height + below, &t, &n)) break;
+        int32_t body = -1;
+        if (!collision_world_raycast(w, origin, vec3(0.0f, -1.0f, 0.0f), s->step_height + below, &t, &n, &body)) break;
         float ground = origin.y - t;
         if (n.y >= s->max_slope) {
             feet.y = ground;
             *vertical_speed = 0.0f;
             *on_ground = true;
+            *ground_body = body;
             return feet;
         }
         Vec3 downhill = vec3(n.x, 0.0f, n.z);
@@ -330,4 +389,60 @@ Vec3 collision_move_character(CollisionMesh* m, const CharacterShape* s, Vec3 fe
     *vertical_speed = speed;
     *on_ground = false;
     return feet;
+}
+
+bool collision_body_init(CollisionBody* b, const Vec3* positions, uint32_t vertex_count, const uint32_t* indices,
+                         uint32_t index_count, Mat4 transform) {
+    memset(b, 0, sizeof(*b));
+    if (index_count < 3) return false;
+    b->local_positions = checked_malloc(sizeof(Vec3) * vertex_count);
+    b->world_positions = checked_malloc(sizeof(Vec3) * vertex_count);
+    b->indices = checked_malloc(sizeof(uint32_t) * index_count);
+    memcpy(b->local_positions, positions, sizeof(Vec3) * vertex_count);
+    memcpy(b->indices, indices, sizeof(uint32_t) * index_count);
+    b->vertex_count = vertex_count;
+    b->index_count = index_count;
+    b->transform = transform;
+    collision_body_move(b, transform);
+    if (b->mesh.triangle_count == 0) {
+        collision_body_free(b);
+        return false;
+    }
+    return true;
+}
+
+void collision_body_move(CollisionBody* b, Mat4 transform) {
+    b->previous = b->transform;
+    b->transform = transform;
+    for (uint32_t i = 0; i < b->vertex_count; ++i) {
+        Vec4 p = mat4_mul_vec4(transform, vec4_from_vec3(b->local_positions[i], 1.0f));
+        b->world_positions[i] = vec3(p.x, p.y, p.z);
+    }
+    /* Rebuilt from scratch: a platform is a few dozen triangles, and its
+     * grid's columns have to follow it anyway. */
+    collision_mesh_free(&b->mesh);
+    build(&b->mesh, b->world_positions, b->indices, b->index_count, false);
+}
+
+void collision_body_free(CollisionBody* b) {
+    collision_mesh_free(&b->mesh);
+    free(b->local_positions);
+    free(b->world_positions);
+    free(b->indices);
+    memset(b, 0, sizeof(*b));
+}
+
+Vec3 collision_body_carry(const CollisionBody* b, Vec3 point, float* heading) {
+    /* The body's motion since last frame, previous -> now: back into the
+     * body's own space as it was, then out again as it is. A point at rest
+     * on the body follows it exactly, turns included. */
+    Mat4 motion = mat4_mul(b->transform, mat4_inverse(b->previous));
+    Vec4 p = mat4_mul_vec4(motion, vec4_from_vec3(point, 1.0f));
+    if (heading) {
+        /* The heading turns as the body turns about the vertical. */
+        Vec3 forward = vec3(sinf(*heading), 0.0f, cosf(*heading));
+        Vec4 f = mat4_mul_vec4(motion, vec4_from_vec3(forward, 0.0f));
+        if (f.x * f.x + f.z * f.z > 1e-12f) *heading = atan2f(f.x, f.z);
+    }
+    return vec3(p.x, p.y, p.z);
 }

@@ -130,6 +130,12 @@ works, slowly: the demo runs at about 8 fps.
   level and the Fox (`--character-height 0.6 --play`), holding keys with xdotool. Foot IK
   (`place_feet`) runs only in a level and must leave flat ground pixel-identical (compare with
   `--no-foot-ik`); check it on steps with a hand-written level and `--spawn X,Y,Z,HEADING`.
+  What a level's animations move becomes moving bodies (`CollisionBody`, `animate_level`):
+  test platforms with a hand-written glTF level with animated nodes (a sliding platform, a
+  lift, a turntable). Play mode isn't deterministic (the character's clocks run on real time,
+  whatever `--anim-speed`), so pixel checks of a level run without `--play`. Jumps, platforms
+  and the action clips are unit-tested (`test_jumping`); RobotExpressive has a Jump clip, and
+  `--clips` maps other clips to actions.
 - **Quality presets** (`app.c`): desktop starts on high, Android on low. High is the reference
   look: pixel checks run there (it's the default). Presets only turn things off or down; changing
   one waits for the GPU and recreates targets, so anything sized by the render scale or the

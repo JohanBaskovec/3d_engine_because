@@ -70,8 +70,49 @@ typedef struct CharacterShape {
     float gravity;     /* units per second squared */
 } CharacterShape;
 
+/*
+ * A moving body: a platform, a lift, a turntable. Its triangles are kept in
+ * its own space and placed in the world each frame by its transform
+ * (collision_body_move), which also keeps last frame's: what stands on it
+ * is carried along by the difference (collision_body_carry).
+ */
+typedef struct CollisionBody {
+    CollisionMesh mesh; /* in the world, where it is now */
+    Vec3* local_positions;
+    Vec3* world_positions; /* scratch, for the mesh */
+    uint32_t* indices;
+    uint32_t vertex_count, index_count;
+    Mat4 transform, previous; /* its own space -> the world, now and last frame */
+    uint32_t node;            /* free for the owner (the app: the level's node that moves it) */
+} CollisionBody;
+
+/* Copies the triangles (`index_count` indices into `positions`, in the
+ * body's own space) and places them at `transform`. False if there are no
+ * triangles with an area. */
+bool collision_body_init(CollisionBody* b, const Vec3* positions, uint32_t vertex_count, const uint32_t* indices,
+                         uint32_t index_count, Mat4 transform);
+/* Moves the body to `transform`; the old one becomes `previous`. */
+void collision_body_move(CollisionBody* b, Mat4 transform);
+void collision_body_free(CollisionBody* b);
+/* Where a point that was at rest on the body is now, after its last move;
+ * a heading (radians about the vertical, as Character's) turns with it. */
+Vec3 collision_body_carry(const CollisionBody* b, Vec3 point, float* heading);
+
+/* Everything the character collides with: the level's static mesh (may be
+ * NULL) and the moving bodies. A body index -1 means the level. */
+typedef struct CollisionWorld {
+    CollisionMesh* level;
+    CollisionBody* bodies;
+    uint32_t body_count;
+} CollisionWorld;
+
+/* collision_raycast over every mesh of the world; *body says whose
+ * triangle was hit (body may be NULL). */
+bool collision_world_raycast(CollisionWorld* w, Vec3 origin, Vec3 dir, float max_t, float* t, Vec3* normal,
+                             int32_t* body);
+
 /* Moves feet (the capsule's bottom point) by `move` (horizontal) over dt
- * seconds, through the mesh:
+ * seconds, through the world's meshes:
  * 1. In steps of at most half the radius, so it can't pass through a thin
  *    wall in one frame, it moves, then is pushed out of whatever its body
  *    overlaps: spheres stacked from step_height up to its top, against
@@ -83,8 +124,12 @@ typedef struct CharacterShape {
  *    Within step_height below (and up to step_height above, onto a step), it
  *    stands on it. Further down, or on a slope too steep, it falls:
  *    *vertical_speed grows with gravity until it lands.
- * Returns the new position; *on_ground says whether it stands. */
-Vec3 collision_move_character(CollisionMesh* m, const CharacterShape* shape, Vec3 feet, Vec3 move,
-                              float* vertical_speed, float dt, bool* on_ground);
+ *    Going up (*vertical_speed > 0, a jump), there's no floor to find: it
+ *    rises until gravity turns it round, or its head meets a ceiling.
+ * Returns the new position; *on_ground says whether it stands, and
+ * *ground_body (if not NULL) on what: a body's index, or -1 for the level
+ * (or nothing). */
+Vec3 collision_move_character(CollisionWorld* w, const CharacterShape* shape, Vec3 feet, Vec3 move,
+                              float* vertical_speed, float dt, bool* on_ground, int32_t* ground_body);
 
 #endif

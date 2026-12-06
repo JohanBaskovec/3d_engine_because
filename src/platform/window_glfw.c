@@ -160,7 +160,7 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
 /*
  *   Hold right mouse button : look around
  *   W / A / S / D           : move forward / left / back / right
- *   Space or E / Ctrl or Q  : move up / down (world space)
+ *   Space or E / Ctrl or Q  : move up / down (world space); Space jumps in play mode
  *   Shift                   : move 4x faster
  *   Mouse wheel             : change movement speed
  *   N                       : next animation
@@ -211,6 +211,9 @@ void window_read_controls(Window* window, Controls* out) {
     bool ssr = key(handle, GLFW_KEY_R);
     out->toggle_ssr = ssr && !in->ssr_key_was_down;
     in->ssr_key_was_down = ssr;
+    bool jump = key(handle, GLFW_KEY_SPACE);
+    out->jump = jump && !in->jump_key_was_down;
+    in->jump_key_was_down = jump;
     out->quit = key(handle, GLFW_KEY_ESCAPE);
 
     if (window->opened_path[0]) {

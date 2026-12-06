@@ -108,6 +108,7 @@ typedef struct AppOptions {
     Vec3 spawn;
     float spawn_heading;    /* radians, the way they face: 0 = +Z, pi/2 = +X */
     bool no_foot_ik;        /* in a level, leave the feet as animated instead of on the ground */
+    const char* clips;      /* the character's action clips: "jump=NAME,land=NAME,..." (else found by name) */
     uint32_t swarm;         /* this many small coloured lights wander over the scene (clustered lighting's demo) */
 } AppOptions;
 
@@ -181,7 +182,17 @@ typedef struct App {
      * play mode, colliding with it. */
     Model level;
     bool has_level;
-    CollisionMesh collision;
+    CollisionMesh collision; /* its static surfaces */
+    /* What its animations move (platforms, lifts, turntables) collides as
+     * moving bodies, placed each frame by the level's pose. */
+    CollisionBody* bodies;
+    uint32_t body_count;
+    CollisionWorld world; /* the static mesh and the bodies, as the character sees them */
+    ModelPose level_pose;
+    AnimationLayer* level_layers; /* one per animation, each masked to the nodes it moves */
+    float* level_masks;           /* node_count per animation */
+    bool level_animated;
+    float level_time;
     Vec3 spawn;           /* where models stand, on the level's floor */
     float feet_offset;    /* model units from the model's origin up to its feet */
     CharacterShape shape; /* the character's body, sized to the model */

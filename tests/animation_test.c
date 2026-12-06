@@ -489,9 +489,10 @@ static void test_character(void) {
     check(character_find_gaits(&model, &found), "finds walk and run", 0.0f, 1.0f);
     check(found.idle == 0 && found.walk == 1 && found.run == 2, "gaits by name", (float)found.idle, 0.0f);
     CharacterGaits g = {.idle = 0, .walk = 1, .run = 2, .walk_speed = 1.0f, .run_speed = 4.0f, .root_node = -1};
+    for (uint32_t k = 0; k < CHARACTER_ACTION_COUNT; ++k) g.actions[k] = -1;
     CharacterBounds box = {.lo = vec3(-10.0f, 0.0f, -10.0f), .hi = vec3(10.0f, 0.0f, 10.0f)};
-    int32_t animations[3];
-    float times[3], shares[3];
+    int32_t animations[CHARACTER_MAX_SHARES];
+    float times[CHARACTER_MAX_SHARES], shares[CHARACTER_MAX_SHARES];
 
     /* Standing still: all idle. */
     Character c = {.heading = VM_PI};
@@ -750,6 +751,7 @@ static void test_collision(void) {
 
     CollisionMesh m;
     build_level(&m);
+    CollisionWorld w = {.level = &m};
     check(m.nx > 2 && m.nz > 2, "level in several columns", (float)(m.nx * m.nz), 9.0f);
     float t;
     Vec3 n;
@@ -776,69 +778,69 @@ static void test_collision(void) {
     bool ground = false;
     float dt = 0.05f;
     /* Standing on the floor, walking: stays on it. */
-    Vec3 p = collision_move_character(&m, &shape, vec3(0, 0, 0), vec3(0.1f, 0, 0), &vy, dt, &ground);
+    Vec3 p = collision_move_character(&w, &shape, vec3(0, 0, 0), vec3(0.1f, 0, 0), &vy, dt, &ground, NULL);
     check(ground, "stands on the floor", 0, 1);
     check_near("walks", p.x, 0.1f);
     check_near("on the floor", p.y, 0.0f);
     /* Into the wall: stopped a radius short of it, however fast. */
     p = vec3(2, 0, 0);
-    for (int i = 0; i < 10; ++i) p = collision_move_character(&m, &shape, p, vec3(0.5f, 0, 0), &vy, dt, &ground);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0.5f, 0, 0), &vy, dt, &ground, NULL);
     check_near("stopped by the wall", p.x, 3.0f - shape.radius);
     /* Even in one big move (sub-steps keep it from tunnelling). */
-    p = collision_move_character(&m, &shape, vec3(2, 0, 0), vec3(2.0f, 0, 0), &vy, dt, &ground);
+    p = collision_move_character(&w, &shape, vec3(2, 0, 0), vec3(2.0f, 0, 0), &vy, dt, &ground, NULL);
     check_near("doesn't pass through the wall", p.x, 3.0f - shape.radius);
     /* Sliding along it: keeps the part of the move along the wall. */
-    p = collision_move_character(&m, &shape, vec3(2.7f, 0, 0), vec3(0.1f, 0, 0.1f), &vy, dt, &ground);
+    p = collision_move_character(&w, &shape, vec3(2.7f, 0, 0), vec3(0.1f, 0, 0.1f), &vy, dt, &ground, NULL);
     check_near("slides: x", p.x, 2.7f);
     check_near("slides: z", p.z, 0.1f);
     /* Onto the low step: climbs it. */
     p = vec3(1, 0, -2.5f);
-    for (int i = 0; i < 10; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground, NULL);
     check_near("climbs the low step", p.y, 0.2f);
     check_near("walks onto it", p.z, -3.5f);
     /* And down again, at once, without falling. */
-    p = collision_move_character(&m, &shape, vec3(1, 0.2f, -3.05f), vec3(0, 0, 0.1f), &vy, dt, &ground);
+    p = collision_move_character(&w, &shape, vec3(1, 0.2f, -3.05f), vec3(0, 0, 0.1f), &vy, dt, &ground, NULL);
     check_near("steps down", p.y, 0.0f);
     check(ground, "steps down without falling", 0, 1);
     /* The high step stops it. */
     p = vec3(-1, 0, -2.5f);
-    for (int i = 0; i < 10; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground);
+    for (int i = 0; i < 10; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, -0.1f), &vy, dt, &ground, NULL);
     check_near("stopped by the high step", p.z, -3.0f + shape.radius);
     check_near("stays below the high step", p.y, 0.0f);
     /* Off the ledge: falls, faster and faster, and lands on the floor below. */
     p = vec3(0, 0, 9.9f);
     vy = 0.0f;
-    p = collision_move_character(&m, &shape, p, vec3(0, 0, 0.3f), &vy, dt, &ground);
+    p = collision_move_character(&w, &shape, p, vec3(0, 0, 0.3f), &vy, dt, &ground, NULL);
     check(!ground, "falls off the ledge", 0, 0);
     check_near("falling speed", vy, -shape.gravity * dt);
     check_near("falls", p.y, -shape.gravity * dt * dt);
-    for (int i = 0; i < 40; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, 0), &vy, dt, &ground);
+    for (int i = 0; i < 40; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, 0), &vy, dt, &ground, NULL);
     check(ground, "lands", 0, 1);
     check_near("on the floor below", p.y, -2.0f);
     check_near("landing stops the fall", vy, 0.0f);
     /* Up the steep ramp: it can't, it slides back and stays on the floor. */
     p = vec3(-2.5f, 0, 4);
     vy = 0.0f;
-    for (int i = 0; i < 40; ++i) p = collision_move_character(&m, &shape, p, vec3(-0.1f, 0, 0), &vy, dt, &ground);
+    for (int i = 0; i < 40; ++i) p = collision_move_character(&w, &shape, p, vec3(-0.1f, 0, 0), &vy, dt, &ground, NULL);
     check(p.x > -3.0f - 0.25f, "can't walk up the steep ramp", p.x, -3.0f);
     check_near("stands at the ramp's foot", p.y, 0.0f);
     check(ground, "on the floor at the ramp's foot", 0, 1);
     /* Dropped onto the ramp: slides down it to the floor. */
     p = vec3(-4, 1.8f, 4);
     vy = 0.0f;
-    for (int i = 0; i < 60; ++i) p = collision_move_character(&m, &shape, p, vec3(0, 0, 0), &vy, dt, &ground);
+    for (int i = 0; i < 60; ++i) p = collision_move_character(&w, &shape, p, vec3(0, 0, 0), &vy, dt, &ground, NULL);
     check(ground, "slides down to the floor", 0, 1);
     check_near("ends on the floor", p.y, 0.0f);
     check(p.x > -3.0f, "at the ramp's foot", p.x, -3.0f);
     /* The low ceiling stops it: its head would go through. */
     p = vec3(4, 0, -7);
-    for (int i = 0; i < 20; ++i) p = collision_move_character(&m, &shape, p, vec3(0.1f, 0, 0), &vy, dt, &ground);
+    for (int i = 0; i < 20; ++i) p = collision_move_character(&w, &shape, p, vec3(0.1f, 0, 0), &vy, dt, &ground, NULL);
     check(p.x < 5.0f, "stopped by a low ceiling", p.x, 5.0f);
     /* One the character fits under doesn't. */
     CharacterShape small = shape;
     small.height = 1.1f;
     p = vec3(4, 0, -7);
-    for (int i = 0; i < 20; ++i) p = collision_move_character(&m, &small, p, vec3(0.1f, 0, 0), &vy, dt, &ground);
+    for (int i = 0; i < 20; ++i) p = collision_move_character(&w, &small, p, vec3(0.1f, 0, 0), &vy, dt, &ground, NULL);
     check_near("walks under a high enough ceiling", p.x, 6.0f);
     collision_mesh_free(&m);
 
@@ -875,8 +877,9 @@ static void test_collision(void) {
     ModelNode node = rest_node(-1);
     Model model = {.nodes = &node, .node_count = 1, .animations = anims, .animation_count = 3};
     CharacterGaits g = {.idle = 0, .walk = 1, .run = 2, .walk_speed = 1.0f, .run_speed = 4.0f, .root_node = -1};
+    for (uint32_t k = 0; k < CHARACTER_ACTION_COUNT; ++k) g.actions[k] = -1;
     build_level(&m);
-    CharacterBounds level = {.level = &m, .shape = shape};
+    CharacterBounds level = {.world = &w, .shape = shape};
     Character ch = {.position = vec3(2.5f, 0, 0), .heading = 0.5f * VM_PI, .speed = 1.0f};
     for (int i = 0; i < 20; ++i) character_update(&ch, &g, &model, (Vec2){1, 0}, 1.0f, 0.0f, 0.05f, &level);
     check_near("character stopped by the wall", ch.position.x, 3.0f - shape.radius);
@@ -888,6 +891,233 @@ static void test_collision(void) {
     ch = (Character){.scale = 2.0f};
     Vec4 top_of_head = mat4_mul_vec4(character_transform(&ch), (Vec4){0.0f, 1.0f, 0.0f, 1.0f});
     check_near("scaled model", top_of_head.y, 2.0f);
+}
+
+/* Jumps, moving platforms and actions (character.c, collision.c). */
+static void test_jumping(void) {
+    Animation anims[6] = {{.name = "Idle", .duration = 2.0f}, {.name = "Walk", .duration = 1.0f},
+                          {.name = "Run", .duration = 0.5f},  {.name = "Jump", .duration = 0.5f},
+                          {.name = "Fall", .duration = 1.0f}, {.name = "Land", .duration = 0.4f}};
+    ModelNode node = rest_node(-1);
+    Model model = {.nodes = &node, .node_count = 1, .animations = anims, .animation_count = 3};
+    CharacterGaits g = {.idle = 0, .walk = 1, .run = 2, .walk_speed = 1.0f, .run_speed = 4.0f, .root_node = -1};
+    for (uint32_t k = 0; k < CHARACTER_ACTION_COUNT; ++k) g.actions[k] = -1;
+    CharacterShape body = {.radius = 0.3f, .height = 1.8f, .step_height = 0.35f, .max_slope = cosf(VM_PI / 4.0f),
+                           .gravity = 10.0f};
+    CharacterBounds box = {.shape = body, .lo = vec3(-10, 0, -10), .hi = vec3(10, 0, 10), .jump_height = 0.45f};
+    const Vec2 still = {0.0f, 0.0f};
+    float dt = 0.01f;
+
+    /* A jump in the box: up at sqrt(2 g h) = 3 units/s, as high as asked
+     * (give or take the steps), and back down onto the floor. */
+    Character c = {.ground_body = -1};
+    character_jump(&c);
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &box);
+    check(!c.on_ground, "jumps", 0, 0);
+    check_near("takes off at sqrt(2 g h)", c.vertical_speed, 3.0f - 10.0f * dt);
+    float peak = 0.0f;
+    int frames = 0;
+    for (; frames < 200 && !c.on_ground; ++frames) {
+        character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &box);
+        peak = fmaxf(peak, c.position.y);
+    }
+    check(fabsf(peak - 0.45f) < 0.02f, "jumps as high as asked", peak, 0.45f);
+    check(c.on_ground && c.position.y == 0.0f, "lands on the floor", c.position.y, 0.0f);
+    check(abs(frames - 60) <= 2, "in the air 2 v / g", (float)frames, 60.0f);
+    /* No jump without a press, nor with a press that has waited too long. */
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &box);
+    check(c.on_ground, "stays down", 0, 1);
+    /* The jump buffer: pressed just before landing, it jumps on landing... */
+    c = (Character){.ground_body = -1, .position = vec3(0, 0.05f, 0), .vertical_speed = -2.0f};
+    character_jump(&c);
+    for (int i = 0; i < 4; ++i) character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &box);
+    check(c.vertical_speed > 0.0f, "a press just before landing jumps", c.vertical_speed, 1.0f);
+    /* ...but not pressed long before. */
+    c = (Character){.ground_body = -1, .position = vec3(0, 1.0f, 0), .vertical_speed = -2.0f};
+    character_jump(&c);
+    bool jumped = false;
+    for (int i = 0; i < 100; ++i) {
+        character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &box);
+        jumped = jumped || (c.on_ground == false && c.vertical_speed > 0.0f);
+    }
+    check(!jumped && c.on_ground, "a press long before landing doesn't", c.vertical_speed, 0.0f);
+    /* Keeps its momentum in the air, steering only a little: letting go
+     * slows it much less than on the ground. */
+    c = (Character){.ground_body = -1, .speed = 4.0f, .heading = 0.0f};
+    character_jump(&c);
+    character_update(&c, &g, &model, (Vec2){0.0f, -1.0f}, 4.0f, 0.0f, dt, &box);
+    for (int i = 0; i < 10; ++i) character_update(&c, &g, &model, still, 4.0f, 0.0f, dt, &box);
+    check(c.speed > 3.0f, "keeps its speed in the air", c.speed, 3.5f);
+    /* The cycles hold their stride in the air. */
+    float phase = c.phase;
+    character_update(&c, &g, &model, still, 4.0f, 0.0f, dt, &box);
+    check_near("legs hold their stride", c.phase, phase);
+
+    /* In a level: coyote time, and a ceiling. */
+    CollisionMesh m;
+    build_level(&m);
+    CollisionWorld w = {.level = &m};
+    CharacterBounds level = {.world = &w, .shape = body, .jump_height = 0.45f};
+    /* Running off the ledge at z = 10: just off it, a jump still goes. */
+    c = (Character){.ground_body = -1, .position = vec3(0, 0, 9.95f), .speed = 2.0f, .on_ground = true};
+    character_update(&c, &g, &model, (Vec2){0, 1}, 2.0f, VM_PI, 0.05f, &level);
+    check(!c.on_ground, "runs off the ledge", 0, 0);
+    character_jump(&c);
+    character_update(&c, &g, &model, (Vec2){0, 1}, 2.0f, VM_PI, 0.05f, &level);
+    check(c.vertical_speed > 0.0f, "coyote time: jumps just off the ledge", c.vertical_speed, 1.0f);
+    /* Too late: falling for 0.3 s already. */
+    c = (Character){.ground_body = -1, .position = vec3(0, 0, 9.95f), .speed = 2.0f, .on_ground = true};
+    for (int i = 0; i < 6; ++i) character_update(&c, &g, &model, (Vec2){0, 1}, 2.0f, VM_PI, 0.05f, &level);
+    character_jump(&c);
+    character_update(&c, &g, &model, (Vec2){0, 1}, 2.0f, VM_PI, 0.05f, &level);
+    check(c.vertical_speed < 0.0f, "no jump after coyote time", c.vertical_speed, -1.0f);
+    /* Under the 1.2 high ceiling, a 1.1 tall body jumps 0.1 at most: its
+     * head stops there and it falls back. */
+    CharacterBounds low = level;
+    low.shape.height = 1.1f;
+    c = (Character){.ground_body = -1, .position = vec3(7, 0, -7), .on_ground = true};
+    character_jump(&c);
+    peak = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &low);
+        peak = fmaxf(peak, c.position.y);
+    }
+    check(peak <= 0.1f + 1e-4f && peak > 0.05f, "the ceiling stops the jump", peak, 0.1f);
+    check(c.on_ground && fabsf(c.position.y) < 1e-6f, "falls back from the ceiling", c.position.y, 0.0f);
+
+    /* A moving platform: a 2 x 2 top, 0.3 up, at x = -6. */
+    Vec3 top[4] = {vec3(-1, 0, -1), vec3(-1, 0, 1), vec3(1, 0, 1), vec3(1, 0, -1)};
+    uint32_t top_indices[6] = {0, 1, 2, 0, 2, 3};
+    CollisionBody platform;
+    Mat4 at = mat4_translate(vec3(-6, 0.3f, 0));
+    check(collision_body_init(&platform, top, 4, top_indices, 6, at), "platform builds", 0, 1);
+    w.bodies = &platform;
+    w.body_count = 1;
+    c = (Character){.ground_body = -1, .position = vec3(-5.5f, 0.3f, 0), .on_ground = true};
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check(c.on_ground && c.ground_body == 0, "stands on the platform", (float)c.ground_body, 0.0f);
+    /* It slides along: so does the character. */
+    collision_body_move(&platform, mat4_translate(vec3(-5.9f, 0.3f, 0)));
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check_near("carried along", c.position.x, -5.4f);
+    check_near("carried, at its height", c.position.y, 0.3f);
+    /* It goes up, as a lift: so does the character, exactly. */
+    collision_body_move(&platform, mat4_translate(vec3(-5.9f, 0.5f, 0)));
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check_near("lifted", c.position.y, 0.5f);
+    check(c.on_ground && c.ground_body == 0, "still on the lift", (float)c.ground_body, 0.0f);
+    /* Faster than a step a frame, and back down as fast: still on it. */
+    collision_body_move(&platform, mat4_translate(vec3(-5.9f, 1.0f, 0)));
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check_near("a fast lift", c.position.y, 1.0f);
+    collision_body_move(&platform, mat4_translate(vec3(-5.9f, 0.5f, 0)));
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check_near("a fast drop", c.position.y, 0.5f);
+    check(c.on_ground && c.ground_body == 0, "still on the fast lift", (float)c.ground_body, 0.0f);
+    /* It turns a quarter turn about its centre: the character goes round
+     * with it, and turns as much. */
+    float heading = c.heading;
+    collision_body_move(&platform, mat4_mul(mat4_translate(vec3(-5.9f, 0.5f, 0)),
+                                            mat4_rotate(vec3(0, 1, 0), 0.5f * VM_PI)));
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check_near("turned with it: x", c.position.x, -5.9f);
+    check_near("turned with it: z", c.position.z, -0.5f);
+    check_near("its heading turns too", c.heading, heading + 0.5f * VM_PI);
+    /* Jumping off a moving platform keeps its speed: moving +X at 2 units/s,
+     * then stopping, the character goes on in the air. */
+    collision_body_move(&platform, mat4_translate(vec3(-5.9f, 0.5f, 0)));
+    c = (Character){.ground_body = -1, .position = vec3(-5.9f, 0.5f, 0), .on_ground = true};
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    collision_body_move(&platform, mat4_translate(vec3(-5.8f, 0.5f, 0)));
+    character_jump(&c);
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    float x = c.position.x;
+    collision_body_move(&platform, mat4_translate(vec3(-5.8f, 0.5f, 0)));
+    character_update(&c, &g, &model, still, 1.0f, 0.0f, 0.05f, &level);
+    check(!c.on_ground, "jumped off the platform", 0, 0);
+    check_near("keeps the platform's speed in the air", c.position.x - x, 0.1f);
+    collision_body_free(&platform);
+    collision_mesh_free(&m);
+
+    /* Actions: a model with jump, fall and land clips, jumping 1.25 high
+     * (a second in the air). */
+    model.animation_count = 6;
+    CharacterBounds high = box;
+    high.jump_height = 1.25f;
+    CharacterGaits found;
+    check(character_find_gaits(&model, &found), "gaits with actions", 0, 1);
+    check(found.actions[CHARACTER_ACTION_JUMP] == 3 && found.actions[CHARACTER_ACTION_FALL] == 4 &&
+              found.actions[CHARACTER_ACTION_LAND] == 5 && found.actions[CHARACTER_ACTION_START] == -1,
+          "action clips by name", (float)found.actions[CHARACTER_ACTION_JUMP], 3.0f);
+    found.walk_speed = 1.0f;
+    found.run_speed = 4.0f;
+    int32_t animations[CHARACTER_MAX_SHARES];
+    float times[CHARACTER_MAX_SHARES], shares[CHARACTER_MAX_SHARES];
+    c = (Character){.ground_body = -1, .clips = {{.animation = -1}, {.animation = -1}}};
+    character_jump(&c);
+    character_update(&c, &found, &model, still, 1.0f, 0.0f, 0.05f, &high);
+    uint32_t n = character_shares(&c, &found, &model, animations, times, shares);
+    check(c.action == CHARACTER_ACTION_JUMP && n == 4 && animations[3] == 3, "the jump clip plays", (float)n, 4.0f);
+    check_near("fading in", shares[3], 1.0f / 3.0f);
+    check_near("over the cycles", shares[0] + shares[1] + shares[2] + shares[3], 1.0f);
+    /* Near its end, still in the air: the fall fades in over the jump. */
+    for (int i = 0; i < 20 && c.action == CHARACTER_ACTION_JUMP; ++i) {
+        character_update(&c, &found, &model, still, 1.0f, 0.0f, 0.05f, &high);
+    }
+    check(c.action == CHARACTER_ACTION_FALL && !c.on_ground, "falls after the jump clip", (float)c.action, 6.0f);
+    check(c.clips[1].time > 0.3f && c.clips[1].time < 0.5f, "near the jump's end", c.clips[1].time, 0.4f);
+    n = character_shares(&c, &found, &model, animations, times, shares);
+    check(n == 5 && animations[3] == 3 && animations[4] == 4, "the jump fades out under the fall", (float)n, 5.0f);
+    float total = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) total += shares[i];
+    check_near("shares still sum to 1", total, 1.0f);
+    /* Landing (from a second in the air) plays the landing clip, then the
+     * cycles take over again. */
+    for (int i = 0; i < 20 && !c.on_ground; ++i) character_update(&c, &found, &model, still, 1.0f, 0.0f, 0.05f, &high);
+    check(c.on_ground && c.action == CHARACTER_ACTION_LAND, "lands with the clip", (float)c.action, 7.0f);
+    for (int i = 0; i < 20; ++i) character_update(&c, &found, &model, still, 1.0f, 0.0f, 0.05f, &high);
+    n = character_shares(&c, &found, &model, animations, times, shares);
+    check(c.action == CHARACTER_ACTION_NONE && n == 3, "back to the cycles", (float)n, 3.0f);
+    check_near("all idle again", shares[0], 1.0f);
+    /* Without a falling clip, the jump's last frame holds while in the air. */
+    CharacterGaits no_fall = found;
+    no_fall.actions[CHARACTER_ACTION_FALL] = -1;
+    c = (Character){.ground_body = -1, .clips = {{.animation = -1}, {.animation = -1}}};
+    character_jump(&c);
+    for (int i = 0; i < 15; ++i) character_update(&c, &no_fall, &model, still, 1.0f, 0.0f, 0.05f, &high);
+    n = character_shares(&c, &no_fall, &model, animations, times, shares);
+    check(!c.on_ground && c.action == CHARACTER_ACTION_JUMP && n == 4, "jump held in the air", (float)n, 4.0f);
+    check(times[3] > 0.49f && times[3] < 0.5f, "a held clip stays on its end", times[3], 0.5f);
+    check_near("held at full weight", shares[3], 1.0f);
+    /* Turn clips: "turn" and the side. */
+    Animation turns[2] = {{.name = "TurnRight90", .duration = 1.0f}, {.name = "turn_left", .duration = 1.0f}};
+    Model turner = {.nodes = &node, .node_count = 1, .animations = turns, .animation_count = 2};
+    check(character_find_action(&turner, CHARACTER_ACTION_TURN_LEFT) == 1 &&
+              character_find_action(&turner, CHARACTER_ACTION_TURN_RIGHT) == 0,
+          "turn clips by side", 0, 1);
+
+    /* Leaning into a turn: running, pushed towards +X while facing +Z, it
+     * turns towards +X and leans that way (the model's up tips that way). */
+    c = (Character){.ground_body = -1, .speed = 4.0f};
+    for (int i = 0; i < 10; ++i) character_update(&c, &g, &model, (Vec2){1, 0}, 4.0f, 0.0f, 0.02f, &box);
+    check(c.lean > 0.1f && c.lean <= 0.35f, "leans into the turn", c.lean, 0.3f);
+    Vec4 up = mat4_mul_vec4(character_transform(&c), (Vec4){0, 1, 0, 0});
+    check(up.x > 0.05f, "the model's up tips into the turn", up.x, 0.1f);
+    /* Straightening out, the lean goes. */
+    for (int i = 0; i < 100; ++i) character_update(&c, &g, &model, (Vec2){1, 0}, 4.0f, 0.0f, 0.02f, &box);
+    check(fabsf(c.lean) < 1e-3f, "no lean going straight", c.lean, 0.0f);
+
+    /* A landing dips and springs back, without bouncing above the ground. */
+    c = (Character){.ground_body = -1, .position = vec3(0, 1, 0)};
+    float deepest = 0.0f, highest = 0.0f;
+    for (int i = 0; i < 150; ++i) {
+        character_update(&c, &g, &model, still, 1.0f, 0.0f, dt, &box);
+        deepest = fminf(deepest, c.dip);
+        highest = fmaxf(highest, c.dip);
+    }
+    check(deepest < -0.03f, "a landing dips", deepest, -0.05f);
+    check(highest < 1e-3f, "springs back without overshooting", highest, 0.0f);
+    check(fabsf(c.dip) < 1e-3f, "and settles", c.dip, 0.0f);
 }
 
 /* Not animation, but CPU-side math all the same (temporal anti-aliasing). */
@@ -1206,6 +1436,7 @@ int main(void) {
     test_gait();
     test_character();
     test_collision();
+    test_jumping();
     test_foot_ik();
     test_light_clusters();
     if (failures) {

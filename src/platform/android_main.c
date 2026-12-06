@@ -172,7 +172,7 @@ static void handle_command(struct android_app* android, int32_t command) {
                 opts.start_on_demo = true;
                 opts.floor = true;
                 opts.model_hint = "hold right: next model, hold left: open a .glb file";
-                opts.play_hint = "left: walk (push far to run), right: look";
+                opts.play_hint = "left: walk (push far to run), right: look, flick up: jump";
                 app_init(s->app, &s->window, &opts);
                 for (uint32_t i = 0; i < count; ++i) free(bundled[i]); /* the app keeps copies */
             } else {

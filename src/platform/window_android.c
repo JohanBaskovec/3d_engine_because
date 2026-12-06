@@ -15,7 +15,7 @@
  *   left half   a virtual joystick: put a finger down anywhere and slide it
  *               away from that spot to move (forward, back, sideways), more
  *               slowly for small slides
- *   right half  drag to look around
+ *   right half  drag to look around; a quick flick upwards jumps in play mode
  *   two-finger tap  right half: volumetric fog on or off
  *   quick tap   right half: next animation (after the model's own, a blend
  *               of its walk and run, then play mode: the stick walks the
@@ -30,6 +30,8 @@
 #define TAP_SECONDS 0.25              /* longer than this is a press, not a tap */
 #define HOLD_SECONDS 0.6              /* a press still this long is a hold */
 #define TAP_SLOP 0.02f                /* finger travel still counted as a tap, as a fraction of the height */
+#define FLICK_SECONDS 0.3             /* a flick is quick, */
+#define FLICK_DISTANCE 0.08f          /* this far (a fraction of the height), and mostly up */
 
 static ANativeWindow* native_of(const Window* window) { return (ANativeWindow*)window->native; }
 
@@ -132,6 +134,10 @@ static void touch_up(Window* window, int32_t id) {
         double held_for = window_time() - p->down_time;
         if (!p->moved && held_for < TAP_SECONDS) in->tapped = true;
         if (!p->moved && held_for >= HOLD_SECONDS) in->held = true;
+        float width, height;
+        screen_size(window, &width, &height);
+        float up = p->start_y - p->y, across = fabsf(p->x - p->start_x);
+        if (held_for < FLICK_SECONDS && up > FLICK_DISTANCE * height && up > 2.0f * across) in->flicked_up = true;
         p->active = false;
     }
 }
@@ -199,6 +205,7 @@ void window_read_controls(Window* window, Controls* out) {
     out->next_quality = in->tapped_left;
     out->next_model = in->held;
     out->toggle_fog = in->tapped_two;
+    out->jump = in->flicked_up;
     if (window->opened_path[0]) {
         memcpy(window->open_path, window->opened_path, sizeof(window->open_path));
         window->opened_path[0] = '\0';
@@ -211,6 +218,7 @@ void window_read_controls(Window* window, Controls* out) {
     in->tapped_left = false;
     in->held = false;
     in->tapped_two = false;
+    in->flicked_up = false;
 }
 
 bool window_android_take_picker_request(Window* window) {

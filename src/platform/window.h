@@ -19,6 +19,7 @@ typedef struct Controls {
     float look_yaw, look_pitch;              /* radians to turn this frame (+ = right, up) */
     float speed_steps;                       /* change of movement speed, in 20% steps */
     bool fast;                               /* move 4x faster (and run, in play mode) */
+    bool jump;                               /* pressed this frame: in play mode, the character jumps */
     bool analog_move;                        /* move_* come from a stick: how far it's pushed sets the pace */
     bool next_animation;                     /* pressed this frame */
     bool next_quality;                       /* pressed this frame: cycle the quality presets */
@@ -57,6 +58,7 @@ typedef struct PlatformInput {
     bool held;               /* a finger held still on the right half, then lifted */
     bool held_left;          /* and on the left half (window_android_take_picker_request) */
     bool tapped_two;         /* a quick tap with two fingers on the right half */
+    bool flicked_up;         /* a quick upward flick on the right half */
 } PlatformInput;
 #else
 typedef struct PlatformInput {
@@ -72,6 +74,7 @@ typedef struct PlatformInput {
     bool probes_key_was_down;  /* and for I */
     bool taa_key_was_down;     /* and for T */
     bool ssr_key_was_down;     /* and for R */
+    bool jump_key_was_down;    /* and for Space */
 } PlatformInput;
 #endif
 

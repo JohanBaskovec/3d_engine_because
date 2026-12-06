@@ -79,6 +79,8 @@ static void print_usage(const char* exe) {
            "  --spawn X,Y,Z[,HEADING]  in a level, where models stand (default: its\n"
            "                    middle), facing HEADING degrees (0 = +Z, 90 = +X)\n"
            "  --no-foot-ik      in a level, don't put the feet on the ground (steps, slopes)\n"
+           "  --clips LIST      play mode's action clips, e.g. jump=Leap,land=Survey (start, stop,\n"
+           "                    turn, turn_left, turn_right, jump, fall, land; else found by name)\n"
            "\n"
            "Controls: hold right mouse to look, WASD to move, Space/E up, Ctrl/Q down,\n"
            "          Shift to go faster, mouse wheel to change speed, N for the next animation,\n"
@@ -157,6 +159,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.play = true;
         } else if (strcmp(argv[i], "--no-foot-ik") == 0) {
             opts.no_foot_ik = true;
+        } else if (strcmp(argv[i], "--clips") == 0 && i + 1 < argc) {
+            opts.clips = argv[++i];
         } else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
             opts.level_path = argv[++i];
         } else if (strcmp(argv[i], "--character-height") == 0 && i + 1 < argc) {
@@ -242,7 +246,7 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
 int main(int argc, char** argv) {
     long max_frames = 0;
     AppOptions opts = parse_options(argc, argv, &max_frames);
-    opts.play_hint = "WASD: walk, Shift: run, mouse: look, wheel: zoom";
+    opts.play_hint = "WASD: walk, Shift: run, Space: jump, mouse: look, wheel: zoom";
     opts.model_hint = opts.model_count > 0 ? "M: next model, or drop a file on the window" : NULL;
 
     Window window;

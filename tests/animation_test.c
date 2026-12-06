@@ -1959,26 +1959,36 @@ static uint32_t astc_expected(uint32_t e0, uint32_t e1, uint32_t weight, bool sr
 }
 
 /* Packs a block of `mode` from its stored values, decodes it, and compares
- * every texel with what the values mean (no blue contraction: the values
- * must have the second endpoint at least as bright). */
-static void astc_round_trip(const char* what, uint32_t width, uint32_t height, const AstcMode* mode,
+ * every texel with what the values mean: its partition's endpoints, its
+ * weight interpolated from the grid (no blue contraction: the values must
+ * have each partition's second endpoint at least as bright). */
+static void astc_round_trip(const char* what, uint32_t width, uint32_t height, const AstcMode* mode, uint32_t seed,
                             const uint32_t* endpoints, const uint32_t* weights, bool srgb) {
-    uint8_t block[16], texels[36 * 4];
-    uint32_t count = width * height;
-    astc_pack(mode, endpoints, weights, count, block);
+    uint8_t block[16], texels[64 * 4];
+    uint32_t count = width * height, planes = mode->dual ? 2 : 1, per_partition = mode->alpha ? 8 : 6;
+    astc_pack(mode, seed, endpoints, weights, block);
     bool ok = astc_decode(block, width, height, srgb, texels);
     check(ok, what, ok, 1);
     if (!ok) return;
     uint32_t mismatches = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t w0 = astc_weight_value(weights[mode->dual ? 2 * i : i], mode->weight_range);
-        uint32_t w1 = mode->dual ? astc_weight_value(weights[2 * i + 1], mode->weight_range) : w0;
+        uint32_t x = i % width, y = i / width, index[4], share[4], w[2];
+        uint32_t p = astc_partition(seed, x, y, mode->partitions, count < 32);
+        astc_infill(width, height, mode->grid_w, mode->grid_h, x, y, index, share);
+        for (uint32_t plane = 0; plane < planes; ++plane) {
+            uint32_t sum = 8;
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (share[k]) sum += astc_weight_value(weights[index[k] * planes + plane], mode->weight_range) * share[k];
+            }
+            w[plane] = sum >> 4;
+        }
+        const uint32_t* e = endpoints + p * per_partition;
         for (uint32_t c = 0; c < 4; ++c) {
             uint32_t want = 255;
             if (c < 3 || mode->alpha) {
-                want = astc_expected(astc_endpoint_value(endpoints[2 * c], mode->endpoint_range),
-                                     astc_endpoint_value(endpoints[2 * c + 1], mode->endpoint_range),
-                                     c == 3 && mode->dual ? w1 : w0, srgb && c < 3);
+                want = astc_expected(astc_endpoint_value(e[2 * c], mode->endpoint_range),
+                                     astc_endpoint_value(e[2 * c + 1], mode->endpoint_range),
+                                     c == 3 && mode->dual ? w[1] : w[0], srgb && c < 3);
             }
             if (texels[i * 4 + c] != want) ++mismatches;
         }
@@ -2074,12 +2084,12 @@ static void test_astc(void) {
 
     /* The encoder's modes, and the endpoint ranges the weights leave them. */
     AstcMode rgb4, rgba4, dual4, rgb5, rgb6, none;
-    check(astc_mode_make(4, 4, false, false, 12, &rgb4) && rgb4.endpoint_range == 256, "4x4 RGB", (float)rgb4.endpoint_range, 256);
-    check(astc_mode_make(4, 4, true, false, 10, &rgba4) && rgba4.endpoint_range == 128, "4x4 RGBA", (float)rgba4.endpoint_range, 128);
-    check(astc_mode_make(4, 4, true, true, 4, &dual4) && dual4.endpoint_range == 48, "4x4 two planes", (float)dual4.endpoint_range, 48);
-    check(astc_mode_make(5, 5, false, false, 8, &rgb5) && rgb5.endpoint_range == 64, "5x5 RGB", (float)rgb5.endpoint_range, 64);
-    check(astc_mode_make(6, 6, false, false, 4, &rgb6) && rgb6.endpoint_range == 80, "6x6 RGB", (float)rgb6.endpoint_range, 80);
-    check(!astc_mode_make(8, 8, false, false, 8, &none), "8x8 has no room for 8-step weights", 1, 0);
+    check(astc_mode_make(4, 4, 1, false, false, 12, &rgb4) && rgb4.endpoint_range == 256, "4x4 RGB", (float)rgb4.endpoint_range, 256);
+    check(astc_mode_make(4, 4, 1, true, false, 10, &rgba4) && rgba4.endpoint_range == 128, "4x4 RGBA", (float)rgba4.endpoint_range, 128);
+    check(astc_mode_make(4, 4, 1, true, true, 4, &dual4) && dual4.endpoint_range == 48, "4x4 two planes", (float)dual4.endpoint_range, 48);
+    check(astc_mode_make(5, 5, 1, false, false, 8, &rgb5) && rgb5.endpoint_range == 64, "5x5 RGB", (float)rgb5.endpoint_range, 64);
+    check(astc_mode_make(6, 6, 1, false, false, 4, &rgb6) && rgb6.endpoint_range == 80, "6x6 RGB", (float)rgb6.endpoint_range, 80);
+    check(!astc_mode_make(8, 8, 1, false, false, 8, &none), "an 8x8 grid has no room for 8-step weights", 1, 0);
     uint32_t gw, gh, wr;
     bool dual;
     check(astc_block_mode_decode(dual4.header & 0x7ff, &gw, &gh, &dual, &wr) && gw == 4 && gh == 4 && dual && wr == 4,
@@ -2099,19 +2109,20 @@ static void test_astc(void) {
     /* Blocks packed and decoded. */
     uint32_t endpoints[8] = {10, 200, 20, 180, 30, 160, 0, 0}, weights[72];
     for (uint32_t i = 0; i < 16; ++i) weights[i] = i % 12;
-    astc_round_trip("4x4 RGB block", 4, 4, &rgb4, endpoints, weights, false);
-    astc_round_trip("4x4 RGB block, sRGB", 4, 4, &rgb4, endpoints, weights, true);
-    uint8_t block[16], texels[36 * 4];
-    astc_pack(&rgb4, endpoints, weights, 16, block);
+    astc_round_trip("4x4 RGB block", 4, 4, &rgb4, 0, endpoints, weights, false);
+    astc_round_trip("4x4 RGB block, sRGB", 4, 4, &rgb4, 0, endpoints, weights, true);
+    uint8_t block[16], texels[64 * 4];
+    astc_pack(&rgb4, 0, endpoints, weights, block);
     astc_decode(block, 4, 4, false, texels);
     check(texels[0] == 10 && texels[1] == 20 && texels[2] == 30 && texels[3] == 255, "weight 0 is the first endpoint",
           texels[0], 10);
     check(texels[4] == 200 && texels[5] == 180 && texels[6] == 160, "weight 64 is the second", texels[4], 200);
-    check(!astc_decode(block, 5, 5, false, texels), "a 4x4 block isn't 5x5", 1, 0);
+    astc_pack(&rgb5, 0, endpoints, weights, block);
+    check(!astc_decode(block, 4, 4, false, texels), "a 5x5 grid doesn't fit a 4x4 block", 1, 0);
 
     /* Endpoints in falling brightness: swapped, red and green halfway to blue. */
     uint32_t falling[6] = {200, 10, 180, 20, 160, 30};
-    astc_pack(&rgb4, falling, weights, 16, block);
+    astc_pack(&rgb4, 0, falling, weights, block);
     astc_decode(block, 4, 4, false, texels);
     check(texels[0] == 20 && texels[1] == 25 && texels[2] == 30, "blue contraction, first", texels[0], 20);
     check(texels[4] == 180 && texels[5] == 170 && texels[6] == 160, "blue contraction, second", texels[4], 180);
@@ -2120,25 +2131,205 @@ static void test_astc(void) {
      * 2, 3 mean 0, 255, 16, 239. */
     uint32_t rgba[8] = {2, 3, 0, 1, 0, 1, 1, 0};
     for (uint32_t i = 0; i < 16; ++i) weights[2 * i] = i % 4, weights[2 * i + 1] = 3 - i % 4;
-    astc_round_trip("4x4 two-plane block", 4, 4, &dual4, rgba, weights, true);
-    astc_pack(&dual4, rgba, weights, 16, block);
+    astc_round_trip("4x4 two-plane block", 4, 4, &dual4, 0, rgba, weights, true);
+    astc_pack(&dual4, 0, rgba, weights, block);
     astc_decode(block, 4, 4, false, texels);
     check(texels[0] == 16 && texels[1] == 0 && texels[2] == 0 && texels[3] == 0, "two planes, texel 0", texels[3], 0);
     check(texels[12] == 239 && texels[13] == 255 && texels[15] == 255, "two planes, texel 3", texels[15], 255);
-    astc_pack(&rgb4, endpoints, weights, 16, block);
-    block[1] |= 1u << 3; /* two partitions */
-    check(!astc_decode(block, 4, 4, false, texels), "two partitions aren't read", 1, 0);
 
     /* One plane with alpha on the line, and the larger blocks. */
     uint32_t line[8] = {5, 120, 6, 110, 7, 100, 127, 64};
     for (uint32_t i = 0; i < 36; ++i) weights[i] = (i * 7) % 10;
-    astc_round_trip("4x4 RGBA block", 4, 4, &rgba4, line, weights, false);
+    astc_round_trip("4x4 RGBA block", 4, 4, &rgba4, 0, line, weights, false);
     for (uint32_t i = 0; i < 36; ++i) weights[i] = (i * 5) % 8;
     uint32_t e64[6] = {3, 60, 10, 50, 20, 40};
-    astc_round_trip("5x5 RGB block", 5, 5, &rgb5, e64, weights, true);
+    astc_round_trip("5x5 RGB block", 5, 5, &rgb5, 0, e64, weights, true);
     for (uint32_t i = 0; i < 36; ++i) weights[i] = (i * 3) % 4;
     uint32_t e80[6] = {2, 79, 8, 70, 30, 41}; /* stored values; 79, 70 and 41 mean brighter ones */
-    astc_round_trip("6x6 RGB block", 6, 6, &rgb6, e80, weights, false);
+    astc_round_trip("6x6 RGB block", 6, 6, &rgb6, 0, e80, weights, false);
+
+    /* Where texels take their weights from a grid smaller than the block:
+     * the same grid gives each texel its own point; a 5x5 grid over a 6x6
+     * block puts texel (1, 2) at (13/16, 1 + 10/16) on the grid, between
+     * points 5, 6, 10 and 11 (worked out from the specification's formula). */
+    uint32_t index[4], share[4];
+    bad = 0;
+    for (uint32_t y = 0; y < 6; ++y) {
+        for (uint32_t x = 0; x < 6; ++x) {
+            astc_infill(6, 6, 6, 6, x, y, index, share);
+            if (index[0] != y * 6 + x || share[0] != 16) ++bad;
+        }
+    }
+    check(bad == 0, "infill: a full grid is the texels", (float)bad, 0);
+    astc_infill(6, 6, 5, 5, 1, 2, index, share);
+    check(index[0] == 5 && index[1] == 6 && index[2] == 10 && index[3] == 11 && share[0] == 1 && share[1] == 5 &&
+              share[2] == 2 && share[3] == 8,
+          "infill: 5x5 over 6x6", (float)share[3], 8);
+    astc_infill(6, 6, 5, 5, 5, 5, index, share);
+    check(index[0] == 24 && share[0] == 16, "infill: the far corner", (float)index[0], 24);
+    /* fx fy = 8 rounds the fourth share up: (8 + 8) >> 4 = 1 (6x6 over 8x8,
+     * texel (3, 6) at (2 + 2/16, 4 + 4/16)). */
+    astc_infill(8, 8, 6, 6, 3, 6, index, share);
+    check(index[0] == 26 && share[0] == 11 && share[1] == 1 && share[2] == 3 && share[3] == 1,
+          "infill: rounding the corner share", (float)share[3], 1);
+    astc_infill(8, 8, 3, 3, 3, 4, index, share);
+    check(index[0] == 3 && share[0] == 2 && share[1] == 12 && share[2] == 0 && share[3] == 2, "infill: 3x3 over 8x8",
+          (float)index[0], 3);
+
+    /* Nearest codes: the extremes, and one between (range 12 means 0, 64,
+     * 17, 47, 5, 59, 23, 41, 11, 53, 28, 36: 33 is nearest 36, code 11). */
+    check(astc_endpoint_code(255, 80) == 1 && astc_endpoint_code(0, 80) == 0 && astc_endpoint_code(130, 256) == 130,
+          "endpoint codes", (float)astc_endpoint_code(255, 80), 1);
+    check(astc_endpoint_code(140, 48) == 15 && astc_endpoint_code(200, 64) == 49, "endpoint codes between",
+          (float)astc_endpoint_code(140, 48), 15);
+    /* 201 is as near 199 (code 49) as 203 (code 50): the lower code. */
+    check(astc_endpoint_code(201, 64) == 49, "endpoint codes: a tie", (float)astc_endpoint_code(201, 64), 49);
+    check(astc_weight_code(33, 12) == 11 && astc_weight_code(64, 3) == 2 && astc_weight_code(20, 12) == 2,
+          "weight codes", (float)astc_weight_code(33, 12), 11);
+
+    /* The least-squares matrix gives back any grid from the weights it
+     * spreads to the texels, and fits weights it can't give exactly no
+     * worse than nudging any one point (5x5 over 6x6, 7x7 over 8x8). */
+    static float decimation[64 * 64];
+    static const uint32_t k_decimations[][3] = {{6, 5, 5}, {8, 7, 7}, {5, 4, 4}, {8, 6, 6}};
+    bad = 0;
+    for (uint32_t d = 0; d < ARRAY_COUNT(k_decimations); ++d) {
+        uint32_t side = k_decimations[d][0], dw = k_decimations[d][1], dh = k_decimations[d][2];
+        uint32_t tex = side * side, points = dw * dh;
+        if (!astc_decimation_matrix(side, side, dw, dh, decimation)) {
+            ++bad;
+            continue;
+        }
+        float grid[64], spread[64], got[64];
+        for (uint32_t pt = 0; pt < points; ++pt) grid[pt] = (float)((pt * 37 + 11) % 65);
+        for (uint32_t ti = 0; ti < tex; ++ti) {
+            astc_infill(side, side, dw, dh, ti % side, ti / side, index, share);
+            spread[ti] = 0.0f;
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (share[k]) spread[ti] += grid[index[k]] * (float)share[k] / 16.0f;
+            }
+        }
+        for (uint32_t pt = 0; pt < points; ++pt) {
+            got[pt] = 0.0f;
+            for (uint32_t ti = 0; ti < tex; ++ti) got[pt] += decimation[pt * tex + ti] * spread[ti];
+            if (fabsf(got[pt] - grid[pt]) > 1e-3f) ++bad;
+        }
+        /* Weights no grid gives exactly (a checkerboard): moving any point
+         * of the fit makes it worse. */
+        float want[64], fit[64];
+        for (uint32_t ti = 0; ti < tex; ++ti) want[ti] = (float)(((ti % side) + (ti / side)) % 2 * 64);
+        for (uint32_t pt = 0; pt < points; ++pt) {
+            fit[pt] = 0.0f;
+            for (uint32_t ti = 0; ti < tex; ++ti) fit[pt] += decimation[pt * tex + ti] * want[ti];
+        }
+        for (uint32_t pt = 0; pt < points; ++pt) {
+            float errors[3];
+            for (int nudge = -1; nudge <= 1; ++nudge) {
+                float moved[64], e = 0.0f;
+                memcpy(moved, fit, sizeof(moved));
+                moved[pt] += (float)nudge;
+                for (uint32_t ti = 0; ti < tex; ++ti) {
+                    astc_infill(side, side, dw, dh, ti % side, ti / side, index, share);
+                    float v = 0.0f;
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        if (share[k]) v += moved[index[k]] * (float)share[k] / 16.0f;
+                    }
+                    e += (v - want[ti]) * (v - want[ti]);
+                }
+                errors[nudge + 1] = e;
+            }
+            if (errors[1] > errors[0] + 1e-2f || errors[1] > errors[2] + 1e-2f) ++bad;
+        }
+    }
+    check(bad == 0, "decimation: least squares", (float)bad, 0);
+    check(!astc_decimation_matrix(5, 5, 6, 6, decimation), "decimation: grid larger than the block", 1, 0);
+
+    /* Partition patterns: one partition is all 0; two split a 4x4 block in
+     * 437 different ways (counting a pattern with its partitions swapped
+     * once; some seeds put every texel in one); a few patterns pinned (row by row, a bit per texel in
+     * partition 1). */
+    bad = 0;
+    for (uint32_t s = 0; s < 1024; ++s) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (astc_partition(s, i % 4, i / 4, 1, true) != 0 || astc_partition(s, i % 4, i / 4, 2, true) > 1 ||
+                astc_partition(s, i % 4, i / 4, 4, true) > 3) {
+                ++bad;
+            }
+        }
+    }
+    check(bad == 0, "partition: in range", (float)bad, 0);
+    uint32_t masks[1024], distinct = 0;
+    for (uint32_t s = 0; s < 1024; ++s) {
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < 16; ++i) m |= astc_partition(s, i % 4, i / 4, 2, true) << i;
+        masks[s] = m;
+        bool seen = m == 0 || m == 0xFFFF;
+        for (uint32_t j = 0; j < s && !seen; ++j) seen = masks[j] == m || masks[j] == (m ^ 0xFFFF);
+        distinct += !seen;
+    }
+    check(distinct == 437, "partition: 437 different 4x4 patterns", (float)distinct, 437);
+    check(masks[0] == 0 && masks[1] == 0x3376 && masks[2] == 0x1133 && masks[7] == 0x9983 && masks[50] == 0xFE80,
+          "partition: pinned patterns", (float)masks[1], 0x3376);
+    uint64_t second = 0, third = 0; /* a 6x6 block (not "small") with three partitions */
+    for (uint32_t i = 0; i < 36; ++i) {
+        uint32_t p = astc_partition(8, i % 6, i / 6, 3, false);
+        second |= (uint64_t)(p == 1) << i;
+        third |= (uint64_t)(p == 2) << i;
+    }
+    check(second == 0xFFFFC0001ull && third == 0x11DEull, "partition: three in 6x6", (float)third, 0x11DE);
+
+    /* Modes with smaller grids and two partitions: what the endpoints get
+     * after the 29-bit header (seed, shared endpoint mode). */
+    AstcMode p4, p5, g6, g8, full8;
+    check(astc_mode_make(4, 4, 2, false, false, 5, &p4) && p4.endpoint_range == 32, "two partitions, 4x4 grid",
+          (float)p4.endpoint_range, 32);
+    check(astc_mode_make(5, 5, 2, false, false, 3, &p5) && p5.endpoint_range == 24, "two partitions, 5x5 grid",
+          (float)p5.endpoint_range, 24);
+    check(astc_mode_make(6, 6, 1, false, false, 5, &g6) && g6.endpoint_range == 20, "6x6 grid in 5", (float)g6.endpoint_range,
+          20);
+    check(astc_mode_make(7, 7, 1, false, false, 3, &g8) && g8.endpoint_range == 40, "7x7 grid in 3", (float)g8.endpoint_range,
+          40);
+    check(astc_mode_make(8, 8, 1, false, false, 2, &full8) && full8.endpoint_range == 192, "8x8 grid in 2",
+          (float)full8.endpoint_range, 192);
+    check(((p4.header >> 11) & 3) == 1 && ((p4.header >> 13) & 0x3FF) == 0 && (p4.header >> 23) == 8u << 2,
+          "two partitions' header", (float)(p4.header >> 23), 32);
+    /* 24 endpoint values would fit range 6 after 16 trit weights, but the
+     * limit is 18. */
+    check(!astc_mode_make(4, 4, 3, true, false, 3, &none), "three RGBA partitions: too many endpoints", 1, 0);
+    check(astc_mode_make(4, 4, 3, false, false, 3, &none) && none.endpoint_range > 0, "three RGB partitions fit", 0,
+          0);
+
+    /* Decimated grids and partitions packed and decoded. */
+    for (uint32_t i = 0; i < 64; ++i) weights[i] = (i * 7 + 3) % 5;
+    /* In ranges of 3 or 5 times a power of two, an odd value means a bright
+     * one (the top half mirrored): these have each second endpoint brighter. */
+    uint32_t mirrored[6] = {0, 1, 2, 3, 4, 5};
+    astc_round_trip("6x6 block, 6x6 grid in 5", 6, 6, &g6, 0, mirrored, weights, true);
+    for (uint32_t i = 0; i < 64; ++i) weights[i] = (i * 5 + 1) % 3;
+    astc_round_trip("8x8 block, 7x7 grid", 8, 8, &g8, 0, mirrored, weights, false);
+    AstcMode g5;
+    check(astc_mode_make(5, 5, 1, false, false, 8, &g5), "5x5 grid", 0, 0);
+    for (uint32_t i = 0; i < 64; ++i) weights[i] = (i * 3) % 8;
+    astc_round_trip("6x6 block, 5x5 grid", 6, 6, &g5, 0, e64, weights, false);
+    astc_round_trip("8x8 block, 5x5 grid", 8, 8, &g5, 0, e64, weights, true);
+    uint32_t two[12] = {0, 31, 2, 29, 4, 27, 30, 31, 1, 3, 0, 5};
+    for (uint32_t i = 0; i < 16; ++i) weights[i] = (i * 3 + 1) % 5;
+    astc_round_trip("4x4 block, two partitions", 4, 4, &p4, 1, two, weights, false);
+    astc_round_trip("4x4 block, two partitions, another seed", 4, 4, &p4, 77, two, weights, true);
+    uint32_t two24[12] = {0, 23, 2, 21, 4, 19, 22, 23, 1, 3, 0, 5};
+    for (uint32_t i = 0; i < 25; ++i) weights[i] = i % 3;
+    astc_round_trip("6x6 block, two partitions, 5x5 grid", 6, 6, &p5, 300, two24, weights, false);
+    astc_round_trip("5x5 block, two partitions", 5, 5, &p5, 1023, two24, weights, true);
+    /* The two partitions really differ: seed 1's pattern (0x3376) puts
+     * texel 0 in partition 0 and texel 1 in partition 1. */
+    for (uint32_t i = 0; i < 16; ++i) weights[i] = 0;
+    astc_pack(&p4, 1, two, weights, block);
+    astc_decode(block, 4, 4, false, texels);
+    check(texels[0] == astc_endpoint_value(0, 32) && texels[4] == astc_endpoint_value(30, 32), "partitions' colours",
+          texels[4], astc_endpoint_value(30, 32));
+    /* Partitions with different endpoint modes aren't read. */
+    block[2] |= 1u << 7; /* bit 23 */
+    check(!astc_decode(block, 4, 4, false, texels), "mixed endpoint modes aren't read", 1, 0);
 
     /* A constant-colour block: its four 16-bit channels' top bytes. */
     static const uint8_t constant[16] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,

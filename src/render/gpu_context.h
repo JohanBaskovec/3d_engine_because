@@ -49,7 +49,7 @@ typedef struct GpuContext {
      * loader's log. */
     uint32_t texture_compression;
     bool texture_etc2;    /* ETC2 enabled too (with ASTC: for normal maps) */
-    uint32_t astc_block;  /* ASTC's footprint for opaque textures: 4, 5 or 6 (texels square) */
+    uint32_t astc_block;  /* ASTC's footprint for opaque textures: 4, 5, 6 or 8 (texels square) */
     bool astc_check;      /* also encode each texture to ASTC and log its PSNR (texture_astc_check) */
     struct TextureEncoder* texture_encoder;
     uint32_t texture_encoder_hash;      /* of its SPIR-V: the guard and the cache key on it */

@@ -21,7 +21,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
   texture cache, adaptive resolution, effect files, the built-in flipbooks, scene files,
-  entity transforms, the menu's layout, the gyroscope's axes and ASTC's packing and decoder).
+  entity transforms, the menu's layout, the gyroscope's axes and ASTC's packing, partitions, weight grids and decoder).
   Add tests there for new CPU-side math.
 
 ## Running without a display
@@ -208,9 +208,14 @@ works, slowly: the demo runs at about 8 fps.
   identical. lavapipe can't sample ETC2 or ASTC: to test the ETC2 encoder, dump its blocks and
   decode them on the CPU; for ASTC, `--astc-check` does it (encodes each texture to ASTC too,
   decodes it with `astc.c` and logs the PSNR; a layout bug shows as noise, around 10 dB). Try
-  `--astc-block 4`, `5` and `6`, and a model with alpha (Sponza's leaves). ASTC's packing and
-  decoder are unit-tested against the specification's tables; the shader repeats `astc.c`'s
-  formulas (`pack_trits`, `endpoint_value`...), so change both together. Compressed normal maps read blue as 0 and
+  `--astc-block 4`, `5`, `6` and `8`, and a model with alpha (Sponza's leaves). ASTC's packing,
+  partitions, weight grids and decoder are unit-tested against the specification's tables. The
+  shader reads what stored values mean, the partition patterns and the grids' least-squares
+  matrices from tables made by `astc.c` (`astc_tables_create`), but repeats its trit/quint
+  packing and infill (`pack_trits`, `infill_sum`), so change both together; the modes each
+  block tries are listed in `k_astc_candidates` (which the cache key hashes). The encoder's
+  shared memory per workgroup follows `maxComputeSharedMemorySize` (`group_height`): keep a
+  new per-block array inside it. Compressed normal maps read blue as 0 and
   `surface.glsl` rebuilds z from x and y. The demo's procedural textures stay RGBA8. The
   encoder indexes no local or constant array with a variable (the Adreno 618 lost the device
   loading a model with the first version, most likely there): keep it that way. If a run dies while compressing, the next one turns

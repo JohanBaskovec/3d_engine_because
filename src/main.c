@@ -72,7 +72,8 @@ static void print_usage(const char* exe) {
            "  --no-texture-compression  keep material textures RGBA8 instead of\n"
            "                    block-compressing them as they load (BC, ASTC or ETC2)\n"
            "  --astc-block N    ASTC's block for opaque textures: 4 (4x4, 8 bits a texel),\n"
-           "                    5 (default, 5.1) or 6 (3.6); textures with alpha take 4x4\n"
+           "                    5 (default, 5.1), 6 (3.6) or 8 (2); textures with alpha\n"
+           "                    take 4x4\n"
            "  --no-astc         ETC2 instead of ASTC on a GPU that has both\n"
            "  --astc-check      also encode every texture to ASTC, decode it on the CPU and\n"
            "                    log how close it comes (PSNR), on any GPU\n"
@@ -196,8 +197,8 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.no_texture_cache = true;
         } else if (strcmp(argv[i], "--astc-block") == 0 && i + 1 < argc) {
             int side = atoi(argv[++i]);
-            if (side < 4 || side > 6) {
-                fprintf(stderr, "--astc-block takes 4, 5 or 6\n");
+            if (side < 4 || side > 8 || side == 7) {
+                fprintf(stderr, "--astc-block takes 4, 5, 6 or 8\n");
                 exit(EXIT_FAILURE);
             }
             opts.astc_block = (uint32_t)side;

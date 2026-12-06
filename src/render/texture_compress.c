@@ -16,6 +16,12 @@
 
 #define MAX_MIPS 16
 
+/* ASTC's footprints (square), each with its two-partition patterns in the
+ * encoder's tables. */
+#define ASTC_FOOTPRINTS 4
+static const uint32_t k_astc_sides[ASTC_FOOTPRINTS] = {4, 5, 6, 8};
+#define ASTC_CANDIDATES 4
+
 typedef struct TextureEncoder {
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool pool;
@@ -23,6 +29,11 @@ typedef struct TextureEncoder {
     VkSampler sampler;   /* nearest: the shader only uses texelFetch */
     Pipeline pipelines[TEXTURE_BLOCK_FORMAT_COUNT][2]; /* [format][srgb], made when first needed */
     bool made[TEXTURE_BLOCK_FORMAT_COUNT][2];
+    GpuBuffer tables; /* ASTC's tables (astc_tables_create) */
+    uint32_t pattern_first[ASTC_FOOTPRINTS], pattern_count[ASTC_FOOTPRINTS];
+    /* Where each ASTC format's modes with a grid smaller than the block have
+     * their tables (0: a full grid). */
+    uint32_t decimation[TEXTURE_BLOCK_FORMAT_COUNT][ASTC_CANDIDATES];
 } TextureEncoder;
 
 typedef struct EncoderPush {
@@ -59,6 +70,7 @@ static VkFormat block_vk_format(TextureBlockFormat format, bool srgb) {
         case TEXTURE_BLOCK_ASTC_RGBA_4X4: return srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
         case TEXTURE_BLOCK_ASTC_RGB_5X5: return srgb ? VK_FORMAT_ASTC_5x5_SRGB_BLOCK : VK_FORMAT_ASTC_5x5_UNORM_BLOCK;
         case TEXTURE_BLOCK_ASTC_RGB_6X6: return srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+        case TEXTURE_BLOCK_ASTC_RGB_8X8: return srgb ? VK_FORMAT_ASTC_8x8_SRGB_BLOCK : VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
         default: return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
     }
 }
@@ -70,20 +82,49 @@ static uint32_t block_bytes(TextureBlockFormat format) {
 
 /* A block's footprint in texels (square): 4 but for the larger ASTC ones. */
 static uint32_t block_side(TextureBlockFormat format) {
-    return format == TEXTURE_BLOCK_ASTC_RGB_5X5 ? 5u : format == TEXTURE_BLOCK_ASTC_RGB_6X6 ? 6u : 4u;
+    switch (format) {
+        case TEXTURE_BLOCK_ASTC_RGB_5X5: return 5;
+        case TEXTURE_BLOCK_ASTC_RGB_6X6: return 6;
+        case TEXTURE_BLOCK_ASTC_RGB_8X8: return 8;
+        default: return 4;
+    }
 }
 
-/* The ASTC modes (astc.h) a format's blocks are written in: one plane, and
- * for RGBA also two planes (alpha with weights of its own), which each block
- * takes if it comes closer. The weight ranges were picked by measuring
- * (README, "How texture compression works"); the endpoints get what's left. */
-static bool astc_modes(TextureBlockFormat format, AstcMode* single, AstcMode* dual) {
-    uint32_t side = block_side(format);
+/* The ASTC modes each block of a format tries (keeping the closest): a
+ * weight grid, the weights' range, the partitions, two planes (alpha with
+ * weights of its own); astc_mode_make works out the endpoints' range from
+ * what's left. Picked by measuring on Sponza's textures (README, "How
+ * texture compression works"): two partitions where the bits allow them,
+ * grids smaller than the block where the block is large. */
+typedef struct AstcCandidate {
+    uint8_t grid, weights, partitions; /* partitions 0: none */
+    bool dual;
+} AstcCandidate;
+
+static const AstcCandidate k_astc_candidates[][ASTC_CANDIDATES] = {
+    /* RGB 4x4 */ {{4, 12, 1, false}, {4, 5, 2, false}, {4, 6, 2, false}, {0, 0, 0, false}},
+    /* RGBA 4x4 */ {{4, 10, 1, false}, {4, 4, 1, true}, {0, 0, 0, false}, {0, 0, 0, false}},
+    /* RGB 5x5 */ {{5, 8, 1, false}, {5, 6, 1, false}, {5, 3, 2, false}, {4, 5, 2, false}},
+    /* RGB 6x6 */ {{6, 4, 1, false}, {6, 5, 1, false}, {5, 8, 1, false}, {5, 3, 2, false}},
+    /* RGB 8x8 */ {{7, 3, 1, false}, {6, 5, 1, false}, {6, 4, 1, false}, {8, 2, 1, false}},
+};
+_Static_assert(ARRAY_COUNT(k_astc_candidates) == TEXTURE_BLOCK_FORMAT_COUNT - TEXTURE_BLOCK_ASTC_RGB_4X4,
+               "a list of ASTC modes per ASTC format");
+
+/* The modes of an ASTC format (unused ones zeroed); false if one can't be
+ * made. */
+static bool astc_modes(TextureBlockFormat format, AstcMode modes[ASTC_CANDIDATES]) {
+    const AstcCandidate* list = k_astc_candidates[format - TEXTURE_BLOCK_ASTC_RGB_4X4];
     bool alpha = format == TEXTURE_BLOCK_ASTC_RGBA_4X4;
-    uint32_t weights = alpha ? 10 : side == 4 ? 12 : side == 5 ? 8 : 4;
-    memset(dual, 0, sizeof(*dual));
-    if (!astc_mode_make(side, side, alpha, false, weights, single)) return false;
-    return !alpha || astc_mode_make(side, side, true, true, 4, dual);
+    memset(modes, 0, sizeof(AstcMode) * ASTC_CANDIDATES);
+    for (uint32_t i = 0; i < ASTC_CANDIDATES; ++i) {
+        if (list[i].partitions &&
+            !astc_mode_make(list[i].grid, list[i].grid, list[i].partitions, alpha, list[i].dual, list[i].weights,
+                            &modes[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Whether any texel is less than opaque: then the format keeps alpha. */
@@ -97,9 +138,12 @@ static bool has_alpha(const uint8_t* pixels, uint32_t count) {
 /* The ASTC format for a texture: 4x4 with alpha, else the chosen footprint. */
 static TextureBlockFormat astc_format(const GpuContext* ctx, bool alpha) {
     if (alpha) return TEXTURE_BLOCK_ASTC_RGBA_4X4;
-    return ctx->astc_block == 4   ? TEXTURE_BLOCK_ASTC_RGB_4X4
-           : ctx->astc_block == 6 ? TEXTURE_BLOCK_ASTC_RGB_6X6
-                                  : TEXTURE_BLOCK_ASTC_RGB_5X5;
+    switch (ctx->astc_block) {
+        case 4: return TEXTURE_BLOCK_ASTC_RGB_4X4;
+        case 6: return TEXTURE_BLOCK_ASTC_RGB_6X6;
+        case 8: return TEXTURE_BLOCK_ASTC_RGB_8X8;
+        default: return TEXTURE_BLOCK_ASTC_RGB_5X5;
+    }
 }
 
 /* TEXTURE_BLOCK_FORMAT_COUNT: none fits, keep it RGBA8. */
@@ -126,23 +170,140 @@ static bool format_usable(GpuContext* ctx, VkFormat format) {
     return (props.optimalTilingFeatures & needed) == needed;
 }
 
+/* A growing array of the tables' words. */
+typedef struct Words {
+    uint32_t* data;
+    uint32_t count, capacity;
+} Words;
+
+static uint32_t words_add(Words* w, uint32_t value) {
+    if (w->count == w->capacity) {
+        w->capacity = w->capacity ? w->capacity * 2 : 4096;
+        w->data = realloc(w->data, w->capacity * sizeof(uint32_t));
+        if (!w->data) FATAL("Out of memory");
+    }
+    w->data[w->count] = value;
+    return w->count++;
+}
+
+/* ASTC's tables, made once from astc.c, for texture_encode.comp to read
+ * (so it needn't repeat the specification's formulas, nor search):
+ *
+ * - words 0..256: where each endpoint range's tables start (by range), then
+ *   257..289 each weight range's. An endpoint range's are the nearest code
+ *   to each value 0..255, then what each code means; a weight range's the
+ *   same for weights 0..64;
+ * - per footprint, the two-partition patterns: seed, a bit per texel in
+ *   partition 1 (64 bits), a spare word. Of the 1024 seeds, those that put
+ *   every texel in one partition are left out, and so are repeats (a
+ *   pattern counts once with its partitions swapped, as the encoder tries
+ *   it both ways round): 437 are left for 4x4 blocks, more for larger ones;
+ * - per grid smaller than its block that a format uses, the least-squares
+ *   matrix (points x texels, floats) and per texel its first grid point and
+ *   fractions (astc_infill: point | x fraction << 8 | y fraction << 12). */
+static void astc_tables_create(GpuContext* ctx, TextureEncoder* e) {
+    static const uint32_t k_ranges[] = {2,  3,  4,  5,  6,  8,   10,  12,  16,  20, 24,
+                                        32, 40, 48, 64, 80, 96, 128, 160, 192, 256};
+    Words w = {0};
+    for (uint32_t i = 0; i < 257 + 33; ++i) words_add(&w, 0);
+    for (uint32_t r = 0; r < ARRAY_COUNT(k_ranges); ++r) {
+        uint32_t range = k_ranges[r];
+        if (range >= 6) {
+            w.data[range] = w.count;
+            for (uint32_t v = 0; v < 256; ++v) words_add(&w, astc_endpoint_code(v, range));
+            for (uint32_t c = 0; c < range; ++c) words_add(&w, astc_endpoint_value(c, range));
+        }
+        if (range <= 32) {
+            w.data[257 + range] = w.count;
+            for (uint32_t v = 0; v <= 64; ++v) words_add(&w, astc_weight_code(v, range));
+            for (uint32_t c = 0; c < range; ++c) words_add(&w, astc_weight_value(c, range));
+        }
+    }
+
+    for (uint32_t f = 0; f < ASTC_FOOTPRINTS; ++f) {
+        uint32_t side = k_astc_sides[f], texels = side * side, first = w.count;
+        uint64_t all = texels == 64 ? ~0ull : (1ull << texels) - 1;
+        e->pattern_first[f] = first;
+        for (uint32_t seed = 0; seed < 1024; ++seed) {
+            uint64_t mask = 0;
+            for (uint32_t i = 0; i < texels; ++i) {
+                mask |= (uint64_t)astc_partition(seed, i % side, i / side, 2, texels < 32) << i;
+            }
+            bool skip = mask == 0 || mask == all;
+            for (uint32_t k = first; k < w.count && !skip; k += 4) {
+                uint64_t seen = (uint64_t)w.data[k + 2] << 32 | w.data[k + 1];
+                skip = seen == mask || seen == (mask ^ all);
+            }
+            if (skip) continue;
+            words_add(&w, seed);
+            words_add(&w, (uint32_t)mask);
+            words_add(&w, (uint32_t)(mask >> 32));
+            words_add(&w, 0);
+        }
+        e->pattern_count[f] = (w.count - first) / 4;
+    }
+
+    static float matrix[64 * 64];
+    for (uint32_t format = TEXTURE_BLOCK_ASTC_RGB_4X4; format < TEXTURE_BLOCK_FORMAT_COUNT; ++format) {
+        const AstcCandidate* list = k_astc_candidates[format - TEXTURE_BLOCK_ASTC_RGB_4X4];
+        uint32_t side = block_side((TextureBlockFormat)format), texels = side * side;
+        for (uint32_t c = 0; c < ASTC_CANDIDATES; ++c) {
+            uint32_t grid = list[c].grid;
+            if (!list[c].partitions || grid == side) continue;
+            /* The same grid in the same footprint shares its tables. */
+            uint32_t found = 0;
+            for (uint32_t f2 = TEXTURE_BLOCK_ASTC_RGB_4X4; f2 <= format && !found; ++f2) {
+                const AstcCandidate* other = k_astc_candidates[f2 - TEXTURE_BLOCK_ASTC_RGB_4X4];
+                for (uint32_t c2 = 0; c2 < ASTC_CANDIDATES && !found; ++c2) {
+                    if (e->decimation[f2][c2] && other[c2].grid == grid && block_side((TextureBlockFormat)f2) == side) {
+                        found = e->decimation[f2][c2];
+                    }
+                }
+            }
+            if (!found) {
+                if (!astc_decimation_matrix(side, side, grid, grid, matrix)) FATAL("No ASTC grid %u in %u", grid, side);
+                found = w.count;
+                for (uint32_t i = 0; i < grid * grid * texels; ++i) {
+                    uint32_t bits;
+                    memcpy(&bits, &matrix[i], sizeof(bits));
+                    words_add(&w, bits);
+                }
+                for (uint32_t t = 0; t < texels; ++t) {
+                    uint32_t index[4], share[4];
+                    astc_infill(side, side, grid, grid, t % side, t / side, index, share);
+                    /* The x fraction is the second point's share plus the
+                     * fourth's (w01 + w11 = fx), the y one the third's plus
+                     * the fourth's. */
+                    words_add(&w, index[0] | (share[1] + share[3]) << 8 | (share[2] + share[3]) << 12);
+                }
+            }
+            e->decimation[format][c] = found;
+        }
+    }
+    gpu_buffer_create_device_local(ctx, w.data, w.count * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                   &e->tables);
+    free(w.data);
+}
+
 static TextureEncoder* encoder_get(GpuContext* ctx) {
     if (ctx->texture_encoder) return ctx->texture_encoder;
     TextureEncoder* e = calloc(1, sizeof(*e));
     if (!e) FATAL("Out of memory");
-    VkDescriptorSetLayoutBinding bindings[2] = {
+    VkDescriptorSetLayoutBinding bindings[3] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
     };
     VkDescriptorSetLayoutCreateInfo layout_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                                    .bindingCount = ARRAY_COUNT(bindings),
                                                    .pBindings = bindings};
     VK_CHECK(vkCreateDescriptorSetLayout(ctx->device, &layout_info, NULL, &e->set_layout));
-    /* One set: one sampled image, one storage buffer. */
+    /* One set: one sampled image, two storage buffers (blocks, tables). */
     VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
     VkDescriptorPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                             .maxSets = 1,
                                             .poolSizeCount = ARRAY_COUNT(sizes),
@@ -162,29 +323,60 @@ static TextureEncoder* encoder_get(GpuContext* ctx) {
                                    .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .maxLod = VK_LOD_CLAMP_NONE};
     VK_CHECK(vkCreateSampler(ctx->device, &sampler, NULL, &e->sampler));
+    astc_tables_create(ctx, e);
     ctx->texture_encoder = e;
     return e;
+}
+
+/* Words of shared memory per block for ASTC's scratch (texture_encode.comp):
+ * the weight grid and the weights the texels want, 16 bits each, so a word
+ * per texel (two with two planes). 1 for the other formats. */
+static uint32_t scratch_words(TextureBlockFormat format) {
+    if (format < TEXTURE_BLOCK_ASTC_RGB_4X4) return 1;
+    uint32_t side = block_side(format);
+    return format == TEXTURE_BLOCK_ASTC_RGBA_4X4 ? 2 * side * side : side * side;
+}
+
+/* Workgroups are 8 x 8 blocks, fewer rows where a block's texels and
+ * scratch would take more shared memory than the GPU has. */
+static uint32_t group_height(const GpuContext* ctx, TextureBlockFormat format) {
+    uint32_t side = block_side(format), bytes = (side * side + scratch_words(format)) * 4;
+    uint32_t h = 8;
+    while (h > 1 && 8 * h * bytes > ctx->properties.limits.maxComputeSharedMemorySize) h /= 2;
+    return h;
 }
 
 static const Pipeline* encoder_pipeline(GpuContext* ctx, TextureEncoder* e, TextureBlockFormat format, bool srgb) {
     Pipeline* p = &e->pipelines[format][srgb];
     if (!e->made[format][srgb]) {
-        /* The constants of texture_encode.comp: format, sRGB, footprint, and
-         * for ASTC its modes. */
-        AstcMode single = {0}, dual = {0};
-        if (format >= TEXTURE_BLOCK_ASTC_RGB_4X4 && !astc_modes(format, &single, &dual)) {
-            FATAL("No ASTC mode for texture format %u", (unsigned)format);
-        }
+        /* The constants of texture_encode.comp: format, sRGB, footprint; for
+         * ASTC its modes (header and shape), the footprint's patterns; the
+         * workgroup's height, the scratch's words; the modes' tables. */
         uint32_t side = block_side(format);
-        uint32_t values[10] = {(uint32_t)format,     srgb ? 1u : 0u,     side,           side,
-                               single.header,        single.weight_range, single.endpoint_range,
-                               dual.header,          dual.weight_range,   dual.endpoint_range};
+        uint32_t values[20] = {(uint32_t)format, srgb ? 1u : 0u, side, side};
+        values[14] = group_height(ctx, format);
+        values[15] = scratch_words(format);
+        if (format >= TEXTURE_BLOCK_ASTC_RGB_4X4) {
+            AstcMode modes[ASTC_CANDIDATES];
+            if (!astc_modes(format, modes)) FATAL("No ASTC mode for texture format %u", (unsigned)format);
+            for (uint32_t i = 0; i < ASTC_CANDIDATES; ++i) {
+                const AstcMode* m = &modes[i];
+                if (!m->header) continue;
+                values[4 + 2 * i] = m->header;
+                values[5 + 2 * i] = m->grid_w | m->grid_h << 4 | m->weight_range << 8 | m->endpoint_range << 14 |
+                                    (m->partitions - 1) << 23 | (uint32_t)m->dual << 25 | (uint32_t)m->alpha << 26;
+                values[16 + i] = e->decimation[format][i];
+            }
+            for (uint32_t f = 0; f < ASTC_FOOTPRINTS; ++f) {
+                if (k_astc_sides[f] != side) continue;
+                values[12] = e->pattern_first[f];
+                values[13] = e->pattern_count[f];
+            }
+        }
         VkSpecializationMapEntry entries[ARRAY_COUNT(values)];
         for (uint32_t i = 0; i < ARRAY_COUNT(values); ++i) {
             entries[i] = (VkSpecializationMapEntry){i, i * (uint32_t)sizeof(uint32_t), sizeof(uint32_t)};
         }
-        if (!dual.header) values[8] = 2, values[9] = 256; /* unused, but in range */
-        if (!single.header) values[5] = 2, values[6] = 256;
         VkSpecializationInfo spec = {.mapEntryCount = ARRAY_COUNT(entries), .pMapEntries = entries,
                                      .dataSize = sizeof(values), .pData = values};
         pipeline_create_compute_specialized(ctx, SHADER_DIR "/texture_encode.comp.spv", &e->set_layout, 1,
@@ -210,6 +402,9 @@ void texture_compression_guard_open(GpuContext* ctx, const char* dir) {
     uint32_t hash = 2166136261u;
     for (size_t i = 0; spirv && i < size; ++i) hash = (hash ^ spirv[i]) * 16777619u;
     free(spirv);
+    /* And the ASTC modes it's given: blocks change with them too. */
+    const uint8_t* modes = (const uint8_t*)k_astc_candidates;
+    for (size_t i = 0; i < sizeof(k_astc_candidates); ++i) hash = (hash ^ modes[i]) * 16777619u;
     ctx->texture_encoder_hash = hash;
     if (!dir || !dir[0] || ctx->texture_compression == TEXTURE_COMPRESSION_NONE) return;
     snprintf(ctx->texture_guard_path, sizeof(ctx->texture_guard_path), "%s/texture_compression_started", dir);
@@ -267,6 +462,7 @@ void texture_encoder_destroy(GpuContext* ctx) {
         }
     }
     vkDestroySampler(ctx->device, e->sampler, NULL);
+    gpu_buffer_destroy(ctx, &e->tables);
     vkDestroyDescriptorPool(ctx->device, e->pool, NULL);
     vkDestroyDescriptorSetLayout(ctx->device, e->set_layout, NULL);
     free(e);
@@ -355,22 +551,26 @@ bool texture_create_from_blocks(GpuContext* ctx, TextureBlockFormat format, bool
 /* Records the encoder's dispatches, one per mip, from the RGBA8 `source`
  * into `blocks`, and a barrier so a copy can read them. */
 static void record_encode(GpuContext* ctx, VkCommandBuffer cmd, TextureEncoder* e, const Pipeline* pipeline,
-                          VkImageView source, VkBuffer blocks, const EncoderPush* push, uint32_t mips) {
+                          uint32_t group_h, VkImageView source, VkBuffer blocks, const EncoderPush* push,
+                          uint32_t mips) {
     VkDescriptorImageInfo image_info = {.sampler = e->sampler, .imageView = source,
                                         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorBufferInfo buffer_info = {.buffer = blocks, .range = VK_WHOLE_SIZE};
-    VkWriteDescriptorSet writes[2] = {
+    VkDescriptorBufferInfo table_info = {.buffer = e->tables.handle, .range = VK_WHOLE_SIZE};
+    VkWriteDescriptorSet writes[3] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = e->set, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = e->set, .dstBinding = 1, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = e->set, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &table_info},
     };
     vkUpdateDescriptorSets(ctx->device, ARRAY_COUNT(writes), writes, 0, NULL);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->handle);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 1, &e->set, 0, NULL);
     for (uint32_t level = 0; level < mips; ++level) {
         vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EncoderPush), &push[level]);
-        vkCmdDispatch(cmd, (push[level].blocks_x + 7) / 8, (push[level].blocks_y + 7) / 8, 1);
+        vkCmdDispatch(cmd, (push[level].blocks_x + 7) / 8, (push[level].blocks_y + group_h - 1) / group_h, 1);
     }
     /* The blocks, written by the shader, are read by the copy. */
     gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -410,7 +610,7 @@ static void encode(GpuContext* ctx, const uint8_t* pixels, uint32_t width, uint3
 
     double start = window_time();
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
-    record_encode(ctx, cmd, e, pipeline, source.image.view, blocks.handle, push, mips);
+    record_encode(ctx, cmd, e, pipeline, group_height(ctx, format), source.image.view, blocks.handle, push, mips);
     record_copy(cmd, blocks.handle, &out->image, mips, copies);
     if (keep) {
         VkBufferCopy region = {.size = size};
@@ -482,7 +682,7 @@ void texture_astc_check(GpuContext* ctx, const uint8_t* pixels, uint32_t width, 
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback);
     double start = window_time();
     VkCommandBuffer cmd = gpu_immediate_begin(ctx);
-    record_encode(ctx, cmd, e, pipeline, source.image.view, blocks.handle, push, 1);
+    record_encode(ctx, cmd, e, pipeline, group_height(ctx, format), source.image.view, blocks.handle, push, 1);
     VkBufferCopy region = {.size = size};
     vkCmdCopyBuffer(cmd, blocks.handle, readback.handle, 1, &region);
     gpu_memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -495,7 +695,7 @@ void texture_astc_check(GpuContext* ctx, const uint8_t* pixels, uint32_t width, 
     uint32_t side = block_side(format), unread = 0;
     double colour_error = 0, alpha_error = 0;
     const uint8_t* data = readback.mapped;
-    uint8_t texels[6 * 6 * 4];
+    uint8_t texels[8 * 8 * 4];
     for (uint32_t by = 0; by < push[0].blocks_y; ++by) {
         for (uint32_t bx = 0; bx < push[0].blocks_x; ++bx) {
             if (!astc_decode(data + ((size_t)by * push[0].blocks_x + bx) * 16, side, side, srgb, texels)) {

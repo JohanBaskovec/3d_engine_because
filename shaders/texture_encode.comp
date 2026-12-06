@@ -36,22 +36,42 @@
 // most likely in this shader (local arrays indexed in loops are a known weak
 // spot of phone shader compilers).
 
+// A workgroup is 8 x GROUP_H blocks (constant 14): 8 x 8, or fewer where
+// ASTC's larger blocks would need more shared memory than the GPU has (16
+// KiB at least, 32 on most).
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_y_id = 14) in;
 
 layout(constant_id = 0) const uint FORMAT = 0u;
 layout(constant_id = 1) const bool SRGB = false; // read the source as sRGB-encoded bytes
 // The block's footprint in texels: 4x4 but for ASTC's larger ones.
 layout(constant_id = 2) const uint BLOCK_W = 4u;
 layout(constant_id = 3) const uint BLOCK_H = 4u;
-// ASTC's block mode (see astc.h): the block's first 17 bits, and the ranges
-// its weights and endpoints are stored in. A second mode with two planes of
-// weights (alpha on its own) is tried too unless its header is 0.
-layout(constant_id = 4) const uint ASTC_HEADER = 0u;
-layout(constant_id = 5) const uint ASTC_WEIGHTS = 2u;
-layout(constant_id = 6) const uint ASTC_ENDPOINTS = 256u;
-layout(constant_id = 7) const uint ASTC_DUAL_HEADER = 0u;
-layout(constant_id = 8) const uint ASTC_DUAL_WEIGHTS = 2u;
-layout(constant_id = 9) const uint ASTC_DUAL_ENDPOINTS = 256u;
+// ASTC: up to four modes each block tries, keeping the closest (see the
+// ASTC section). Each is its header (the block's first 17 or 29 bits, as
+// astc_mode_make makes it; 0 for none) and its shape: bits 0..3 the weight
+// grid's width, 4..7 its height, 8..13 the weights' range, 14..22 the
+// endpoints', 23..24 the partitions less one, 25 two planes, 26 RGBA. A
+// grid smaller than the block also has tables (constants 16..19: where in
+// `tables`, see fit_grid).
+layout(constant_id = 4) const uint C0_HEADER = 0u;
+layout(constant_id = 5) const uint C0_SHAPE = 0u;
+layout(constant_id = 6) const uint C1_HEADER = 0u;
+layout(constant_id = 7) const uint C1_SHAPE = 0u;
+layout(constant_id = 8) const uint C2_HEADER = 0u;
+layout(constant_id = 9) const uint C2_SHAPE = 0u;
+layout(constant_id = 10) const uint C3_HEADER = 0u;
+layout(constant_id = 11) const uint C3_SHAPE = 0u;
+// Where this footprint's two-partition patterns are in `tables`.
+layout(constant_id = 12) const uint PATTERN_FIRST = 0u;
+layout(constant_id = 13) const uint PATTERN_COUNT = 0u;
+// Words of shared memory per block for ASTC's weight grid and the weights
+// its texels want (16-bit values, two a word), 1 for the other formats.
+layout(constant_id = 15) const uint SCRATCH_WORDS = 1u;
+layout(constant_id = 16) const uint C0_TABLE = 0u;
+layout(constant_id = 17) const uint C1_TABLE = 0u;
+layout(constant_id = 18) const uint C2_TABLE = 0u;
+layout(constant_id = 19) const uint C3_TABLE = 0u;
 const uint TEXELS = BLOCK_W * BLOCK_H;
 
 // Matches TextureBlockFormat (texture_compress.h).
@@ -61,10 +81,14 @@ const uint FORMAT_BC5 = 2u;
 const uint FORMAT_ETC2_RGB = 3u;
 const uint FORMAT_ETC2_RGBA = 4u;
 const uint FORMAT_EAC_RG = 5u;
-const uint FORMAT_ASTC_FIRST = 6u; // 6..9: ASTC, its footprint and mode in the constants above
+const uint FORMAT_ASTC_FIRST = 6u; // 6..10: ASTC, its footprint and modes in the constants above
 
 layout(set = 0, binding = 0) uniform sampler2D source; // the uncompressed texture, with its mips
 layout(set = 0, binding = 1, std430) writeonly buffer Blocks { uint words[]; } blocks;
+// ASTC's tables, made on the CPU from astc.c (texture_compress.c,
+// astc_tables_create): what stored codes mean and the nearest code to each
+// value, the two-partition patterns, and the grids' least-squares matrices.
+layout(set = 0, binding = 2, std430) readonly buffer Tables { uint data[]; } tables;
 
 layout(push_constant) uniform Push {
     uint level;    // the mip being encoded
@@ -82,9 +106,14 @@ layout(push_constant) uniform Push {
 // Packed, a workgroup takes a quarter of the memory it would as vec4s, so
 // more of them fit on the GPU at once to hide each other's waits (as vec4s,
 // the Adreno 618 encoded about 5 times slower than lavapipe).
-shared uint s_texels[64 * TEXELS];
+const uint GROUP = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+shared uint s_texels[GROUP * TEXELS];
 #define TEXEL_SLOT(i) s_texels[gl_LocalInvocationIndex * TEXELS + uint(i)]
 #define TEXEL(i) texel(uint(i))
+// And for ASTC the weight grid being fitted and the weights the texels want,
+// as half floats.
+shared uint s_scratch[GROUP * SCRATCH_WORDS];
+#define SCRATCH_SLOT(i) s_scratch[gl_LocalInvocationIndex * SCRATCH_WORDS + uint(i)]
 
 // Texel i as 0..255 values.
 vec4 texel(uint i) {
@@ -522,14 +551,64 @@ uvec2 encode_eac(int channel, bool r11) {
 // --- ASTC ----------------------------------------------------------------------
 
 // ASTC blocks are 128 bits whatever their footprint, laid out as astc.h
-// describes: the header (block mode, one partition, endpoint mode), the
-// endpoints from bit 17 up, the weights from bit 127 down (their bits
-// reversed). The encoder fits one line through the block's colours (RGB, or
-// RGBA when alpha shares the line), like BC1's but with finer steps, and
-// with alpha tries a second mode too, where alpha has a line and weights of
-// its own; the block keeps whichever comes closer.
+// describes: the header (block mode, partitions, endpoint mode), the
+// endpoints from bit 17 (or 29 with partitions) up, the weights from bit 127
+// down (their bits reversed).
+//
+// Each block tries the modes in the constants and keeps whichever comes
+// closest. A mode is a shape for the block:
+//
+// - a weight grid as large as the block, or smaller, which leaves more bits
+//   for finer weights and endpoints. The decoder interpolates each texel's
+//   weight from the grid (astc_infill), so the grid is fitted to the weights
+//   the texels want by least squares: a matrix made on the CPU for each grid
+//   size (astc_decimation_matrix) times those weights (a plain weighted
+//   average of each point's texels lost about 3 dB in a prototype);
+// - one partition or two. With two, the texels split into two groups, each
+//   with a line of its own: a block across an edge between two colours fits
+//   badly on any one line. The pattern can't be any split: it's one of 1024
+//   the specification generates from a seed (astc_partition). The block's
+//   colours are split into two clusters (a few rounds of k-means), and the
+//   pattern that disagrees with that split at the fewest texels is taken;
+// - the colour line(s), fitted as for BC1 but with finer steps; with alpha
+//   either alpha on the line or (two planes) with weights of its own.
+//
+// Measured on Sponza (README), picking per block gains 1.5 dB (median) at
+// 6x6 over one mode, mostly from smaller grids, and a few tenths at 4x4 and
+// 5x5, where two partitions gain up to 4 or 5 dB on textures with sharp
+// edges between colours.
 
-const bool ASTC_ALPHA = ((ASTC_HEADER >> 13) & 15u) == 12u; // endpoint mode 12: RGBA
+struct AstcMode {
+    uint header;
+    uint grid_w, grid_h;
+    uint weights, endpoints; // ranges
+    uint partitions;
+    bool dual;
+    uint table; // a smaller grid's tables, 0 for a full one
+};
+
+AstcMode astc_mode(uint header, uint shape, uint table) {
+    AstcMode m;
+    m.header = header;
+    m.table = table;
+    m.grid_w = shape & 15u;
+    m.grid_h = (shape >> 4) & 15u;
+    m.weights = (shape >> 8) & 63u;
+    m.endpoints = (shape >> 14) & 511u;
+    m.partitions = ((shape >> 23) & 3u) + 1u;
+    m.dual = ((shape >> 25) & 1u) != 0u;
+    return m;
+}
+
+AstcMode candidate(uint c) {
+    return c == 0u ? astc_mode(C0_HEADER, C0_SHAPE, C0_TABLE)
+         : c == 1u ? astc_mode(C1_HEADER, C1_SHAPE, C1_TABLE)
+         : c == 2u ? astc_mode(C2_HEADER, C2_SHAPE, C2_TABLE)
+                   : astc_mode(C3_HEADER, C3_SHAPE, C3_TABLE);
+}
+
+const bool ASTC_ALPHA = ((C0_SHAPE >> 26) & 1u) != 0u; // endpoint mode 12: RGBA
+const bool ASTC_PARTITIONED = (((C0_SHAPE | C1_SHAPE | C2_SHAPE | C3_SHAPE) >> 23) & 3u) != 0u;
 
 // A range of values is stored as plain bits plus, for 3 * 2^n or 5 * 2^n
 // values, a trit or a quint (see astc.h).
@@ -539,101 +618,37 @@ uint range_bits(uint range) {
     return uint(findMSB(range_trit(range) ? range / 3u : range_quint(range) ? range / 5u : range));
 }
 
-// `code`'s `bits` bits repeated down to fill `width` bits.
-uint replicate(uint code, uint bits, uint width) {
-    uint v = code << (width - bits), r = v;
-    for (uint s = bits; s < width; s += bits) r |= v >> s;
-    return r & ((1u << width) - 1u);
+uint table(uint i) {
+    return tables.data[i];
 }
 
-// What a stored endpoint channel means, 0..255 (as astc_endpoint_value in
-// astc.c, where the constants are explained).
-uint endpoint_value(uint code, uint range) {
-    uint b = range_bits(range);
-    if (!range_trit(range) && !range_quint(range)) return replicate(code, b, 8u);
-    uint d = code >> b, m = code & ((1u << b) - 1u);
-    uint a = (m & 1u) != 0u ? 0x1FFu : 0u;
-    uint b1 = (m >> 1) & 1u, c1 = (m >> 2) & 1u, d1 = (m >> 3) & 1u, e1 = (m >> 4) & 1u, f1 = (m >> 5) & 1u;
-    uint c, pattern;
-    if (range_trit(range)) {
-        c = b == 1u ? 204u : b == 2u ? 93u : b == 3u ? 44u : b == 4u ? 22u : b == 5u ? 11u : 5u;
-        pattern = b == 1u ? 0u
-                : b == 2u ? (b1 << 8) | (b1 << 4) | (b1 << 2) | (b1 << 1)
-                : b == 3u ? (c1 << 8) | (b1 << 7) | (c1 << 3) | (b1 << 2) | (c1 << 1) | b1
-                : b == 4u ? (d1 << 8) | (c1 << 7) | (b1 << 6) | (d1 << 2) | (c1 << 1) | b1
-                : b == 5u ? (e1 << 8) | (d1 << 7) | (c1 << 6) | (b1 << 5) | (e1 << 1) | d1
-                          : (f1 << 8) | (e1 << 7) | (d1 << 6) | (c1 << 5) | (b1 << 4) | f1;
-    } else {
-        c = b == 1u ? 113u : b == 2u ? 54u : b == 3u ? 26u : b == 4u ? 13u : 6u;
-        pattern = b == 1u ? 0u
-                : b == 2u ? (b1 << 8) | (b1 << 3) | (b1 << 2)
-                : b == 3u ? (c1 << 8) | (b1 << 7) | (c1 << 2) | (b1 << 1) | c1
-                : b == 4u ? (d1 << 8) | (c1 << 7) | (b1 << 6) | (d1 << 1) | c1
-                          : (e1 << 8) | (d1 << 7) | (c1 << 6) | (b1 << 5) | e1;
-    }
-    uint t = (d * c + pattern) ^ a;
-    return (a & 0x80u) | (t >> 2);
-}
-
-// What a stored weight means, 0..64 (astc_weight_value).
-uint weight_value(uint code, uint range) {
-    uint b = range_bits(range), v;
-    if (!range_trit(range) && !range_quint(range)) {
-        v = replicate(code, b, 6u);
-    } else if (b == 0u) {
-        return code * (range_trit(range) ? 32u : 16u);
-    } else {
-        uint d = code >> b, m = code & ((1u << b) - 1u);
-        uint a = (m & 1u) != 0u ? 0x7Fu : 0u, b1 = (m >> 1) & 1u, c1 = (m >> 2) & 1u, c, pattern;
-        if (range_trit(range)) {
-            c = b == 1u ? 50u : b == 2u ? 23u : 11u;
-            pattern = b == 1u ? 0u : b == 2u ? (b1 << 6) | (b1 << 2) | b1 : (c1 << 6) | (b1 << 5) | (c1 << 1) | b1;
-        } else {
-            c = b == 1u ? 28u : 13u;
-            pattern = b == 1u ? 0u : (b1 << 6) | (b1 << 1);
-        }
-        uint t = (d * c + pattern) ^ a;
-        v = (a & 0x20u) | (t >> 2);
-    }
-    return v > 32u ? v + 1u : v;
-}
-
-// The stored code whose meaning is nearest `value` (0..255). Ranges of
-// plain bits are nearly even, so the nearest is next to the even guess; the
-// others don't run in order, so all their codes are tried.
+// What stored codes mean and the code nearest each value, read from the
+// tables (astc_endpoint_value, astc_endpoint_code... in astc.c, which the
+// unit tests check against the specification). The first 257 entries say
+// where each endpoint range's are (256 codes by value, then the values by
+// code), the next 33 each weight range's (65, then the values).
 uint endpoint_code(float value, uint range) {
+    // The tables go by whole values: take the nearer of the codes for the
+    // two whole values either side.
     value = clamp(value, 0.0, 255.0);
-    if (range == 256u) return uint(round(value));
-    uint first = 0u, last = range - 1u;
-    if (!range_trit(range) && !range_quint(range)) {
-        uint guess = uint(round(value * float(range - 1u) / 255.0));
-        first = max(guess, 1u) - 1u;
-        last = min(guess + 1u, range - 1u);
-    }
-    uint best = first;
-    float best_error = 1e30;
-    for (uint code = first; code <= last; ++code) {
-        float e = abs(float(endpoint_value(code, range)) - value);
-        if (e < best_error) {
-            best_error = e;
-            best = code;
-        }
-    }
-    return best;
+    uint base = table(range), low = table(base + uint(floor(value))), high = table(base + uint(ceil(value)));
+    float low_error = abs(float(table(base + 256u + low)) - value);
+    return low_error <= abs(float(table(base + 256u + high)) - value) ? low : high;
 }
 
-// The stored code whose meaning is nearest `weight` (0..64).
+uint endpoint_value(uint code, uint range) {
+    return table(table(range) + 256u + code);
+}
+
 uint weight_code(float weight, uint range) {
-    uint best = 0u;
-    float best_error = 1e30;
-    for (uint code = 0u; code < range; ++code) {
-        float e = abs(float(weight_value(code, range)) - weight);
-        if (e < best_error) {
-            best_error = e;
-            best = code;
-        }
-    }
-    return best;
+    weight = clamp(weight, 0.0, 64.0);
+    uint base = table(257u + range), low = table(base + uint(floor(weight))), high = table(base + uint(ceil(weight)));
+    float low_error = abs(float(table(base + 65u + low)) - weight);
+    return low_error <= abs(float(table(base + 65u + high)) - weight) ? low : high;
+}
+
+uint weight_value(uint code, uint range) {
+    return table(table(257u + range) + 65u + code);
 }
 
 // One channel (0..3) of a uvec4, without indexing it by a variable.
@@ -657,9 +672,56 @@ vec4 line_mask(bool dual) {
     return vec4(1.0, 1.0, 1.0, ASTC_ALPHA && !dual ? 1.0 : 0.0);
 }
 
-// Texel i's weight on the line from q0 to q1, as a stored code: where the
-// texel projects onto the line. `plane` 1 is alpha's own (two planes).
-uint texel_weight(uint i, uint plane, vec4 q0, vec4 q1, bool dual, uint range) {
+// Which partition texel i is in: its bit in `mask` (0 with one partition).
+uint partition_of(uint i, uvec2 mask) {
+    return (i < 32u ? mask.x >> i : mask.y >> (i - 32u)) & 1u;
+}
+
+// Both partitions' endpoints as stored codes (the second's unused with one).
+struct Ends {
+    uvec4 lo0, hi0, lo1, hi1;
+};
+
+// And what they mean, 0..255.
+struct Line {
+    vec4 lo0, hi0, lo1, hi1;
+};
+
+Line line_values(Ends e, uint range) {
+    Line l;
+    l.lo0 = endpoint_values(e.lo0, range);
+    l.hi0 = endpoint_values(e.hi0, range);
+    l.lo1 = endpoint_values(e.lo1, range);
+    l.hi1 = endpoint_values(e.hi1, range);
+    return l;
+}
+
+// Endpoints e0, e1 of one partition stored: quantized, and put in the order
+// the decoder expects (the second at least as bright, or it would read them
+// as "blue contracted", see astc.c).
+void store_pair(vec4 e0, vec4 e1, uint range, out uvec4 lo, out uvec4 hi) {
+    lo = endpoint_codes(e0, range);
+    hi = endpoint_codes(e1, range);
+    if (!ASTC_ALPHA) lo.w = hi.w = 0u;
+    vec3 q0 = endpoint_values(lo, range).rgb, q1 = endpoint_values(hi, range).rgb;
+    if (q0.r + q0.g + q0.b > q1.r + q1.g + q1.b) {
+        uvec4 t = lo;
+        lo = hi;
+        hi = t;
+    }
+}
+
+Ends store_ends(vec4 a0, vec4 a1, vec4 b0, vec4 b1, uint range) {
+    Ends e;
+    store_pair(a0, a1, range, e.lo0, e.hi0);
+    store_pair(b0, b1, range, e.lo1, e.hi1);
+    return e;
+}
+
+// The weight (0..64, not yet stored) that puts texel i nearest its colour
+// on the line from q0 to q1: where it projects onto it. `plane` 1 is
+// alpha's own (two planes).
+float ideal_weight(uint i, uint plane, vec4 q0, vec4 q1, bool dual) {
     float w = 0.0;
     if (plane == 0u) {
         vec4 mask = line_mask(dual), d = (q1 - q0) * mask;
@@ -668,117 +730,249 @@ uint texel_weight(uint i, uint plane, vec4 q0, vec4 q1, bool dual, uint range) {
     } else if (q1.a != q0.a) {
         w = (TEXEL(i).a - q0.a) / (q1.a - q0.a);
     }
-    return weight_code(clamp(w, 0.0, 1.0) * 64.0, range);
+    return clamp(w, 0.0, 1.0) * 64.0;
 }
 
-// The block's error with these endpoints (as stored codes), every texel at
-// its nearest weight; the decoder interpolates as (q0 (64 - w) + q1 w) / 64.
-float astc_error(uvec4 lo, uvec4 hi, bool dual, uint weights, uint endpoints) {
-    vec4 q0 = endpoint_values(lo, endpoints), q1 = endpoint_values(hi, endpoints);
+float texel_ideal(uint i, uint plane, Line l, uvec2 mask, bool dual) {
+    return partition_of(i, mask) == 0u ? ideal_weight(i, plane, l.lo0, l.hi0, dual)
+                                       : ideal_weight(i, plane, l.lo1, l.hi1, dual);
+}
+
+// Scratch memory in shared memory, a 16-bit float per value: the weight
+// grid first (weights 0..64; with two planes point q's are at 2q and
+// 2q + 1), then from IDEAL the weights the texels want.
+const uint IDEAL = SCRATCH_WORDS;
+
+float scratch_get(uint k) {
+    vec2 v = unpackHalf2x16(SCRATCH_SLOT(k >> 1));
+    return (k & 1u) != 0u ? v.y : v.x;
+}
+
+void scratch_set(uint k, float value) {
+    vec2 v = unpackHalf2x16(SCRATCH_SLOT(k >> 1));
+    if ((k & 1u) != 0u) v.y = value;
+    else v.x = value;
+    SCRATCH_SLOT(k >> 1) = packHalf2x16(v);
+}
+
+// Texel i's weight taken from the grid, times 16. With a full grid it's
+// the texel's own point; a smaller one's tables hold, per texel, its first
+// grid point and how far it is toward the next column and row (sixteenths,
+// astc_infill), and the four nearest points mix bilinearly in sixteenths
+// that add up to 16. The decoder reads (sum + 8) >> 4 from stored weights.
+float infill_sum(uint i, uint plane, AstcMode m) {
+    uint planes = m.dual ? 2u : 1u;
+    if (m.table == 0u) return 16.0 * scratch_get(i * planes + plane);
+    uint e = table(m.table + m.grid_w * m.grid_h * TEXELS + i);
+    uint q = e & 0xFFu, fx = (e >> 8) & 15u, fy = (e >> 12) & 15u;
+    uint w11 = (fx * fy + 8u) >> 4, w01 = fx - w11, w10 = fy - w11, w00 = 16u - fx - fy + w11;
+    // Points with no share can lie past the grid's edge: not read.
+    float sum = float(w00) * scratch_get(q * planes + plane);
+    if (w01 != 0u) sum += float(w01) * scratch_get((q + 1u) * planes + plane);
+    if (w10 != 0u) sum += float(w10) * scratch_get((q + m.grid_w) * planes + plane);
+    if (w11 != 0u) sum += float(w11) * scratch_get((q + m.grid_w + 1u) * planes + plane);
+    return sum;
+}
+
+// Texel i's weight from stored grid values, as the decoder reads it, 0..1.
+float decoded_weight(uint i, uint plane, AstcMode m) {
+    return floor((infill_sum(i, plane, m) + 8.0) / 16.0) / 64.0;
+}
+
+// The nearest weight a range can store, as what it means (0..64).
+float stored_weight(float weight, uint range) {
+    return float(weight_value(weight_code(weight, range), range));
+}
+
+// Fits the weight grid to the weights the texels want on lines `l`, and
+// stores it: each value is a stored weight's meaning (0..64). A full grid
+// takes each texel's own; a smaller one the least-squares fit, a matrix
+// (points x texels, from astc_decimation_matrix) times the texels' weights.
+void fit_grid(AstcMode m, uvec2 mask, Line l) {
+    uint planes = m.dual ? 2u : 1u, points = m.grid_w * m.grid_h;
+    for (uint plane = 0u; plane < planes; ++plane) {
+        if (m.table == 0u) {
+            for (uint i = 0u; i < TEXELS; ++i) {
+                scratch_set(i * planes + plane, stored_weight(texel_ideal(i, plane, l, mask, m.dual), m.weights));
+            }
+            continue;
+        }
+        for (uint i = 0u; i < TEXELS; ++i) scratch_set(IDEAL + i, texel_ideal(i, plane, l, mask, m.dual));
+        for (uint q = 0u; q < points; ++q) {
+            uint row = m.table + q * TEXELS;
+            float g = 0.0;
+            for (uint i = 0u; i < TEXELS; ++i) g += uintBitsToFloat(table(row + i)) * scratch_get(IDEAL + i);
+            scratch_set(q * planes + plane, stored_weight(g, m.weights));
+        }
+    }
+}
+
+// The block's error with lines `l` and the stored grid; the decoder
+// interpolates as (q0 (64 - w) + q1 w) / 64.
+float block_error(AstcMode m, uvec2 mask, Line l) {
     vec4 counted = vec4(1.0, 1.0, 1.0, ASTC_ALPHA ? 1.0 : 0.0);
     float error = 0.0;
     for (uint i = 0u; i < TEXELS; ++i) {
-        float w0 = float(weight_value(texel_weight(i, 0u, q0, q1, dual, weights), weights)) / 64.0;
-        vec4 c = mix(q0, q1, w0);
-        if (dual) c.a = mix(q0.a, q1.a, float(weight_value(texel_weight(i, 1u, q0, q1, dual, weights), weights)) / 64.0);
+        bool second = partition_of(i, mask) != 0u;
+        vec4 q0 = second ? l.lo1 : l.lo0, q1 = second ? l.hi1 : l.hi0;
+        vec4 c = mix(q0, q1, decoded_weight(i, 0u, m));
+        if (m.dual) c.a = mix(q0.a, q1.a, decoded_weight(i, 1u, m));
         vec4 d = (TEXEL(i) - c) * counted;
         error += dot(d, d);
     }
     return error;
 }
 
-// Endpoints e0, e1 stored: quantized, and put in the order the decoder
-// expects (the second at least as bright, or it would read them as "blue
-// contracted", see astc.c). Returns the error.
-float astc_fit(vec4 e0, vec4 e1, bool dual, uint weights, uint endpoints, out uvec4 lo, out uvec4 hi) {
-    lo = endpoint_codes(e0, endpoints);
-    hi = endpoint_codes(e1, endpoints);
-    if (!ASTC_ALPHA) lo.w = hi.w = 0u;
-    vec3 q0 = endpoint_values(lo, endpoints).rgb, q1 = endpoint_values(hi, endpoints).rgb;
-    if (q0.r + q0.g + q0.b > q1.r + q1.g + q1.b) {
-        uvec4 t = lo;
-        lo = hi;
-        hi = t;
-    }
-    return astc_error(lo, hi, dual, weights, endpoints);
-}
-
-// The best endpoints for one mode (one plane, or two with alpha on its own).
-float astc_search(bool dual, out uvec4 lo, out uvec4 hi) {
-    uint weights = dual ? ASTC_DUAL_WEIGHTS : ASTC_WEIGHTS;
-    uint endpoints = dual ? ASTC_DUAL_ENDPOINTS : ASTC_ENDPOINTS;
-    vec4 mask = line_mask(dual);
+// A line through partition p's colours (alpha apart with `dual`): their
+// main axis, by power iteration (as for BC1), from end to end.
+void line_fit(uint p, uvec2 mask, bool dual, out vec4 e0, out vec4 e1) {
+    vec4 lmask = line_mask(dual);
     vec4 mean = vec4(0.0), low = vec4(255.0), high = vec4(0.0);
+    float n = 0.0;
     for (uint i = 0u; i < TEXELS; ++i) {
+        if (partition_of(i, mask) != p) continue;
         mean += TEXEL(i);
         low = min(low, TEXEL(i));
         high = max(high, TEXEL(i));
+        n += 1.0;
     }
-    mean /= float(TEXELS);
-    // The line: the colours' main axis, by power iteration (as for BC1).
+    if (n == 0.0) {
+        e0 = e1 = vec4(0.0);
+        return;
+    }
+    mean /= n;
     mat4 cov = mat4(0.0);
     for (uint i = 0u; i < TEXELS; ++i) {
-        vec4 d = (TEXEL(i) - mean) * mask;
+        if (partition_of(i, mask) != p) continue;
+        vec4 d = (TEXEL(i) - mean) * lmask;
         cov += outerProduct(d, d);
     }
-    vec4 axis = (high - low) * mask;
+    vec4 axis = (high - low) * lmask;
     for (int k = 0; k < 8 && dot(axis, axis) > 1e-6; ++k) {
         axis = cov * axis;
         axis /= max(max(max(abs(axis.x), abs(axis.y)), max(abs(axis.z), abs(axis.w))), 1e-12);
     }
-    if (dot(axis, axis) < 1e-6) axis = mask;
+    if (dot(axis, axis) < 1e-6) axis = lmask;
     axis = normalize(axis);
     float t_min = 1e30, t_max = -1e30;
     for (uint i = 0u; i < TEXELS; ++i) {
-        float t = dot((TEXEL(i) - mean) * mask, axis);
+        if (partition_of(i, mask) != p) continue;
+        float t = dot((TEXEL(i) - mean) * lmask, axis);
         t_min = min(t_min, t);
         t_max = max(t_max, t);
     }
-    vec4 e0 = mean + axis * t_min, e1 = mean + axis * t_max;
+    e0 = mean + axis * t_min;
+    e1 = mean + axis * t_max;
     if (dual) {
         e0.a = low.a; // alpha's own line: its lowest to its highest
         e1.a = high.a;
     }
-    float error = astc_fit(e0, e1, dual, weights, endpoints, lo, hi);
+}
 
-    // Refine once by least squares, as for BC1: given each texel's weight
-    // w, its colour is (1 - w) e0 + w e1, and the endpoints that fit best
-    // solve a 2x2 system (alpha's own with its own weights).
-    vec4 q0 = endpoint_values(lo, endpoints), q1 = endpoint_values(hi, endpoints);
+// Least squares, as for BC1: given each texel's weight w (from the stored
+// grid), its colour is (1 - w) e0 + w e1, and the endpoints that fit
+// partition p best solve a 2x2 system (alpha's own with its own weights).
+// Keeps q0, q1 where the system has no answer.
+void refit_pair(uint p, uvec2 mask, AstcMode m, vec4 q0, vec4 q1, out vec4 r0, out vec4 r1) {
     vec3 sums = vec3(0.0), alpha_sums = vec3(0.0); // (a a, a b, b b), a = 1 - w, b = w
     vec4 xa = vec4(0.0), xb = vec4(0.0);
     float alpha_xa = 0.0, alpha_xb = 0.0;
     for (uint i = 0u; i < TEXELS; ++i) {
-        float b = float(weight_value(texel_weight(i, 0u, q0, q1, dual, weights), weights)) / 64.0, a = 1.0 - b;
+        if (partition_of(i, mask) != p) continue;
+        float b = decoded_weight(i, 0u, m), a = 1.0 - b;
         sums += vec3(a * a, a * b, b * b);
         xa += a * TEXEL(i);
         xb += b * TEXEL(i);
-        if (dual) {
-            b = float(weight_value(texel_weight(i, 1u, q0, q1, dual, weights), weights)) / 64.0;
+        if (m.dual) {
+            b = decoded_weight(i, 1u, m);
             a = 1.0 - b;
             alpha_sums += vec3(a * a, a * b, b * b);
             alpha_xa += a * TEXEL(i).a;
             alpha_xb += b * TEXEL(i).a;
         }
     }
+    r0 = q0;
+    r1 = q1;
     float det = sums.x * sums.z - sums.y * sums.y;
     if (abs(det) > 1e-6) {
-        vec4 r0 = (xa * sums.z - xb * sums.y) / det;
-        vec4 r1 = (xb * sums.x - xa * sums.y) / det;
-        if (dual) {
+        r0 = (xa * sums.z - xb * sums.y) / det;
+        r1 = (xb * sums.x - xa * sums.y) / det;
+        if (m.dual) {
             float alpha_det = alpha_sums.x * alpha_sums.z - alpha_sums.y * alpha_sums.y;
             r0.a = abs(alpha_det) > 1e-6 ? (alpha_xa * alpha_sums.z - alpha_xb * alpha_sums.y) / alpha_det : q0.a;
             r1.a = abs(alpha_det) > 1e-6 ? (alpha_xb * alpha_sums.x - alpha_xa * alpha_sums.y) / alpha_det : q1.a;
         }
-        uvec4 lo2, hi2;
-        float refined = astc_fit(r0, r1, dual, weights, endpoints, lo2, hi2);
-        if (refined < error) {
-            error = refined;
-            lo = lo2;
-            hi = hi2;
-        }
+    }
+}
+
+// The best endpoints this block finds for mode m: lines through each
+// partition, the grid fitted to them, then once more with the endpoints
+// refitted to that grid's weights. Returns the error.
+float try_mode(AstcMode m, uvec2 mask, out Ends ends) {
+    vec4 a0, a1, b0 = vec4(0.0), b1 = vec4(0.0);
+    line_fit(0u, mask, m.dual, a0, a1);
+    if (m.partitions > 1u) line_fit(1u, mask, m.dual, b0, b1);
+    ends = store_ends(a0, a1, b0, b1, m.endpoints);
+    Line l = line_values(ends, m.endpoints);
+    fit_grid(m, mask, l);
+    float error = block_error(m, mask, l);
+
+    refit_pair(0u, mask, m, l.lo0, l.hi0, a0, a1);
+    if (m.partitions > 1u) refit_pair(1u, mask, m, l.lo1, l.hi1, b0, b1);
+    Ends refined = store_ends(a0, a1, b0, b1, m.endpoints);
+    l = line_values(refined, m.endpoints);
+    fit_grid(m, mask, l);
+    float refined_error = block_error(m, mask, l);
+    if (refined_error < error) {
+        error = refined_error;
+        ends = refined;
     }
     return error;
+}
+
+// The two-partition pattern for this block: its colours split into two
+// clusters (k-means, from the ends of the block's line), and the pattern
+// that disagrees with that split at the fewest texels (either way round).
+// Returns its mask; `seed` is what the block stores.
+uvec2 choose_pattern(out uint seed) {
+    vec4 c0, c1, lmask = line_mask(false);
+    line_fit(0u, uvec2(0u), false, c0, c1);
+    uvec2 labels = uvec2(0u);
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        labels = uvec2(0u);
+        vec4 sum0 = vec4(0.0), sum1 = vec4(0.0);
+        float n0 = 0.0, n1 = 0.0;
+        for (uint i = 0u; i < TEXELS; ++i) {
+            vec4 t = TEXEL(i) * lmask, d0 = t - c0 * lmask, d1 = t - c1 * lmask;
+            if (dot(d1, d1) < dot(d0, d0)) {
+                if (i < 32u) labels.x |= 1u << i;
+                else labels.y |= 1u << (i - 32u);
+                sum1 += TEXEL(i);
+                n1 += 1.0;
+            } else {
+                sum0 += TEXEL(i);
+                n0 += 1.0;
+            }
+        }
+        if (n0 > 0.0) c0 = sum0 / n0;
+        if (n1 > 0.0) c1 = sum1 / n1;
+    }
+    uint best = 0xFFFFFFFFu;
+    uvec2 best_mask = uvec2(0u);
+    seed = 0u;
+    for (uint k = 0u; k < PATTERN_COUNT; ++k) {
+        uint at = PATTERN_FIRST + 4u * k;
+        uvec2 pattern = uvec2(table(at + 1u), table(at + 2u));
+        uint wrong = uint(bitCount(labels.x ^ pattern.x) + bitCount(labels.y ^ pattern.y));
+        wrong = min(wrong, TEXELS - wrong);
+        if (wrong < best) {
+            best = wrong;
+            seed = at;
+            best_mask = pattern;
+        }
+    }
+    seed = table(seed); // the entry's first word
+    return best_mask;
 }
 
 // ORs `bits` into word `word` (0..3) of the block, without indexing it by a variable.
@@ -877,56 +1071,67 @@ uint group_size(uint range) {
     return range_trit(range) ? 5u : range_quint(range) ? 3u : 1u;
 }
 
-// Endpoint value k in stored order: r0 r1 g0 g1 b0 b1 (a0 a1).
-uint endpoint_at(uint k, uvec4 lo, uvec4 hi, uint count) {
-    return k >= count ? 0u : channel_u((k & 1u) != 0u ? hi : lo, k >> 1);
-}
-
-// Weight k in stored order: texel k, or with two planes texel k / 2's
-// colour weight then its alpha weight. Past the end: 0.
-uint weight_at(uint k, vec4 q0, vec4 q1, bool dual, uint range) {
-    uint count = dual ? 2u * TEXELS : TEXELS;
+// Endpoint value k in stored order: per partition r0 r1 g0 g1 b0 b1 (a0 a1).
+uint endpoint_at(uint k, Ends e, uint count) {
     if (k >= count) return 0u;
-    return dual ? texel_weight(k >> 1, k & 1u, q0, q1, dual, range) : texel_weight(k, 0u, q0, q1, dual, range);
+    uint per = ASTC_ALPHA ? 8u : 6u, j = k % per;
+    bool second = k >= per;
+    uvec4 v = (j & 1u) != 0u ? (second ? e.hi1 : e.hi0) : (second ? e.lo1 : e.lo0);
+    return channel_u(v, j >> 1);
 }
 
-uvec4 astc_pack(bool dual, uvec4 lo, uvec4 hi) {
-    uint weights = dual ? ASTC_DUAL_WEIGHTS : ASTC_WEIGHTS;
-    uint endpoints = dual ? ASTC_DUAL_ENDPOINTS : ASTC_ENDPOINTS;
-    uvec4 block = uvec4(dual ? ASTC_DUAL_HEADER : ASTC_HEADER, 0u, 0u, 0u);
-    uint count = ASTC_ALPHA ? 8u : 6u, size = group_size(endpoints), pos = 17u;
+// Weight k in stored order (as the grid holds them), as its code; past the
+// end, 0.
+uint weight_at(uint k, uint count, uint range) {
+    return k >= count ? 0u : weight_code(scratch_get(k), range);
+}
+
+// The block, with mode m's weights in the grid.
+uvec4 astc_pack(AstcMode m, uint seed, Ends e) {
+    bool partitioned = m.partitions > 1u;
+    uvec4 block = uvec4(m.header | (partitioned ? seed << 13 : 0u), 0u, 0u, 0u);
+    uint count = (ASTC_ALPHA ? 8u : 6u) * m.partitions, size = group_size(m.endpoints);
+    uint pos = partitioned ? 29u : 17u;
     for (uint k = 0u; k < count; k += size) {
-        pos = put_group(block, pos, false, endpoints, min(size, count - k), endpoint_at(k, lo, hi, count),
-                        endpoint_at(k + 1u, lo, hi, count), endpoint_at(k + 2u, lo, hi, count),
-                        endpoint_at(k + 3u, lo, hi, count), endpoint_at(k + 4u, lo, hi, count));
+        pos = put_group(block, pos, false, m.endpoints, min(size, count - k), endpoint_at(k, e, count),
+                        endpoint_at(k + 1u, e, count), endpoint_at(k + 2u, e, count), endpoint_at(k + 3u, e, count),
+                        endpoint_at(k + 4u, e, count));
     }
-    vec4 q0 = endpoint_values(lo, endpoints), q1 = endpoint_values(hi, endpoints);
-    count = dual ? 2u * TEXELS : TEXELS;
-    size = group_size(weights);
+    count = m.grid_w * m.grid_h * (m.dual ? 2u : 1u);
+    size = group_size(m.weights);
     pos = 0u;
     for (uint k = 0u; k < count; k += size) {
-        pos = put_group(block, pos, true, weights, min(size, count - k), weight_at(k, q0, q1, dual, weights),
-                        weight_at(k + 1u, q0, q1, dual, weights), weight_at(k + 2u, q0, q1, dual, weights),
-                        weight_at(k + 3u, q0, q1, dual, weights), weight_at(k + 4u, q0, q1, dual, weights));
+        pos = put_group(block, pos, true, m.weights, min(size, count - k), weight_at(k, count, m.weights),
+                        weight_at(k + 1u, count, m.weights), weight_at(k + 2u, count, m.weights),
+                        weight_at(k + 3u, count, m.weights), weight_at(k + 4u, count, m.weights));
     }
     // Two planes: which channel the second is for (3, alpha), just below the weights.
-    if (dual) put_bits128(block, 128u - pos - 2u, 3u, 2u, false);
+    if (m.dual) put_bits128(block, 128u - pos - 2u, 3u, 2u, false);
     return block;
 }
 
 uvec4 encode_astc() {
-    uvec4 lo, hi;
-    float error = astc_search(false, lo, hi);
-    bool dual = false;
-    if (ASTC_DUAL_HEADER != 0u) {
-        uvec4 lo2, hi2;
-        if (astc_search(true, lo2, hi2) < error) {
-            dual = true;
-            lo = lo2;
-            hi = hi2;
+    uint seed = 0u;
+    uvec2 pattern = uvec2(0u);
+    if (ASTC_PARTITIONED) pattern = choose_pattern(seed);
+    float best = 1e30;
+    uint chosen = 0u;
+    Ends best_ends;
+    for (uint c = 0u; c < 4u; ++c) {
+        AstcMode m = candidate(c);
+        if (m.header == 0u) continue;
+        Ends ends;
+        float error = try_mode(m, m.partitions > 1u ? pattern : uvec2(0u), ends);
+        if (c == 0u || error < best) {
+            best = error;
+            chosen = c;
+            best_ends = ends;
         }
     }
-    return astc_pack(dual, lo, hi);
+    // The scratch holds the last mode's grid: fit the chosen one's again.
+    AstcMode m = candidate(chosen);
+    fit_grid(m, m.partitions > 1u ? pattern : uvec2(0u), line_values(best_ends, m.endpoints));
+    return astc_pack(m, seed, best_ends);
 }
 
 void main() {

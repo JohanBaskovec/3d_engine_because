@@ -33,8 +33,8 @@
  *   normal map                BC5    EAC RG11                  EAC RG11
  *
  * ASTC keeps EAC RG11 for normal maps: two channels with their own
- * endpoints and fine steps, which one line through RG (all ASTC's single
- * partition gives) can't match at the same size. A GPU with ASTC but no
+ * endpoints and fine steps, which one line through RG can't match at the
+ * same size (ASTC's partitions split texels, not channels). A GPU with ASTC but no
  * ETC2 keeps its normal maps RGBA8.
  *
  * Normal maps keep only x and y: the third channel reads 0, and the shader
@@ -62,6 +62,7 @@ typedef enum TextureBlockFormat {
     TEXTURE_BLOCK_ASTC_RGBA_4X4,
     TEXTURE_BLOCK_ASTC_RGB_5X5,
     TEXTURE_BLOCK_ASTC_RGB_6X6,
+    TEXTURE_BLOCK_ASTC_RGB_8X8,
     TEXTURE_BLOCK_FORMAT_COUNT,
 } TextureBlockFormat;
 

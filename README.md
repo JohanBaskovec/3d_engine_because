@@ -79,7 +79,8 @@ Current state:
 - Shader variants compiled on a worker thread: a variant's first use doesn't stall a frame,
   its draws use the full shader (the same picture) until it's ready
 - Block-compressed textures, encoded on the GPU as a model loads: BC1/BC3/BC5 on desktop GPUs,
-  ASTC on phones that have it (5x5 blocks by default; EAC for normal maps), ETC2/EAC on the
+  ASTC on phones that have it (5x5 blocks by default, each block trying a few modes: two
+  partitions, weight grids smaller than the block; EAC for normal maps), ETC2/EAC on the
   others, a quarter to an eighth of the memory (Sponza: 63 MiB instead of 363); a CPU ASTC
   decoder checks the encoder on GPUs that can't sample it (`--astc-check`)
 - A texture cache on disk, so a model's textures are only compressed the first time it loads,
@@ -234,7 +235,7 @@ ctest --test-dir build
 | `--no-probes`     | No light probes: diffuse light from the environment map only, as if every surface stood in the open (I toggles them) |
 | `--no-texture-compression` | Keep a model's textures RGBA8 instead of block-compressing them as they load |
 | `--no-texture-cache` | Compress a model's textures on every load instead of keeping them on disk for the next |
-| `--astc-block N`  | ASTC's block for opaque textures: 4 (4×4, 8 bits a texel), 5 (5×5, 5.1, the default) or 6 (6×6, 3.6); textures with alpha always take 4×4 |
+| `--astc-block N`  | ASTC's block for opaque textures: 4 (4×4, 8 bits a texel), 5 (5×5, 5.1, the default), 6 (6×6, 3.6) or 8 (8×8, 2); textures with alpha always take 4×4 |
 | `--no-astc`       | ETC2 instead of ASTC on a GPU that has both, to compare them |
 | `--astc-check`    | Also encode every texture to ASTC, decode the blocks on the CPU and log how close they come (PSNR): tests the ASTC encoder on any GPU, such as lavapipe |
 | `--fog-anisotropy G` | How much the fog scatters light forwards, −1 to 1 (default 0.6: it glows around the sun when you look towards it) |
@@ -490,7 +491,7 @@ src/render/
   render_pass       Render passes and framebuffers
   texture           Texture upload, GPU mipmap generation, procedural textures
   texture_compress  Block compression of material textures as they load (BC, ASTC or ETC2, in compute)
-  astc              ASTC's block modes, and a CPU decoder for the blocks the encoder writes
+  astc              ASTC's block modes, partition patterns and weight grids, and a CPU decoder
   texture_cache     Compressed textures kept on disk, so a model is compressed only once
   image_decoder     A model's images (PNG, JPEG) decoded on worker threads while textures are made
   environment       HDR panorama loading, compute-shader baking of the lighting maps
@@ -834,32 +835,71 @@ works out from what's left. The packing of trits and quints isn't a base-3 numbe
 pattern a decoder unpacks with a few bit tests; the encoder needs its inverse, worked out case
 by case (`astc_trits_pack` and `pack_trits`), which the unit tests check over all 243 and 125
 combinations. What a stored value means isn't evenly spaced either: the specification gives a
-small formula per range (the value's low bit mirrors it into the top half), which the engine
-computes rather than keeping tables.
+small formula per range (the value's low bit mirrors it into the top half). `astc.c` has the
+formulas, and makes tables from them for the shader: what each code means and the nearest code
+to each value, so the shader neither repeats the formulas nor searches.
 
-The encoder uses a corner of all this: one partition, a weight per texel, endpoint mode 8 (RGB)
-or 12 (RGBA), and like BC1's it fits one line through the block's colours (the main axis),
-then refits its ends once by least squares. The ranges were picked by measuring a prototype on
-Sponza's textures, every pairing of weight and endpoint range that fills the block:
+The encoder uses part of all this: endpoint mode 8 (RGB) or 12 (RGBA), the same in every
+partition, and one or two partitions. Like BC1's it fits one line through each partition's
+colours (the main axis), then refits its ends once by least squares. But each block tries a
+few **modes** and keeps whichever decodes closest to the source (`k_astc_candidates` in
+`texture_compress.c`):
 
-| Format              | Weights     | Endpoints | Sponza, median PSNR |
-|---------------------|-------------|-----------|---------------------|
-| RGB, 4×4 (8 bits)   | 12 steps    | 256       | 45.0 dB             |
-| RGB, 5×5 (5.1 bits) | 8           | 64        | 42.2 dB             |
-| RGB, 6×6 (3.6 bits) | 4           | 80        | 37.8 dB             |
-| RGBA, 4×4 (8 bits)  | 10, or 4 + 4 for alpha's own plane | 128, or 48 | 41.3–45.6 dB (three textures) |
+| Format              | Modes each block tries (weight grid, steps, endpoint range)        |
+|---------------------|---------------------------------------------------------------------|
+| RGB, 4×4 (8 bits)   | 4×4 in 12, 256 · two partitions: 4×4 in 5, 32 · 4×4 in 6, 24         |
+| RGB, 5×5 (5.1 bits) | 5×5 in 8, 64 · 5×5 in 6, 192 · two partitions: 5×5 in 3, 24 · 4×4 in 5, 32 |
+| RGB, 6×6 (3.6 bits) | 6×6 in 4, 80 · 6×6 in 5, 20 · 5×5 in 8, 64 · two partitions: 5×5 in 3, 24 |
+| RGB, 8×8 (2 bits)   | 7×7 in 3, 40 · 6×6 in 5, 20 · 6×6 in 4, 80 · 8×8 in 2, 192              |
+| RGBA, 4×4 (8 bits)  | 4×4 in 10, 128 · two planes (alpha's own weights): 4×4 in 4, 48       |
 
-Textures with alpha try both one line through RGBA and two planes (alpha with weights of its
-own), per block, and keep whichever comes closer: on Sponza's leaves and chains that gains
-0.6–1.7 dB over one line alone, mostly where an edge in alpha doesn't follow the colour. The
-bit budget is tight everywhere: 6×6's 36 weights get 4 steps each, which is why it can't
-match ETC2 at a similar size with an encoder this simple, and 5×5 is the default: a little
-larger than ETC2 RGB (5.1 bits a texel instead of 4), and closer to the source. On
-DamagedHelmet's four maps it gives 38–50 dB (4×4: 40–52, 6×6: 35–47), where this engine's
-ETC2 encoder gives 35–39 on its colour and BC1 37–49 (measured the same way); on Sponza's textures the prototype put it
-0.3 dB below a BC1-like encoder on the noisiest and up to 4 dB above on smooth ones.
-Normal maps keep EAC RG11: one line through x and y (all a single partition offers) can't keep
-two independent channels as well. A GPU with ASTC but not ETC2 keeps its normal maps RGBA8.
+The 128 bits are the constraint: every weight takes bits from the endpoints and the other
+weights. Three things trade within them:
+
+- **Weight grids smaller than the block.** The decoder interpolates each texel's weight from
+  the four nearest grid points (bilinearly, in sixteenths: `astc_infill`). A 5×5 grid over a
+  6×6 block has 25 weights instead of 36, so each gets 8 steps instead of 4. A smooth block
+  loses nothing to the interpolation and gains the finer steps; a noisy one wants a weight per
+  texel. Fitting a grid means finding the weights that, once interpolated, come closest to the
+  ones the texels want: that is least squares, and since the interpolation depends only on the
+  block and grid sizes, `astc_decimation_matrix` solves it once on the CPU. It's a matrix (grid
+  points × texels) the shader multiplies the texels' weights by. A plain weighted average of
+  each point's texels, tried first in a prototype, lost about 3 dB.
+- **Two partitions.** A block across an edge between two colours fits badly on any one line.
+  With two partitions each group of texels gets a line of its own, at the cost of twice the
+  endpoints and 12 bits of header. The groups can't be any split: the block stores a 10-bit
+  seed, and the specification hashes it into one of 1024 patterns (`astc_partition`: a few
+  sawtooth ramps across the block, each texel taking the highest). The encoder splits the
+  block's colours into two clusters (three rounds of k-means, from the ends of the block's
+  line), then takes the pattern that disagrees with that split at the fewest texels: a popcount
+  over each pattern's 64-bit mask. The masks are made on the CPU, without repeats or patterns
+  that leave a partition empty (437 for 4×4 blocks).
+- **Two planes** (textures with alpha): alpha gets weights of its own instead of riding the
+  colour line, which wins where an edge in alpha doesn't follow the colour (Sponza's leaves
+  and chains: 0.6 to 1.7 dB over one line alone).
+
+The modes were picked with a Python prototype on Sponza's textures, choosing per block among
+every grid, range and partition count that fills 128 bits; the shader tries the four that
+were chosen most often. Measured with `--astc-check` on the GPU encoder (Sponza's 45 colour and
+data textures, median PSNR, against the first version, which used only the first mode):
+
+| Format              | One mode    | Best per block | Biggest gain |
+|---------------------|-------------|----------------|--------------|
+| RGB, 4×4            | 44.7 dB     | 44.8 dB        | 4.0 dB       |
+| RGB, 5×5            | 42.2 dB     | 42.4 dB        | 4.8 dB       |
+| RGB, 6×6            | 38.6 dB     | 40.8 dB        | 4.4 dB       |
+| RGB, 8×8            | (none)      | 37.2 dB        |              |
+
+No texture came out worse. On DamagedHelmet's four maps: 4×4 41.5–53.8 dB (was 40–52), 5×5
+38.9–50.7 (38–50), 6×6 37.2–48.0 (35–47), 8×8 32.6–44.0, where this engine's ETC2 encoder
+gives 35–39 on its colour and BC1 37–49. 6×6 closed more than half its gap to 5×5 (on
+Sponza, from 3.6 dB to 1.4), at 70% of the bits. Smaller grids pay most at 6×6 and 8×8,
+where a weight per texel leaves too few steps; two partitions pay most at 4×4 and 5×5 on textures with sharp edges between colours
+(the gains are a few tenths of a dB on most textures and several dB on a few). 5×5 stays the
+default: a little larger than ETC2 RGB (5.1 bits a texel instead of 4), and closer to the
+source. Normal maps keep EAC RG11: one line through x and y can't keep two independent
+channels as well, and partitions split texels, not channels. A GPU with ASTC but not ETC2
+keeps its normal maps RGBA8.
 
 **Checking it without a phone.** lavapipe, like most desktop GPUs, can't sample ASTC, so the
 engine carries a decoder for what its encoder writes (`astc_decode`, about 100 lines, written
@@ -868,9 +908,10 @@ texture's top mip to ASTC on the GPU as well, reads the blocks back, decodes the
 and logs the PSNR against the source; the cache is off meanwhile, so every texture is checked.
 A block whose bits were laid out wrong decodes to noise, which is how the encoder was checked
 here: every block of Sponza's and DamagedHelmet's textures decodes, at the PSNRs above. The
-log line also says how long the encoding took: on lavapipe 0.04–0.1 s for a 2048² texture's
-top mip, about what the BC encoder takes for all its mips. How fast it is on a phone's GPU
-is still to be measured (the loader's log says how long encoding took).
+log line also says how long the encoding took: on lavapipe about 0.3 s for a 2048² texture's
+top mip at 5×5 (0.25 at 4×4, 0.55 at 6×6, 0.7 at 8×8), four times what the first version
+took with its one mode. How fast it is on
+a phone's GPU is still to be measured (the loader's log says how long encoding took).
 
 **Normal maps** keep x and y only: two channels with their own endpoints keep much more of the
 fine detail than three sharing one line or one offset. Blue then reads 0, and `surface.glsl`
@@ -2703,10 +2744,10 @@ vertex.
 
 ## Ideas for next steps
 
-- Compressed textures: ETC2's T, H and planar modes, BC7 on desktop; ASTC with two
-  partitions (a quick k-means split, matched to the nearest of the 1024 patterns) and weight
-  grids smaller than the block, which would make 6×6 and 8×8 worth using; and encoding a
-  model's textures in the background, drawing it with uncompressed ones meanwhile
+- Compressed textures: ETC2's T, H and planar modes, BC7 on desktop; for ASTC, trying the
+  few best partition patterns rather than one, three partitions, and two partitions with
+  alpha; and encoding a model's textures in the background, drawing it with uncompressed ones
+  meanwhile
 
 - Light probes: second-order harmonics would keep sharper
   changes of direction; point and spot lights could be baked too, and probes could be placed

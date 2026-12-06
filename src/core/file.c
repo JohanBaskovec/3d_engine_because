@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 
 /* From the file system: the only kind of file on desktops, and on Android
  * the ones outside the APK (absolute paths, such as a model the user picked,
@@ -76,6 +79,7 @@ uint32_t file_list_assets(const char* folder, char** out, uint32_t max) {
 }
 #else
 void* file_read_all(const char* path, size_t* out_size) { return read_from_file_system(path, out_size); }
+
 #endif
 
 int64_t file_modified_time(const char* path) {
@@ -87,3 +91,53 @@ int64_t file_modified_time(const char* path) {
     return (int64_t)st.st_mtime * 1000000000;
 #endif
 }
+
+#ifdef _WIN32
+uint32_t file_list_folder(const char* folder, char** out, bool* folders, uint32_t max) {
+    (void)folder, (void)out, (void)folders, (void)max;
+    return 0;
+}
+#else
+typedef struct FolderEntry {
+    char* name;
+    bool folder;
+} FolderEntry;
+
+static int compare_entries(const void* a, const void* b) {
+    return strcmp(((const FolderEntry*)a)->name, ((const FolderEntry*)b)->name);
+}
+
+uint32_t file_list_folder(const char* folder, char** out, bool* folders, uint32_t max) {
+    DIR* dir = opendir(folder);
+    if (!dir) return 0;
+    FolderEntry* entries = malloc(sizeof(FolderEntry) * (max ? max : 1));
+    uint32_t count = 0;
+    struct dirent* d;
+    while (entries && count < max && (d = readdir(dir)) != NULL) {
+        if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0) continue;
+        /* d_type isn't filled in by every file system: stat says for sure. */
+        size_t size = strlen(folder) + 1 + strlen(d->d_name) + 1;
+        char* path = malloc(size);
+        char* name = malloc(strlen(d->d_name) + 1);
+        if (!path || !name) {
+            free(path), free(name);
+            break;
+        }
+        snprintf(path, size, "%s/%s", folder, d->d_name);
+        struct stat st;
+        bool is_folder = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+        free(path);
+        memcpy(name, d->d_name, strlen(d->d_name) + 1);
+        entries[count++] = (FolderEntry){name, is_folder};
+    }
+    closedir(dir);
+    if (!entries) return 0;
+    qsort(entries, count, sizeof(FolderEntry), compare_entries); /* readdir keeps no particular order */
+    for (uint32_t i = 0; i < count; ++i) {
+        out[i] = entries[i].name;
+        if (folders) folders[i] = entries[i].folder;
+    }
+    free(entries);
+    return count;
+}
+#endif

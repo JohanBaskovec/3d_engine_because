@@ -308,9 +308,14 @@ works, slowly: the demo runs at about 8 fps.
 - **Scene editor** (F2, `update_editor` in `app.c`, `scene_edit.c`): desktop only, over a
   scene file. Its arithmetic (picking, dragging into a parent's space, rewriting the file's
   text) is unit-tested; saving must leave every line it didn't move byte-identical. Check it
-  with xdotool on a copy of `scenes/chess_blender.scene` with absolute model paths (never
-  save over the committed scenes in a test): F2, `mousedown 1`, `mousemove_relative`, `mouseup 1`,
-  Ctrl+S, then diff the copy. Esc closes it before it quits (`main.c` tells the window layer
+  with xdotool on a copy of `scenes/chess_blender.scene` with absolute model paths, or beside
+  it in `scenes/` and deleted afterwards (the picker can only name a command-line model from
+  a scene path that's relative too); never save over the committed scenes in a test: F2, `mousedown 1`, `mousemove_relative`, `mouseup 1`,
+  Ctrl+S, then diff the copy; also Insert (the model picker), Ctrl+D on something with
+  children, Delete, Ctrl+Z, G, Ctrl+wheel (`xdotool click 4` with Ctrl held). Hold keys and
+  buttons a second or more: at lavapipe's frame rate a quicker press can fall between two
+  polls. Entities remember their file section (`Entity.source`) and added ones come after the
+  file's in the list, which saving relies on (`scene_edit_text` refuses otherwise). Esc closes it before it quits (`main.c` tells the window layer
   it's open, so Ctrl doesn't fly the camera down during Ctrl+S).
 - **Menu** (`menu.c`, `update_menu` in `app.c`): drawn by the overlay; while it's open the app
   hands the frame a quiet `Controls` (only `open_path` kept), so nothing behind it reacts. Esc

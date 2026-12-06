@@ -17,7 +17,7 @@ static bool fail(char* error, size_t size, uint32_t line, const char* format, ..
     return false;
 }
 
-static Entity entity_default(void) {
+Entity entity_default(void) {
     Entity e;
     memset(&e, 0, sizeof(e));
     e.parent = -1;
@@ -25,6 +25,7 @@ static Entity entity_default(void) {
     e.anim_speed = 1.0f;
     e.light = (Light){.type = LIGHT_POINT, .color = {1.0f, 1.0f, 1.0f}, .intensity = 10.0f,
                       .inner_cone = vm_radians(20.0f), .outer_cone = vm_radians(30.0f)};
+    e.source = -1;
     e.world = mat4_identity();
     return e;
 }
@@ -164,7 +165,11 @@ bool scene_desc_parse(const char* text, SceneDesc* out, char* error, size_t erro
                 section = SCENE;
             } else if (strcmp(r.section, "entity") == 0) {
                 if (out->count == ENTITIES_MAX) ok = fail(error, error_size, r.line, "more than %d entities", ENTITIES_MAX);
-                else out->entities[out->count++] = entity_default();
+                else {
+                    out->entities[out->count] = entity_default();
+                    out->entities[out->count].source = (int32_t)out->count;
+                    ++out->count;
+                }
                 section = ENTITY;
             } else {
                 ok = fail(error, error_size, r.line, "unknown section [%s]", r.section);
@@ -183,6 +188,7 @@ bool scene_desc_parse(const char* text, SceneDesc* out, char* error, size_t erro
         ok = fail(error, error_size, r.line, "play, spawn and character_height need a character");
     }
     if (!ok) scene_desc_free(out);
+    else out->file_count = out->count;
     return ok;
 }
 

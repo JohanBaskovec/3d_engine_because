@@ -1951,6 +1951,138 @@ static void test_scene_edit(void) {
     scene_desc_free(&desc);
 }
 
+/* The editor's add, copy and delete, its names and paths, and saving them. */
+static void test_scene_edit_structure(void) {
+    check_near("edit: snap", scene_edit_snap(0.37f, 0.25f), 0.25f);
+    check_near("edit: snap up", scene_edit_snap(-0.38f, 0.25f), -0.5f);
+    check_near("edit: no grid", scene_edit_snap(0.37f, 0.0f), 0.37f);
+
+    char out[256];
+    bool ok = scene_edit_relative_path("scenes/chess.scene", "assets/models/Fox.glb", out, sizeof(out));
+    check(ok && strcmp(out, "../assets/models/Fox.glb") == 0, "edit: path up and down", 0, 0);
+    ok = scene_edit_relative_path("scenes/chess.scene", "scenes/chess/rook.glb", out, sizeof(out));
+    check(ok && strcmp(out, "chess/rook.glb") == 0, "edit: path in the scene's folder", 0, 0);
+    ok = scene_edit_relative_path("a.scene", "./m/x.glb", out, sizeof(out));
+    check(ok && strcmp(out, "m/x.glb") == 0, "edit: path from the working folder", 0, 0);
+    ok = scene_edit_relative_path("/home/u/s/a.scene", "/home/u/m/x.glb", out, sizeof(out));
+    check(ok && strcmp(out, "../m/x.glb") == 0, "edit: absolute paths", 0, 0);
+    ok = scene_edit_relative_path("s/a.scene", "/models/x.glb", out, sizeof(out));
+    check(ok && strcmp(out, "/models/x.glb") == 0, "edit: absolute model", 0, 0);
+    check(!scene_edit_relative_path("/s/a.scene", "m/x.glb", out, sizeof(out)), "edit: relative from absolute", 0, 0);
+    check(!scene_edit_relative_path("../s/a.scene", "m/x.glb", out, sizeof(out)), "edit: out of a ..", 0, 0);
+    ok = scene_edit_relative_path("s/t/../a.scene", "s/x/../m.glb", out, sizeof(out));
+    check(ok && strcmp(out, "m.glb") == 0, "edit: folded ..", 0, 0);
+    /* What the scene resolves it to is where the model is. */
+    char resolved[256];
+    scene_edit_relative_path("scenes/sub/a.scene", "assets/m.glb", out, sizeof(out));
+    scene_resolve_path("scenes/sub/a.scene", out, resolved, sizeof(resolved));
+    check(strcmp(resolved, "assets/m.glb") == 0, "edit: path resolves back", 0, 0);
+
+    SceneDesc desc;
+    char error[256];
+    const char* text = "[scene]\nfloor = true\n"
+                       "\n[entity]\nname = table\nmodel = t.glb\n"
+                       "\n# the cup, on the table\n[entity]\nname = cup\nparent = table\nposition = 0 1 0\n"
+                       "\n[entity]\nname = spoon\nparent = cup\n"
+                       "\n[entity]\nname = lamp\nlight = spot\ncone = 10 20\nintensity = 5\nshadow = false\n";
+    ok = scene_desc_parse(text, &desc, error, sizeof(error));
+    check(ok && desc.file_count == 4 && desc.entities[3].source == 3, "edit: sources", 0, 0);
+    if (!ok) return;
+
+    /* Names: free, taken, a copy's copy, what the file can't hold. */
+    scene_edit_unique_name(&desc, "chair", out, sizeof(out));
+    check(strcmp(out, "chair") == 0, "edit: free name", 0, 0);
+    scene_edit_unique_name(&desc, "cup", out, sizeof(out));
+    check(strcmp(out, "cup_2") == 0, "edit: taken name", 0, 0);
+    scene_edit_unique_name(&desc, "cup_7", out, sizeof(out));
+    check(strcmp(out, "cup_2") == 0, "edit: a copy's number dropped", 0, 0);
+    scene_edit_unique_name(&desc, "my lamp#x", out, sizeof(out));
+    check(strcmp(out, "my_lamp_x") == 0, "edit: name cleaned", 0, 0);
+
+    /* Copying the cup copies the spoon in it, placed in the copy. */
+    int32_t copy = scene_edit_duplicate(&desc, 1);
+    check(copy == 4 && desc.count == 6, "edit: copied with its child", (float)desc.count, 6);
+    if (desc.count == 6) {
+        check(strcmp(desc.entities[4].name, "cup_2") == 0 && desc.entities[4].parent == 0 &&
+                  desc.entities[4].source == -1,
+              "edit: the copy", 0, 0);
+        check(strcmp(desc.entities[5].name, "spoon_2") == 0 && desc.entities[5].parent == 4,
+              "edit: the copy's child in the copy", (float)desc.entities[5].parent, 4);
+    }
+    desc.entities[4].position = vec3(0.5f, 1.0f, 0.0f);
+    desc.entities[4].scale = vec3(2.0f, 2.0f, 2.0f);
+    desc.entities[0].scale = vec3(1.0f, 3.0f, 1.0f);
+
+    /* Saving: the table gets a scale line, the copies come at the end. */
+    uint32_t changed = 0;
+    char* saved = scene_edit_text(text, &desc, &changed);
+    const char* want = "[scene]\nfloor = true\n"
+                       "\n[entity]\nname = table\nmodel = t.glb\nscale = 1 3 1\n"
+                       "\n# the cup, on the table\n[entity]\nname = cup\nparent = table\nposition = 0 1 0\n"
+                       "\n[entity]\nname = spoon\nparent = cup\n"
+                       "\n[entity]\nname = lamp\nlight = spot\ncone = 10 20\nintensity = 5\nshadow = false\n"
+                       "\n[entity]\nname = cup_2\nparent = table\nposition = 0.5 1 0\nscale = 2\n"
+                       "\n[entity]\nname = spoon_2\nparent = cup_2\nposition = 0 0 0\n";
+    bool right = saved && strcmp(saved, want) == 0;
+    if (!right) printf("  saved:\n%s\n", saved ? saved : "(null)");
+    check(right && changed == 3, "edit: saved copies", (float)changed, 3);
+    /* After the save, the file is the list: saving again changes nothing. */
+    scene_edit_saved(&desc);
+    if (saved) {
+        char* again = scene_edit_text(saved, &desc, &changed);
+        check(again && strcmp(again, saved) == 0 && changed == 0, "edit: copies saved twice", (float)changed, 0);
+        free(again);
+    }
+
+    /* Deleting the first cup takes the spoon and the comment above it; the
+     * copies stay, their parent index moved. */
+    int32_t remap[ENTITIES_MAX];
+    uint32_t removed = scene_edit_delete(&desc, 1, remap);
+    check(removed == 2 && desc.count == 4, "edit: deleted with its child", (float)removed, 2);
+    check(remap[0] == 0 && remap[1] == -1 && remap[2] == -1 && remap[3] == 1 && remap[4] == 2 && remap[5] == 3,
+          "edit: remap", (float)remap[4], 2);
+    check(desc.entities[3].parent == 2 && desc.entities[2].parent == 0, "edit: parents moved",
+          (float)desc.entities[3].parent, 2);
+    char* deleted = saved ? scene_edit_text(saved, &desc, &changed) : NULL;
+    want = "[scene]\nfloor = true\n"
+           "\n[entity]\nname = table\nmodel = t.glb\nscale = 1 3 1\n"
+           "\n[entity]\nname = lamp\nlight = spot\ncone = 10 20\nintensity = 5\nshadow = false\n"
+           "\n[entity]\nname = cup_2\nparent = table\nposition = 0.5 1 0\nscale = 2\n"
+           "\n[entity]\nname = spoon_2\nparent = cup_2\nposition = 0 0 0\n";
+    right = deleted && strcmp(deleted, want) == 0;
+    if (!right) printf("  deleted:\n%s\n", deleted ? deleted : "(null)");
+    check(right && changed == 2, "edit: saved deletion", (float)changed, 2);
+    /* What it wrote reads back as the list. */
+    SceneDesc back;
+    ok = deleted && scene_desc_parse(deleted, &back, error, sizeof(error));
+    check(ok && back.count == 4 && back.entities[3].parent == 2 && back.entities[2].scale.x == 2.0f,
+          "edit: deletion reads back", ok ? (float)back.count : -1.0f, 4);
+    if (ok) scene_desc_free(&back);
+    free(deleted);
+    scene_edit_saved(&desc);
+
+    /* A light copied is written whole. */
+    copy = scene_edit_duplicate(&desc, 1);
+    saved = copy >= 0 ? scene_edit_text(want, &desc, NULL) : NULL;
+    ok = saved && scene_desc_parse(saved, &back, error, sizeof(error));
+    if (ok) {
+        const Light* l = &back.entities[4].light;
+        check(back.entities[4].has_light && l->type == LIGHT_SPOT && fabsf(l->intensity - 5.0f) < 1e-6f &&
+                  l->no_shadow && fabsf(l->outer_cone - vm_radians(20.0f)) < 1e-5f,
+              "edit: light copied", l->intensity, 5);
+        scene_desc_free(&back);
+    } else {
+        check(false, "edit: light copy reads", 0, 0);
+    }
+    free(saved);
+    /* Out of order (an added entity before one from the file): refused. */
+    Entity moved = desc.entities[4];
+    desc.entities[4] = desc.entities[3];
+    desc.entities[3] = moved;
+    check(scene_edit_text(want, &desc, NULL) == NULL, "edit: added before the file's", 0, 0);
+    scene_desc_free(&desc);
+}
+
 /* The texel an ASTC block's endpoints and weight give, worked out the way
  * the specification says (widen, interpolate on 16 bits, keep the top 8). */
 static uint32_t astc_expected(uint32_t e0, uint32_t e1, uint32_t weight, bool srgb) {
@@ -2464,6 +2596,7 @@ int main(void) {
     test_flipbooks();
     test_scenes();
     test_scene_edit();
+    test_scene_edit_structure();
     test_astc();
     test_menu_and_gyro();
     if (failures) {

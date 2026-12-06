@@ -1,6 +1,7 @@
 #ifndef ENGINE_FILE_H
 #define ENGINE_FILE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -14,6 +15,15 @@ void* file_read_all(const char* path, size_t* out_size);
  * second where the system keeps no finer time); 0 if it can't be found, as
  * for files inside the APK. Hot reload compares these. */
 int64_t file_modified_time(const char* path);
+
+/* The entries of a folder on the file system (files and folders, without
+ * "." and ".."; on Android not inside the APK), as malloc'd names (not
+ * paths), sorted. `folders` (may be
+ * NULL), as many as `out`, says which are folders. Returns how many were put
+ * in `out` (at most `max`); 0 if it can't be read, and always on Windows,
+ * where nothing needs it yet (the scene editor's model picker then offers
+ * only the models it knows of otherwise). */
+uint32_t file_list_folder(const char* folder, char** out, bool* folders, uint32_t max);
 
 #ifdef __ANDROID__
 struct AAssetManager;

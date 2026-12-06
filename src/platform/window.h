@@ -43,6 +43,12 @@ typedef struct Controls {
     bool pointer_down;
     float pointer_x, pointer_y;
     bool save, undo;
+    /* Pressed this frame: Insert or Ctrl+N (add an entity, from a list of
+     * models), Ctrl+D (copy the selected one), Delete or Backspace (delete
+     * it), G (the next grid size). `command`: Ctrl is held (with the wheel,
+     * the editor scales what's selected). */
+    bool add_entity, duplicate_entity, delete_entity, toggle_grid;
+    bool command;
     /* A file the user chose this frame (dropped on the window, or picked
      * with Android's file picker), or NULL. Valid until the next
      * window_read_controls. */
@@ -99,6 +105,7 @@ typedef struct PlatformInput {
     bool up_key_was_down, down_key_was_down, enter_key_was_down, escape_key_was_down;
     bool click_was_down;       /* the left mouse button */
     bool editor_key_was_down, save_key_was_down, undo_key_was_down; /* F2, Ctrl+S, Ctrl+Z */
+    bool add_key_was_down, duplicate_key_was_down, delete_key_was_down, grid_key_was_down;
     bool editor_open;          /* told by main.c: Ctrl is for the editor's shortcuts, not for flying down */
 } PlatformInput;
 #endif

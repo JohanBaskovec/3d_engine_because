@@ -171,7 +171,9 @@ static bool key(GLFWwindow* handle, int glfw_key) { return glfwGetKey(handle, gl
  *   T                       : temporal anti-aliasing on or off
  *   R                       : screen-space reflections on or off
  *   Tab                     : the model menu (arrows and Enter, or click, to choose)
- *   F2                      : the scene editor (click to select, drag to move, Ctrl+S saves)
+ *   F2                      : the scene editor (click to select, drag to move, Ctrl+S saves;
+ *                             Insert or Ctrl+N adds, Ctrl+D copies, Delete deletes, G the grid,
+ *                             Ctrl+wheel scales)
  *   Esc                     : close the menu or the editor, or quit
  */
 void window_read_controls(Window* window, Controls* out) {
@@ -195,16 +197,32 @@ void window_read_controls(Window* window, Controls* out) {
     out->undo = undo && !in->undo_key_was_down;
     in->save_key_was_down = save;
     in->undo_key_was_down = undo;
+    /* The editor's other keys. */
+    bool add = key(handle, GLFW_KEY_INSERT) || (ctrl && key(handle, GLFW_KEY_N));
+    bool duplicate = ctrl && key(handle, GLFW_KEY_D);
+    bool remove = key(handle, GLFW_KEY_DELETE) || key(handle, GLFW_KEY_BACKSPACE);
+    bool grid = key(handle, GLFW_KEY_G);
+    out->add_entity = add && !in->add_key_was_down;
+    out->duplicate_entity = duplicate && !in->duplicate_key_was_down;
+    out->delete_entity = remove && !in->delete_key_was_down;
+    out->toggle_grid = grid && !in->grid_key_was_down;
+    in->add_key_was_down = add;
+    in->duplicate_key_was_down = duplicate;
+    in->delete_key_was_down = remove;
+    in->grid_key_was_down = grid;
+    out->command = ctrl;
     bool editor = key(handle, GLFW_KEY_F2);
     out->toggle_editor = editor && !in->editor_key_was_down;
     in->editor_key_was_down = editor;
     out->move_forward = (float)key(handle, GLFW_KEY_W) - (float)(key(handle, GLFW_KEY_S) && !ctrl);
-    out->move_right = (float)key(handle, GLFW_KEY_D) - (float)key(handle, GLFW_KEY_A);
+    /* With the editor open, Ctrl+D copies rather than moving right. */
+    bool shortcut = ctrl && in->editor_open;
+    out->move_right = (float)(key(handle, GLFW_KEY_D) && !shortcut) - (float)key(handle, GLFW_KEY_A);
     out->move_up = (float)(key(handle, GLFW_KEY_SPACE) || key(handle, GLFW_KEY_E)) -
                    (float)((key(handle, GLFW_KEY_LEFT_CONTROL) && !in->editor_open) || key(handle, GLFW_KEY_Q));
     out->fast = key(handle, GLFW_KEY_LEFT_SHIFT) || key(handle, GLFW_KEY_RIGHT_SHIFT);
 
-    bool next = key(handle, GLFW_KEY_N);
+    bool next = key(handle, GLFW_KEY_N) && !shortcut;
     out->next_animation = next && !in->next_key_was_down;
     in->next_key_was_down = next;
     bool quality = key(handle, GLFW_KEY_P);

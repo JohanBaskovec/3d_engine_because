@@ -222,30 +222,18 @@ void world_draw(Renderer* r, World* world) {
     }
 }
 
-bool world_reload_if_changed(Renderer* r, World* world, double now) {
-    if (now - world->checked < 1.0) return false;
-    world->checked = now;
-    int64_t stamp = files_stamp(world->path, &world->desc);
-    if (stamp == world->stamp) return false;
-    world->stamp = stamp;
-    SceneDesc desc;
-    if (!read_scene(world->path, &desc)) return false; /* the old scene stays */
+/* Swaps in a new list of entities (taking `desc`), waiting for the GPU
+ * first: models it still shows stay loaded, and entities that keep their
+ * name keep where their spin and animation were, so the scene doesn't jump
+ * back to its start. */
+static void replace_entities(Renderer* r, World* world, SceneDesc desc) {
     vkDeviceWaitIdle(r->ctx.device); /* frames in flight may still draw the old one */
-
-    /* Entities that keep their name keep where their spin and animation
-     * were, so the scene doesn't jump back to its start. */
+    float* times = calloc(desc.count ? desc.count : 1, sizeof(float));
     for (uint32_t i = 0; i < desc.count; ++i) {
         for (uint32_t j = 0; j < world->desc.count; ++j) {
             if (desc.entities[i].name[0] && strcmp(desc.entities[i].name, world->desc.entities[j].name) == 0) {
                 desc.entities[i].spun = world->desc.entities[j].spun;
-            }
-        }
-    }
-    float* times = calloc(desc.count, sizeof(float));
-    for (uint32_t i = 0; times && i < desc.count; ++i) {
-        for (uint32_t j = 0; j < world->desc.count; ++j) {
-            if (desc.entities[i].name[0] && strcmp(desc.entities[i].name, world->desc.entities[j].name) == 0) {
-                times[i] = world->entities[j].time;
+                if (times) times[i] = world->entities[j].time;
             }
         }
     }
@@ -273,9 +261,32 @@ bool world_reload_if_changed(Renderer* r, World* world, double now) {
     for (uint32_t i = 0; times && i < desc.count; ++i) world->entities[i].time = times[i];
     free(times);
     world_update(world, 0.0f);
+}
+
+bool world_reload_if_changed(Renderer* r, World* world, double now) {
+    if (now - world->checked < 1.0) return false;
+    world->checked = now;
+    int64_t stamp = files_stamp(world->path, &world->desc);
+    if (stamp == world->stamp) return false;
+    world->stamp = stamp;
+    SceneDesc desc;
+    if (!read_scene(world->path, &desc)) return false; /* the old scene stays */
+    replace_entities(r, world, desc);
     world->stamp = files_stamp(world->path, &world->desc);
     LOG_INFO("Scene reloaded: %u entities, %u models", world->desc.count, models_loaded(world));
     return true;
+}
+
+void world_set_entities(Renderer* r, World* world, const Entity* entities, uint32_t count) {
+    SceneDesc desc = world->desc; /* the [scene] settings, and what the file had */
+    desc.entities = malloc(sizeof(Entity) * ENTITIES_MAX);
+    if (!desc.entities) FATAL("Out of memory");
+    desc.count = count < ENTITIES_MAX ? count : ENTITIES_MAX;
+    memcpy(desc.entities, entities, sizeof(Entity) * desc.count);
+    replace_entities(r, world, desc);
+    /* An effect added or taken away changes the files watched, not the
+     * files: that's no reason to reload. */
+    world->stamp = files_stamp(world->path, &world->desc);
 }
 
 void world_saved(World* world) { world->stamp = files_stamp(world->path, &world->desc); }

@@ -118,8 +118,9 @@ Current state:
   command line, a menu (Tab, or holding a finger on a phone) lists them, and a model file
   dropped on the window opens
 - Scene files: a `.scene` text file places entities (a model, a light, an effect, or nothing
-  but a transform) in a hierarchy, with spins and animations, reloaded when saved, and moved
-  in the engine with the mouse (F2), which saves them back into the file, comments and all
+  but a transform) in a hierarchy, with spins and animations, reloaded when saved, and edited
+  in the engine with the mouse (F2: move, turn, scale, add from a list of models, copy,
+  delete, on a grid if wanted), which saves them back into the file, comments and all
   (`scenes/courtyard.scene`, and `scenes/chess.scene`: a game on a table, its chess set modelled
   with [Forma](https://github.com/wrong-nebula/forma) by `tools/chess/make_chess.py`;
   `scenes/chess_blender.scene` is the same set modelled with Blender, to compare)
@@ -298,7 +299,7 @@ Space jumps, the right mouse button turns the camera around it, and the wheel zo
 | M                      | Next model: the demo scene, then those given on the command line |
 | Tab                    | The model menu: click a model, or Up / Down and Enter; Tab or Esc closes it |
 | Drop a file            | Open that model (`.glb`, or a `.gltf` with its files next to it) |
-| F2                     | The scene editor, over a scene file: click an entity, drag it (Shift: up and down), wheel while dragging to turn it, Ctrl+Z undoes, Ctrl+S saves |
+| F2                     | The scene editor, over a scene file: click an entity, drag it (Shift: up and down), wheel while dragging to turn it, Ctrl+wheel to scale it; Insert or Ctrl+N adds one from a list of models, Ctrl+D copies, Delete deletes, G steps the grid; Ctrl+Z undoes, Ctrl+S saves |
 | Esc                    | Quit (closes the menu or the editor first, if one is open) |
 
 ## Android
@@ -489,7 +490,7 @@ src/scene/
   effect            Effect files: particle emitters as text, and placing them in a scene
   effect_instance   An effect standing in a scene: its particle systems and flipbooks
   entity            Scene files: entities, their parents and parts, and their transforms
-  scene_edit        The scene editor's arithmetic: picking rays, dragging, rewriting the file
+  scene_edit        The scene editor's arithmetic: picking rays, dragging, copying and deleting, rewriting the file
 src/render/
   gpu_context       Instance, validation, device selection, queues
   gpu_resources     Buffers, images, memory allocation, staging uploads
@@ -657,8 +658,8 @@ character needs no entities at all; `spawn`, `character_height` and `play` witho
 ### The scene editor
 
 F2 over a scene file opens an editor (`update_editor` in `app.c`; the arithmetic in
-`scene_edit.c`, unit-tested): click an entity, drag it, save the file. The camera still flies
-(right drag and WASD).
+`scene_edit.c`, unit-tested): click an entity, drag, turn or scale it, add, copy or delete
+entities, save the file. The camera still flies (right drag and WASD).
 
 - **Picking**: a click becomes a ray from the camera through that pixel: the pixel's place
   on the picture (−1..1 each way) scaled by the field of view's tangent gives a point on a
@@ -678,27 +679,54 @@ F2 over a scene file opens an editor (`update_editor` in `app.c`; the arithmetic
   are ignored. The file stores where an entity is in its parent's space, so the new world
   position goes back through the inverse of the parent's world matrix (a cup on a turned,
   scaled table moves where the mouse goes, not where the table's axes say). The wheel, while
-  dragging, turns it 15° a notch about its up axis.
-- **Undo**: each drag first keeps the entity's position and turn; Ctrl+Z puts the last back
-  (64 steps). A click that moved nothing keeps nothing.
-- **Saving** (Ctrl+S) rewrites only what moved, leaving the rest of the file as it was written:
-  comments, order, blank lines, and Windows line ends. It parses the file again to compare
-  (`scene_edit_text`): an entity whose position or turn would be written differently from what
-  the file reads gets its `position` and `rotation` lines replaced (a comment after one stays
-  where it was, if there's room), or added after its `name`, `parent` and `model` lines. So
-  saving twice changes nothing, and a float's last bit never rewrites a line. If the file no
-  longer reads, or has a different number of entities (it was edited meanwhile), nothing is
-  saved. It's written to a temporary file and renamed over the scene, so a failed write can't
-  leave half of one, and the world takes the new modification time as its own
-  (`world_saved`): hot reload doesn't load what it already shows. A file changed by something
-  else is reloaded as usual, and moves not yet saved are lost.
-- Limits: desktop only; it moves and turns entities but doesn't add, copy or delete them, or
-  edit their parts; and boxes are coarse (clicking through the gap in an arch picks the arch).
-
-What it isn't, yet: an entity-component system in the data-oriented sense (components in
-arrays of their own, systems running over them), and there is no scripting, no physics bodies,
-and the character isn't an entity: it's one model, named by the scene, not placed in its
-hierarchy.
+  dragging, turns it 15° a notch about its up axis; Ctrl+wheel scales the selected entity by a
+  tenth a notch.
+- **The grid** (G: off, 5 cm, 25 cm, 1 m): a dragged entity's *world* position is rounded to
+  the grid on the axes it moves along, so things line up whatever their parents are turned
+  by; turns land on multiples of 15°. What's added or copied is placed on the grid too.
+- **Adding** (Insert or Ctrl+N): a list of models, drawn like the model menu (arrows and
+  Enter, or a click): those the scene already shows, the model files in its folder and the
+  folders inside it, those in the folders its models come from (often a shared models
+  folder), and those given on the command line. A path is written as the scene file names
+  it, relative to its folder: both paths are cut into folders, the common start dropped, and
+  a `../` written for each of the scene's folders left (`scene_edit_relative_path`). The new
+  entity, named after the file (`Fox`, then `Fox_2`...), goes where the middle of the view
+  meets the floor (the scene's lowest point), standing on it: its model's lowest point, not
+  its origin, is put there.
+- **Copying** (Ctrl+D) copies the selected entity and everything placed in it, at any depth:
+  children come after their parents in the list, so one pass in order finds the whole tree,
+  and the copies go at the end in the same order, the copies of children placed in the copy
+  of their parent. Names must stay unique, as children name their parent: a copy of `rook`
+  is `rook_2`, and a copy of `rook_2` is `rook_3`, not `rook_2_2`. The copy goes beside the
+  original, its width away to the camera's right. **Deleting** (Delete or Backspace) takes
+  the entity and everything in it away, and the others' parent indices move down.
+  Either way the world is rebuilt from the changed list (`world_set_entities`, the same code
+  as a hot reload): models still used stay loaded, a new one loads, and the GPU is waited
+  for once.
+- **Undo**: each change first keeps a copy of the whole list (a drag, a run of scaling
+  notches, an add, a copy, a delete); Ctrl+Z puts the last back (64 steps), moving things
+  back where only transforms differ, or rebuilding the world. A click that moved nothing keeps
+  nothing.
+- **Saving** (Ctrl+S) rewrites only what changed, leaving the rest of the file as it was
+  written: comments, order, blank lines, and Windows line ends. Each entity remembers which
+  `[entity]` section of the file it came from (`Entity.source`), so the file is parsed again
+  to compare (`scene_edit_text`): an entity whose position, turn or scale would be written
+  differently from what the file reads gets its `position`, `rotation` and `scale` lines
+  replaced (a comment after one stays where it was, if there's room), or added after its
+  `name`, `parent` and `model` lines. A deleted entity's section goes, with the comment lines
+  just above it, which are about it. Added entities are written at the end, every part that
+  isn't the default (a copied light keeps its colour, cone and shadow). So saving twice
+  changes nothing, and a float's last bit never rewrites a line. If the file no longer reads,
+  or no longer has the sections it had (it was edited meanwhile), nothing is saved. It's
+  written to a temporary file and renamed over the scene, so a failed write can't leave half
+  of one, and the world takes the new modification time as its own (`world_saved`): hot
+  reload doesn't load what it already shows. A save that adds or deletes renumbers the
+  file's sections, and the undo steps (copies of the list, with the old numbers) are dropped.
+  A file changed by something else is reloaded as usual, and changes not yet saved are lost.
+- Limits: desktop only (the model picker's folder listing is POSIX: on Windows it offers the
+  scene's own models and the command line's); it moves, turns, scales, adds, copies and
+  deletes entities but doesn't edit their parts (a light's colour) or their parent; and boxes
+  are coarse (clicking through the gap in an arch picks the arch).
 
 ### The playground: a level from a script
 
@@ -2895,8 +2923,9 @@ vertex.
   components kept in arrays by type and updated by systems (cache-friendly, and the shape most
   engines settle on)
 - The scene editor: picking by triangles rather than boxes, handles to drag along one axis
-  (a gizmo), pitch, roll and scale, adding, copying and deleting entities, editing a light's
-  colour or an effect, and touch controls on a phone
+  (a gizmo), pitch and roll, scaling along one axis, moving an entity into another (a new
+  parent), adding lights and effects as well as models, editing a light's colour or an
+  effect, previews of the models in the picker, and touch controls on a phone
 - Exact transparency for the cases weighted blended OIT averages: moment-based OIT, or
   per-pixel lists of fragments sorted in a second pass
 - Transparent and transmissive surfaces that cast tinted shadows

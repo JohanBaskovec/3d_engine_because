@@ -131,12 +131,15 @@ AppOptions app_default_options(void);
 /* The scene editor (update_editor in app.c, the arithmetic in
  * scene_edit.h): F2 opens it over a scene file. A click picks an entity; a
  * drag moves it over the level plane through the point grabbed (with Shift,
- * up and down); the wheel while dragging turns it; Ctrl+Z undoes; Ctrl+S
- * writes the moved entities' positions and turns into the file. */
+ * up and down); the wheel while dragging turns it, Ctrl+wheel scales it;
+ * Insert adds one from a list of models, Ctrl+D copies, Delete deletes; G
+ * steps through the grid's sizes; Ctrl+Z undoes; Ctrl+S writes the changes
+ * into the file. */
 #define EDITOR_UNDO_MAX 64
 typedef struct EditorUndo {
-    uint32_t entity;
-    Vec3 position, rotation; /* as they were before the drag */
+    Entity* entities; /* malloc'd: the list as it was before a change */
+    uint32_t count;
+    int32_t selected;
 } EditorUndo;
 
 typedef struct Editor {
@@ -148,9 +151,15 @@ typedef struct Editor {
     Vec3 grab_offset;   /* from the point grabbed to the entity's world position */
     Vec3 start;         /* the entity's world position when the drag started */
     Vec3 plane_normal;  /* of the plane the pointer drags the point over */
-    bool unsaved;       /* moved since the file was last read or saved */
+    bool unsaved;       /* changed since the file was last read or saved */
     EditorUndo undo[EDITOR_UNDO_MAX]; /* the oldest falls off the bottom */
     uint32_t undo_count;
+    uint32_t grid;      /* which of the grid's sizes (app.c): 0 = off */
+    double scaled_at;   /* when Ctrl+wheel last scaled: notches close together are one undo step */
+    /* Insert's list of models (the scene's own, those next to it and on the
+     * command line), and their paths as the scene names them. */
+    Menu picker;
+    char picker_paths[MENU_ITEMS_MAX][ENTITY_PATH_MAX];
 } Editor;
 
 typedef struct App {

@@ -74,14 +74,19 @@ typedef struct Entity {
 
     char effect[ENTITY_PATH_MAX]; /* "" = none */
 
+    /* Which [entity] of the file it was read from (0 for the first), or -1
+     * for one the scene editor added since: what saving matches it with. */
+    int32_t source;
+
     /* While the scene runs. */
     float spun;  /* degrees turned by spin so far */
     Mat4 world;  /* entity_update_transforms */
 } Entity;
 
 typedef struct SceneDesc {
-    Entity* entities; /* malloc'd */
+    Entity* entities; /* malloc'd, room for ENTITIES_MAX */
     uint32_t count;
+    uint32_t file_count; /* [entity] sections in the file when it was read (see Entity.source) */
     bool has_camera;
     float camera[5]; /* x y z yaw pitch (degrees) */
     bool has_sun;
@@ -101,6 +106,9 @@ typedef struct SceneDesc {
     bool play;
 } SceneDesc;
 
+/* An entity as an [entity] section with nothing in it reads: at its
+ * parent's origin, unturned, scale 1, no parts (source -1). */
+Entity entity_default(void);
 /* Reads a scene from its text. False, with what's wrong and on which line in
  * `error`, if it can't (nothing to free then). */
 bool scene_desc_parse(const char* text, SceneDesc* out, char* error, size_t error_size);

@@ -869,6 +869,12 @@ static void scene_load(App* app, uint32_t index, bool first) {
     }
 }
 
+/* The editor's undo steps go (each holds a copy of the list). */
+static void editor_forget_undo(Editor* ed) {
+    for (uint32_t i = 0; i < ed->undo_count; ++i) free(ed->undo[i].entities);
+    ed->undo_count = 0;
+}
+
 static void scene_unload(App* app) {
     Renderer* renderer = &app->renderer;
     vkDeviceWaitIdle(renderer->ctx.device); /* frames in flight may still use it */
@@ -880,8 +886,12 @@ static void scene_unload(App* app) {
     if (app->has_scene) world_destroy(renderer, &app->scene_world);
     if (!app->has_model && !app->has_scene) demo_scene_destroy(renderer, &app->demo);
     if (app->editor.open) { /* its entities are gone */
-        if (app->editor.unsaved) app_show_message(app, "The editor's moves weren't saved");
-        app->editor = (Editor){.selected = -1};
+        if (app->editor.unsaved) app_show_message(app, "The editor's changes weren't saved");
+        editor_forget_undo(&app->editor);
+        app->editor.open = false;
+        app->editor.dragging = false;
+        app->editor.picker.open = false;
+        app->editor.selected = -1;
         renderer_set_overlay_lines(renderer, NULL, 0);
         renderer_set_overlay_text(renderer, "");
     }
@@ -1450,14 +1460,301 @@ static void editor_draw_selection(App* app, Vec3 forward, float width, float hei
 }
 
 static void editor_close(App* app) {
-    app->editor.open = false;
-    app->editor.dragging = false;
+    Editor* ed = &app->editor;
+    ed->open = false;
+    ed->dragging = false;
+    ed->picker.open = false;
+    editor_forget_undo(ed);
     renderer_set_overlay_lines(&app->renderer, NULL, 0);
     renderer_set_overlay_text(&app->renderer, "");
 }
 
-/* Ctrl+S: the file's text with the moved entities' lines rewritten,
- * through a temporary file so a failed write can't leave half a scene. */
+/* The grid's sizes, G steps through them: off, then fine to coarse (in
+ * the scene's units, metres). */
+static const float k_editor_grid[] = {0.0f, 0.05f, 0.25f, 1.0f};
+
+static float editor_grid(const Editor* ed) { return k_editor_grid[ed->grid % ARRAY_COUNT(k_editor_grid)]; }
+
+/* Before a change: the list as it is, to go back to with Ctrl+Z. */
+static void editor_push_undo(App* app) {
+    Editor* ed = &app->editor;
+    const World* w = &app->scene_world;
+    Entity* copy = malloc(sizeof(Entity) * (w->desc.count ? w->desc.count : 1));
+    if (!copy) return;
+    memcpy(copy, w->desc.entities, sizeof(Entity) * w->desc.count);
+    if (ed->undo_count == EDITOR_UNDO_MAX) {
+        free(ed->undo[0].entities);
+        memmove(ed->undo, ed->undo + 1, (EDITOR_UNDO_MAX - 1) * sizeof(EditorUndo));
+        --ed->undo_count;
+    }
+    ed->undo[ed->undo_count++] = (EditorUndo){copy, w->desc.count, ed->selected};
+}
+
+/* Whether two lists have the same entities, whatever their transforms:
+ * then going from one to the other needs no rebuild of the world. */
+static bool same_entities(const Entity* a, const Entity* b, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (a[i].source != b[i].source || a[i].parent != b[i].parent || a[i].has_light != b[i].has_light ||
+            strcmp(a[i].name, b[i].name) != 0 || strcmp(a[i].model, b[i].model) != 0 ||
+            strcmp(a[i].effect, b[i].effect) != 0 || strcmp(a[i].animation, b[i].animation) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Ctrl+Z: back to the list before the last change. A move puts the
+ * transforms back; an add, copy or delete rebuilds the world from it. */
+static void editor_undo(App* app) {
+    Editor* ed = &app->editor;
+    World* w = &app->scene_world;
+    if (ed->undo_count == 0) {
+        app_show_message(app, "Nothing to undo");
+        return;
+    }
+    EditorUndo* u = &ed->undo[--ed->undo_count];
+    if (u->count == w->desc.count && same_entities(u->entities, w->desc.entities, u->count)) {
+        for (uint32_t i = 0; i < u->count; ++i) {
+            Entity* e = &w->desc.entities[i];
+            e->position = u->entities[i].position;
+            e->rotation = u->entities[i].rotation;
+            e->scale = u->entities[i].scale;
+        }
+    } else {
+        world_set_entities(&app->renderer, w, u->entities, u->count);
+    }
+    ed->selected = u->selected < (int32_t)w->desc.count ? u->selected : -1;
+    free(u->entities);
+    ed->unsaved = true;
+}
+
+/* A copy of the world's list to change and hand back (world_set_entities). */
+static bool editor_copy_list(const World* w, SceneDesc* out) {
+    *out = w->desc;
+    out->entities = malloc(sizeof(Entity) * ENTITIES_MAX);
+    if (!out->entities) return false;
+    memcpy(out->entities, w->desc.entities, sizeof(Entity) * w->desc.count);
+    return true;
+}
+
+/* Where something new goes: on the floor (the lowest point of the scene)
+ * where the middle of the view meets it, if that's not too far; otherwise
+ * a little way in front of the camera. Snapped to the grid. */
+static Vec3 editor_drop_point(const App* app, bool* on_floor) {
+    const World* w = &app->scene_world;
+    Vec3 o = app->camera.position, d = fly_camera_forward(&app->camera);
+    float size = fmaxf(1.0f, vec3_length(vec3_sub(w->bounds_max, w->bounds_min)));
+    float t = scene_edit_ray_plane(o, d, w->bounds_min, vec3(0.0f, 1.0f, 0.0f));
+    *on_floor = t > 0.0f && t < 2.0f * size;
+    Vec3 p = vec3_add(o, vec3_scale(d, *on_floor ? t : 0.2f * size));
+    float grid = editor_grid(&app->editor);
+    return vec3(scene_edit_snap(p.x, grid), p.y, scene_edit_snap(p.z, grid));
+}
+
+/* The picker's choice: a new entity showing that model, at the drop point,
+ * standing on the floor if it's there. */
+static void editor_add(App* app, const char* model) {
+    Editor* ed = &app->editor;
+    World* w = &app->scene_world;
+    SceneDesc edit;
+    if (w->desc.count == ENTITIES_MAX || !editor_copy_list(w, &edit)) {
+        app_show_message(app, "The scene is full (%d entities)", ENTITIES_MAX);
+        return;
+    }
+    bool on_floor;
+    Entity e = entity_default();
+    snprintf(e.model, sizeof(e.model), "%s", model);
+    char stem[ENTITY_NAME_MAX];
+    snprintf(stem, sizeof(stem), "%s", file_name(model));
+    char* dot = strrchr(stem, '.');
+    if (dot) *dot = '\0';
+    scene_edit_unique_name(&edit, stem, e.name, sizeof(e.name));
+    e.position = editor_drop_point(app, &on_floor);
+    uint32_t index = edit.count;
+    edit.entities[edit.count++] = e;
+    editor_push_undo(app);
+    world_set_entities(&app->renderer, w, edit.entities, edit.count);
+    free(edit.entities);
+    int32_t m = w->entities[index].model;
+    if (m < 0) {
+        /* It didn't load (the log says why): as if nothing happened. */
+        editor_undo(app);
+        app_show_message(app, "Couldn't load %s", model);
+        return;
+    }
+    /* Its lowest point on the floor, rather than its origin. */
+    if (on_floor) w->desc.entities[index].position.y = w->bounds_min.y - w->models[m].model.bounds_min.y;
+    world_update(w, 0.0f);
+    ed->selected = (int32_t)index;
+    ed->unsaved = true;
+    app_show_message(app, "Added %s", w->desc.entities[index].name);
+}
+
+/* Ctrl+D: the selected entity and what's placed in it, copied, the copy
+ * beside the original (to the camera's right, its width away). */
+static void editor_duplicate(App* app) {
+    Editor* ed = &app->editor;
+    World* w = &app->scene_world;
+    SceneDesc edit;
+    if (!editor_copy_list(w, &edit)) return;
+    int32_t copy = scene_edit_duplicate(&edit, (uint32_t)ed->selected);
+    if (copy < 0) {
+        free(edit.entities);
+        app_show_message(app, "The scene is full (%d entities)", ENTITIES_MAX);
+        return;
+    }
+    /* How wide the original looks from here: its box's corners along the
+     * camera's right. */
+    Vec3 right = vec3_normalize(vec3_cross(fly_camera_forward(&app->camera), vec3(0.0f, 1.0f, 0.0f)));
+    Mat4 world;
+    Vec3 lo, hi;
+    editor_entity_box(app, (uint32_t)ed->selected, &world, &lo, &hi);
+    float least = INFINITY, most = -INFINITY;
+    for (int k = 0; k < 8; ++k) {
+        Vec4 c = mat4_mul_vec4(world, vec4(k & 1 ? hi.x : lo.x, k & 2 ? hi.y : lo.y, k & 4 ? hi.z : lo.z, 1.0f));
+        float along = vec3_dot(vec3(c.x, c.y, c.z), right);
+        least = fminf(least, along);
+        most = fmaxf(most, along);
+    }
+    Vec3 p = vec3_add(entity_world_position(&w->desc.entities[ed->selected]), vec3_scale(right, 1.1f * (most - least)));
+    float grid = editor_grid(ed);
+    p = vec3(scene_edit_snap(p.x, grid), p.y, scene_edit_snap(p.z, grid));
+    edit.entities[copy].position = scene_edit_to_parent(&edit, (uint32_t)copy, p);
+    editor_push_undo(app);
+    world_set_entities(&app->renderer, w, edit.entities, edit.count);
+    free(edit.entities);
+    uint32_t copies = w->desc.count - (uint32_t)copy;
+    app_show_message(app, "Copied %s as %s%s", w->desc.entities[ed->selected].name, w->desc.entities[copy].name,
+                     copies > 1 ? " (with what's in it)" : "");
+    ed->selected = copy;
+    ed->unsaved = true;
+}
+
+/* Delete: the selected entity and what's placed in it. */
+static void editor_delete(App* app) {
+    Editor* ed = &app->editor;
+    World* w = &app->scene_world;
+    SceneDesc edit;
+    if (!editor_copy_list(w, &edit)) return;
+    char name[ENTITY_NAME_MAX + 16];
+    const Entity* e = &w->desc.entities[ed->selected];
+    if (e->name[0]) snprintf(name, sizeof(name), "%s", e->name);
+    else snprintf(name, sizeof(name), "entity %d", ed->selected + 1);
+    uint32_t removed = scene_edit_delete(&edit, (uint32_t)ed->selected, NULL);
+    editor_push_undo(app);
+    world_set_entities(&app->renderer, w, edit.entities, edit.count);
+    free(edit.entities);
+    if (removed > 1) app_show_message(app, "Deleted %s and the %u in it", name, removed - 1);
+    else app_show_message(app, "Deleted %s", name);
+    ed->selected = -1;
+    ed->unsaved = true;
+}
+
+static bool is_model_file(const char* name) {
+    const char* dot = strrchr(name, '.');
+    return dot && (strcmp(dot, ".glb") == 0 || strcmp(dot, ".gltf") == 0);
+}
+
+/* Adds `path` (as the scene names it) to the picker, unless a path there
+ * already names the same file, or the file can't hold it. */
+static void picker_offer(App* app, const char* path) {
+    Editor* ed = &app->editor;
+    const char* scene = app->scene_world.path;
+    if (ed->picker.count == MENU_ITEMS_MAX || strlen(path) >= ENTITY_PATH_MAX || strchr(path, '#')) return;
+    char resolved[WORLD_PATH_MAX], other[WORLD_PATH_MAX];
+    scene_resolve_path(scene, path, resolved, sizeof(resolved));
+    for (uint32_t i = 0; i < ed->picker.count; ++i) {
+        scene_resolve_path(scene, ed->picker_paths[i], other, sizeof(other));
+        if (strcmp(resolved, other) == 0) return;
+    }
+    snprintf(ed->picker_paths[ed->picker.count], ENTITY_PATH_MAX, "%s", path);
+    menu_add(&ed->picker, path);
+}
+
+/* The model files in `folder` (as the scene names it, "" for its own
+ * folder), and with `depth` > 0 in the folders inside it too. */
+static void picker_scan(App* app, const char* folder, int depth) {
+    char path[WORLD_PATH_MAX];
+    scene_resolve_path(app->scene_world.path, folder[0] ? folder : ".", path, sizeof(path));
+    char* names[256];
+    bool folders[256];
+    uint32_t count = file_list_folder(path, names, folders, ARRAY_COUNT(names));
+    for (uint32_t i = 0; i < count; ++i) {
+        char entry[ENTITY_PATH_MAX];
+        int n = snprintf(entry, sizeof(entry), "%s%s%s", folder, folder[0] ? "/" : "", names[i]);
+        if (n > 0 && (size_t)n < sizeof(entry)) {
+            if (folders[i] && depth > 0 && names[i][0] != '.') picker_scan(app, entry, depth - 1);
+            else if (!folders[i] && is_model_file(names[i])) picker_offer(app, entry);
+        }
+        free(names[i]);
+    }
+}
+
+/* Insert: the list of models to add one from. The scene's own come first,
+ * then those in its folder (and the folders in it), in the folders its
+ * models are in (often a shared models folder), and those given on the
+ * command line or opened since. */
+static void editor_open_picker(App* app) {
+    Editor* ed = &app->editor;
+    const World* w = &app->scene_world;
+    menu_clear(&ed->picker);
+    for (uint32_t i = 0; i < w->desc.count; ++i) {
+        if (w->desc.entities[i].model[0]) picker_offer(app, w->desc.entities[i].model);
+    }
+    picker_scan(app, "", 1);
+    for (uint32_t i = 0; i < w->desc.count; ++i) {
+        char folder[ENTITY_PATH_MAX];
+        snprintf(folder, sizeof(folder), "%s", w->desc.entities[i].model);
+        char* slash = strrchr(folder, '/');
+        if (slash) {
+            *slash = '\0';
+            picker_scan(app, folder, 0);
+        }
+    }
+    for (uint32_t i = 0; i < app->path_count; ++i) {
+        char relative[ENTITY_PATH_MAX];
+        if (is_model_file(app->paths[i]) &&
+            scene_edit_relative_path(w->path, app->paths[i], relative, sizeof(relative))) {
+            picker_offer(app, relative);
+        }
+    }
+    if (ed->picker.count == 0) {
+        app_show_message(app, "No models found to add");
+        return;
+    }
+    ed->picker.open = true;
+    ed->picker.first = 0;
+    ed->picker.highlight = 0;
+}
+
+/* A frame of the picker, while it's open: the arrows and Enter, or a click,
+ * choose; Esc or a click outside closes it. */
+static void update_picker(App* app, const Controls* controls) {
+    Editor* ed = &app->editor;
+    Menu* m = &ed->picker;
+    uint32_t w, h;
+    window_framebuffer_size(app->renderer.window, &w, &h);
+    MenuLayout layout = menu_layout(m, (float)w, (float)h);
+    int32_t chosen = -1;
+    if (controls->back || controls->add_entity) m->open = false;
+    if (controls->menu_up) menu_move(m, &layout, -1);
+    if (controls->menu_down) menu_move(m, &layout, 1);
+    if (controls->menu_choose && m->highlight >= 0) chosen = m->highlight;
+    if (controls->tapped && m->open) {
+        int32_t hit = menu_hit(m, &layout, controls->tap_x, controls->tap_y);
+        if (hit == MENU_OUTSIDE) m->open = false;
+        else if (hit == MENU_MORE) menu_next_page(m, &layout);
+        else chosen = hit;
+    }
+    if (chosen >= 0 && (uint32_t)chosen < m->count) {
+        m->open = false;
+        editor_add(app, ed->picker_paths[chosen]);
+    }
+    if (m->open) renderer_set_overlay_menu(&app->renderer, m);
+}
+
+/* Ctrl+S: the file's text brought in line with the list, through a
+ * temporary file so a failed write can't leave half a scene. */
 static void editor_save(App* app) {
     World* w = &app->scene_world;
     size_t size = 0;
@@ -1496,14 +1793,21 @@ static void editor_save(App* app) {
         app_show_message(app, "Couldn't write %s", file_name(w->path));
         return;
     }
+    /* The file's entities are now the list's, in its order. If that renumbers
+     * them (some were added or deleted), the undo steps' copies of the list
+     * no longer match the file: they go. */
+    bool renumbered = w->desc.count != w->desc.file_count;
+    for (uint32_t i = 0; i < w->desc.count; ++i) renumbered |= w->desc.entities[i].source != (int32_t)i;
+    scene_edit_saved(&w->desc);
+    if (renumbered) editor_forget_undo(&app->editor);
     world_saved(w); /* what's on disk is what's shown: no reload */
     app->editor.unsaved = false;
     app_show_message(app, "Saved %u entit%s to %s", changed, changed == 1 ? "y" : "ies", file_name(w->path));
-    LOG_INFO("Scene editor: saved %u entities to %s", changed, w->path);
+    LOG_INFO("Scene editor: saved %u entit%s to %s", changed, changed == 1 ? "y" : "ies", w->path);
 }
 
-/* A frame of the editor. Returns true if it used the wheel (to turn what
- * it drags), which then mustn't change the camera's speed too. */
+/* A frame of the editor. Returns true if it used the wheel (to turn or
+ * scale what's selected), which then mustn't change the camera's speed too. */
 static bool update_editor(App* app, const Controls* controls) {
     Editor* ed = &app->editor;
     bool playing = app->posed && is_play(app, app->animation);
@@ -1511,11 +1815,15 @@ static bool update_editor(App* app, const Controls* controls) {
         if (ed->open) {
             editor_close(app);
         } else if (!app->has_scene) {
-            app_show_message(app, "The editor moves a scene file's entities: open a .scene");
+            app_show_message(app, "The editor changes a scene file's entities: open a .scene");
         } else if (playing) {
             app_show_message(app, "Leave play mode first (N)");
         } else {
-            *ed = (Editor){.open = true, .selected = -1};
+            ed->open = true;
+            ed->selected = -1;
+            ed->dragging = false;
+            ed->unsaved = false;
+            ed->picker.open = false;
             LOG_INFO("Scene editor: open");
         }
     }
@@ -1526,6 +1834,12 @@ static bool update_editor(App* app, const Controls* controls) {
     }
     World* w = &app->scene_world;
     if (ed->selected >= (int32_t)w->desc.count) ed->selected = -1; /* reloaded with fewer */
+    if (ed->picker.open) {
+        update_picker(app, controls);
+        editor_draw_selection(app, fly_camera_forward(&app->camera), (float)app->renderer.swapchain.extent.width,
+                              (float)app->renderer.swapchain.extent.height);
+        return false;
+    }
     if (controls->back) {
         if (ed->selected >= 0) ed->selected = -1;
         else {
@@ -1541,18 +1855,14 @@ static bool update_editor(App* app, const Controls* controls) {
     Vec3 o = app->camera.position;
     Vec3 d = scene_edit_pixel_ray(forward, app->camera.fov_y_radians, controls->pointer_x, controls->pointer_y,
                                   (float)width, (float)height);
+    float grid = editor_grid(ed);
 
     if (controls->tapped) {
         float t;
         ed->selected = editor_pick(app, o, d, &t);
         if (ed->selected >= 0) {
             Entity* e = &w->desc.entities[ed->selected];
-            /* Undo goes back to how it was before this drag. */
-            if (ed->undo_count == EDITOR_UNDO_MAX) {
-                memmove(ed->undo, ed->undo + 1, (EDITOR_UNDO_MAX - 1) * sizeof(EditorUndo));
-                --ed->undo_count;
-            }
-            ed->undo[ed->undo_count++] = (EditorUndo){(uint32_t)ed->selected, e->position, e->rotation};
+            editor_push_undo(app); /* undo goes back to how it was before this drag */
             ed->dragging = true;
             ed->vertical = controls->fast;
             ed->grab = vec3_add(o, vec3_scale(d, t));
@@ -1571,39 +1881,58 @@ static bool update_editor(App* app, const Controls* controls) {
          * away, and the entity would fly off. */
         if (t > 0.0f && t < 50.0f * vec3_length(vec3_sub(ed->grab, o)) + 1.0f) {
             Vec3 p = vec3_add(vec3_add(o, vec3_scale(d, t)), ed->grab_offset);
-            if (ed->vertical) p = vec3(ed->start.x, p.y, ed->start.z);
+            /* On the grid, where it moves: the world's position, so things
+             * line up whatever their parents. */
+            if (ed->vertical) p = vec3(ed->start.x, scene_edit_snap(p.y, grid), ed->start.z);
+            else p = vec3(scene_edit_snap(p.x, grid), p.y, scene_edit_snap(p.z, grid));
             e->position = scene_edit_to_parent(&w->desc, (uint32_t)ed->selected, p);
         }
-        if (controls->speed_steps != 0.0f) {
-            /* 15 degrees a notch, kept within -180..180. */
-            e->rotation.x = remainderf(e->rotation.x + 15.0f * controls->speed_steps, 360.0f);
+        if (controls->speed_steps != 0.0f && !controls->command) {
+            /* 15 degrees a notch, kept within -180..180; on the grid, the
+             * turn itself lands on a multiple of 15. */
+            float yaw = grid > 0.0f ? scene_edit_snap(e->rotation.x, 15.0f) : e->rotation.x;
+            e->rotation.x = remainderf(yaw + 15.0f * controls->speed_steps, 360.0f);
             used_wheel = true;
         }
     }
     if (ed->dragging && !controls->pointer_down) {
         ed->dragging = false;
         /* A click that moved nothing leaves nothing to undo. */
-        const EditorUndo* u = &ed->undo[ed->undo_count - 1];
-        const Entity* e = &w->desc.entities[u->entity];
-        if (memcmp(&u->position, &e->position, sizeof(Vec3)) == 0 &&
-            memcmp(&u->rotation, &e->rotation, sizeof(Vec3)) == 0) {
-            --ed->undo_count;
+        const EditorUndo* u = ed->undo_count > 0 ? &ed->undo[ed->undo_count - 1] : NULL;
+        const Entity* e = &w->desc.entities[ed->selected];
+        if (u && u->count == w->desc.count && memcmp(&u->entities[ed->selected].position, &e->position,
+                                                       sizeof(Vec3)) == 0 &&
+            memcmp(&u->entities[ed->selected].rotation, &e->rotation, sizeof(Vec3)) == 0) {
+            free(ed->undo[--ed->undo_count].entities);
         } else {
             ed->unsaved = true;
         }
     }
-    if (controls->undo && !ed->dragging) {
-        if (ed->undo_count > 0) {
-            const EditorUndo* u = &ed->undo[--ed->undo_count];
-            if (u->entity < w->desc.count) {
-                w->desc.entities[u->entity].position = u->position;
-                w->desc.entities[u->entity].rotation = u->rotation;
-                ed->selected = (int32_t)u->entity;
-                ed->unsaved = true;
-            }
-        } else {
-            app_show_message(app, "Nothing to undo");
+    /* Ctrl+wheel: bigger or smaller by a tenth a notch. A run of notches
+     * (less than a second apart) is one undo step. */
+    if (controls->command && controls->speed_steps != 0.0f && ed->selected >= 0) {
+        double now = window_time();
+        if (now - ed->scaled_at > 1.0) editor_push_undo(app);
+        ed->scaled_at = now;
+        Entity* e = &w->desc.entities[ed->selected];
+        e->scale = vec3_scale(e->scale, powf(1.1f, controls->speed_steps));
+        ed->unsaved = true;
+        used_wheel = true;
+    }
+    if (!ed->dragging) {
+        if (controls->undo) editor_undo(app);
+        if (controls->add_entity) editor_open_picker(app);
+        if (controls->duplicate_entity && ed->selected >= 0) editor_duplicate(app);
+        if (controls->delete_entity && ed->selected >= 0) editor_delete(app);
+        if ((controls->duplicate_entity || controls->delete_entity) && ed->selected < 0 && !controls->undo) {
+            app_show_message(app, "Click an entity first");
         }
+    }
+    if (controls->toggle_grid) {
+        ed->grid = (ed->grid + 1) % ARRAY_COUNT(k_editor_grid);
+        grid = editor_grid(ed);
+        if (grid > 0.0f) app_show_message(app, "Grid: %g m, turns by 15 degrees", (double)grid);
+        else app_show_message(app, "Grid off");
     }
     if (controls->save) editor_save(app);
     editor_draw_selection(app, forward, (float)width, (float)height);
@@ -1616,11 +1945,15 @@ static void editor_overlay(App* app) {
     const Editor* ed = &app->editor;
     const World* w = &app->scene_world;
     char text[OVERLAY_TEXT_MAX];
+    char grid[32] = "off";
+    if (editor_grid(ed) > 0.0f) snprintf(grid, sizeof(grid), "%g m", (double)editor_grid(ed));
     snprintf(text, sizeof(text),
              "Scene editor: %.200s%s\n"
-             "  click: select, drag: move (Shift: up and down), wheel while dragging: turn\n"
+             "  click: select, drag: move (Shift: up and down), wheel while dragging: turn, Ctrl+wheel: scale\n"
+             "  Insert or Ctrl+N: add, Ctrl+D: copy, Delete: delete, G: grid (%s)\n"
              "  Ctrl+Z: undo, Ctrl+S: save, right drag and WASD: look and fly, F2 or Esc: leave",
-             file_name(w->path), ed->unsaved ? " (not saved)" : "");
+             file_name(w->path), ed->unsaved ? " (not saved)" : "", grid);
+    if (ed->picker.open) append(text, sizeof(text), "\nAdd a model: arrows and Enter, or click (Esc: cancel)");
     if (ed->selected >= 0 && ed->selected < (int32_t)w->desc.count) {
         const Entity* e = &w->desc.entities[ed->selected];
         char name[ENTITY_NAME_MAX + 16];
@@ -1628,6 +1961,8 @@ static void editor_overlay(App* app) {
         else snprintf(name, sizeof(name), "entity %d", ed->selected + 1);
         append(text, sizeof(text), "\n%s: position %.3f %.3f %.3f, yaw %.1f", name, e->position.x, e->position.y,
                e->position.z, e->rotation.x);
+        if (e->scale.x == e->scale.y && e->scale.x == e->scale.z) append(text, sizeof(text), ", scale %.3g", e->scale.x);
+        else append(text, sizeof(text), ", scale %.3g %.3g %.3g", e->scale.x, e->scale.y, e->scale.z);
         if (e->parent >= 0) {
             const Entity* p = &w->desc.entities[e->parent];
             append(text, sizeof(text), " (in %s's space)", p->name[0] ? p->name : "its parent's");
@@ -1656,7 +1991,7 @@ bool app_frame(App* app, const Controls* controls) {
     if (app->has_scene && world_reload_if_changed(renderer, &app->scene_world, now)) {
         /* The file changed on disk: what the editor moved is gone, and its
          * undo steps may name other entities now. */
-        app->editor.undo_count = 0;
+        editor_forget_undo(&app->editor);
         app->editor.unsaved = false;
         app->editor.dragging = false;
     }

@@ -45,7 +45,8 @@ works, slowly: the demo runs at about 8 fps.
 - **Test models**: `tools/fetch_sample_models.sh [--sponza] [--hdri]` downloads Khronos sample
   models into `assets/models/` (gitignored, like `assets/environments/`). Never commit downloaded
   assets. The one exception is models we make ourselves, small and deterministic, kept next to
-  the scene that uses them (`scenes/chess/`, made by `tools/chess/make_chess.py`).
+  the scene that uses them (`scenes/chess/` and `scenes/chess_blender/`, made by
+  `tools/chess/make_chess.py` with Forma and `tools/chess/make_chess_blender.py` with Blender).
   The APK packs those named in `android/bundled_models.txt`: only add models whose license
   allows redistribution (CC0, CC BY), and credit them in the README's "Models in the APK".
 - **Switching models**: several model paths on the command line; M cycles (the demo scene
@@ -134,6 +135,13 @@ works, slowly: the demo runs at about 8 fps.
   (about 40 entities, one model shared by many) runs as committed. Its models and the scene file
   are made by `tools/chess/make_chess.py` (Forma through npx, Node.js; `--scene` rewrites the
   scene): change the script, not the generated files, and commit what it remakes.
+  `scenes/chess_blender.scene` is the same scene with the set modelled by
+  `tools/chess/make_chess_blender.py` (run with `blender -b --factory-startup --python ...`,
+  options after `--`), which imports `make_chess.py`'s design: a change to a piece's profile
+  goes in `make_chess.py` and both scripts are rerun. Blender's output varies from run to run
+  unless `finish` and `canonical_order` fix it: regenerate twice and `cmp` the files after
+  touching them. Blender isn't installed here: download it from download.blender.org (allowed)
+  into the scratchpad.
 - **Levels** (`--level`, `collision.c`): loaded once in `app_init`, drawn only with a loaded
   model (not the demo). In a level, `scene_load` scales the model (`Character.scale`, the gaits'
   speeds, `model_height`/`model_size`) and the lighting fits the level's bounds instead of the

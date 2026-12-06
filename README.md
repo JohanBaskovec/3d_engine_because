@@ -106,7 +106,8 @@ Current state:
 - Scene files: a `.scene` text file places entities (a model, a light, an effect, or nothing
   but a transform) in a hierarchy, with spins and animations, reloaded when saved
   (`scenes/courtyard.scene`, and `scenes/chess.scene`: a game on a table, its chess set modelled
-  with [Forma](https://github.com/wrong-nebula/forma) by `tools/chess/make_chess.py`)
+  with [Forma](https://github.com/wrong-nebula/forma) by `tools/chess/make_chess.py`;
+  `scenes/chess_blender.scene` is the same set modelled with Blender, to compare)
 - Runs on Android phones with Vulkan 1.1 (Android 9+), with touch controls; errors are shown
   on screen and saved to a text file. It starts on the low preset with the stats overlay on.
   The APK carries a few sample models, and opens `.glb` files with the system's file picker or
@@ -160,6 +161,7 @@ To try real models, fetch some from the Khronos sample-asset repository (they ar
 ./build/engine --floor assets/models/Fox.glb   # press N to switch between its animations
 ./build/engine scenes/courtyard.scene          # a scene file: several models, lights and effects
 ./build/engine scenes/chess.scene              # a chess game on a table (its models are in the repo)
+./build/engine scenes/chess_blender.scene      # the same, its set modelled with Blender instead
 ```
 
 The environments come from Khronos'
@@ -494,7 +496,7 @@ src/render/
   renderer          Frame loop, synchronization, samplers, draw calls, GPU timing
 tests/              Unit tests (CTest)
 third_party/        cgltf, stb_image and stb_easy_font (single-header libraries)
-tools/              Helper scripts; tools/chess/ models the chess scene's set with Forma
+tools/              Helper scripts; tools/chess/ models the chess scene's set with Forma and Blender
 android/            Gradle project for the APK (manifest, icon, shader compilation, bundled models)
 .github/workflows/  CI: desktop builds and tests, the APK and its releases
 ```
@@ -635,6 +637,36 @@ metalness and roughness, so the script adds a clear coat to the GLB's JSON after
 (`KHR_materials_clearcoat`): the lacquer that makes the ebony pieces shine. What Forma did less
 well: its bevel doesn't take the knight's concave outline (hence the loft), and booleans after
 its lattice deform fail, so the knight's taper is in the loft's sections instead.
+
+**The same set in Blender.** `scenes/chess_blender.scene` is the same scene with the set
+modelled again in [Blender](https://www.blender.org) (GPL, 5.3 here, run headless:
+`blender -b --factory-startup --python tools/chess/make_chess_blender.py`), into
+`scenes/chess_blender/`. The design is shared: `make_chess_blender.py` imports `make_chess.py`
+and takes its profiles, the knight's outline, the sizes and colours, so only the modelling
+differs. A lathe there is a *spin* of the profile's edges round the axis; the cut-outs are
+Boolean modifiers with the *exact* solver (it intersects the meshes' triangles precisely, where
+the fast one guesses); the knight's head is its outline extruded, rounded by a Bevel modifier
+and narrowed towards the muzzle by a Lattice, the two steps Forma refused on that shape; the
+lacquer is the material's coat, which Blender's glTF exporter writes as
+`KHR_materials_clearcoat` itself. Side by side in the engine the two sets are the same but for
+the knight's head.
+
+What Blender did less well: booleans whose cutter's pieces overlap (the rook's crossed slots)
+come back empty unless told so (`use_self`, which makes them slow); a boolean leaves an empty
+material slot behind; and its output isn't the same from run to run: the exporter writes the
+triangles in another order each time, a boolean's faces start at a different corner, and so
+quads split along the other diagonal and a few normals change in the fourth decimal. For the
+committed files not to change each time the script runs, it rebuilds each mesh from sorted
+corners, splits quads along a fixed diagonal, and after export recomputes the normals and sorts
+the vertices and triangles (`canonical_order`). Forma's output was the same bytes every time
+without any of that.
+
+Both scripts make the 15 files in a few seconds (Forma about 4 s, the Blender run about 4 s, of
+which half a second is Blender starting). Writing them cost about the same too: the Blender
+version took fewer steps, but only because the design was already worked out; most of the work,
+in either, is deciding the shapes and looking at renders, not the modelling tool's syntax.
+Forma is small (an npm package) and its scripts read well; Blender is a 350 MB download but a
+far larger toolbox.
 
 ## How compressed textures work
 

@@ -20,7 +20,7 @@ CC=clang cmake -S . -B build-clang && cmake --build build-clang
   builds desktop with GCC and Clang and the APK, all with `-Werror`, and runs the tests.
 - Unit tests cover CPU-side code only (`tests/animation_test.c`: keyframes, poses, bounds, layers,
   blending, gait measurement, the play-mode character, collision, foot IK, light clusters, the
-  texture cache, adaptive resolution, effect files, the built-in flipbooks, scene files,
+  texture cache, adaptive resolution, the navigation grid, A* and NPC steering, effect files, the built-in flipbooks, scene files,
   entity transforms, the menu's layout, the gyroscope's axes and ASTC's packing, partitions, weight grids and decoder).
   Add tests there for new CPU-side math.
 
@@ -166,6 +166,17 @@ works, slowly: the demo runs at about 8 fps.
   whatever `--anim-speed`), so pixel checks of a level run without `--play`. Jumps, platforms
   and the action clips are unit-tested (`test_jumping`); RobotExpressive has a Jump clip, and
   `--clips` maps other clips to actions.
+- **NPCs** (`navigation.c`, `npc.c`, `spawn_npcs`/`update_npcs` in `app.c`): copies of the
+  character (`npcs` in a scene, `--npcs`) that wander a level, only in a level with a character
+  that has gaits. The navigation grid is built from the level's static collision mesh when the
+  scene loads (the log's "Navigation:" line gives its size and time; keep it well under a second
+  in a release build, as phones are slower) and freed in `scene_unload`. Grid building, A*,
+  string pulling and the steering are CPU-only and unit-tested (`test_navigation`): a change to
+  how floors or links are found should keep "links consistent" and the islands there. NPCs run
+  on real time like play mode, so the playground (`npcs = 4`) can't be compared pixel for
+  pixel: pass `--npcs 0` for pixel checks of it. Check NPC changes in `scenes/playground.scene`
+  under `--validation`, switching with M, and look at screenshots over a few seconds (N, then
+  E to rise above them).
 - **Quality presets** (`app.c`): desktop starts on high, Android on low. High is the reference
   look: pixel checks run there (it's the default). Presets only turn things off or down; changing
   one waits for the GPU and recreates targets, so anything sized by the render scale or the

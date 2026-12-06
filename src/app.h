@@ -11,6 +11,8 @@
 #include "scene/demo_scene.h"
 #include "scene/effect_instance.h"
 #include "scene/fly_camera.h"
+#include "scene/navigation.h"
+#include "scene/npc.h"
 #include "world.h"
 
 /*
@@ -118,6 +120,7 @@ typedef struct AppOptions {
     float effect_scale;
     const char* level_path; /* a static model to walk through: loaded models stand in it (see app.c) */
     float character_height; /* in a level, models are scaled to this height (level units, metres) */
+    int32_t npcs;           /* in a level, this many copies of the model wander by themselves (-1: the scene's, else 0) */
     bool has_spawn;         /* in a level, models stand at `spawn` (else at its middle) */
     Vec3 spawn;
     float spawn_heading;    /* radians, the way they face: 0 = +Z, pi/2 = +X */
@@ -275,6 +278,14 @@ typedef struct App {
     uint32_t leg_count;
     float leg_offsets[4];
     float body_length; /* along its heading */
+    /* NPCs (npc.h): copies of the character wandering the level, finding
+     * their way over the navigation grid built from its collision mesh.
+     * Made by scene_load in a level, each with its own pose. */
+    NavGrid nav;
+    bool has_nav;
+    Npc* npcs;
+    ModelPose* npc_poses;
+    uint32_t npc_count;
     float body_tilt;   /* radians, nose up: a long model follows the slope */
 
     Quality quality;

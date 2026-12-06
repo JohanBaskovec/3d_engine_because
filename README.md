@@ -35,6 +35,10 @@ Current state:
   starts and how tall it is. `scenes/playground.scene` walks the Fox through a playground
   modelled with Blender (`tools/playground/make_playground.py`): stairs, ramps, crates, arches,
   a sliding platform, a lift and a turntable. The APK carries it
+- Characters that walk by themselves (NPCs, `npcs` in a scene or `--npcs`): copies of the
+  character wander the level, finding their way over a navigation grid built from the level's
+  collision mesh (stacked floors, steps, no corners cut) with A* and string pulling, and steer
+  round each other. The playground has four foxes
 - Mipmapped, anisotropically filtered textures, with mipmaps generated on the GPU
 - Free-flying camera
 - Image-based lighting from HDR environment panoramas (or a procedural sky), with a skybox:
@@ -267,6 +271,7 @@ ctest --test-dir build
 | `--character-height H` | In a level, scale models to this height, in the level's units (default 1.2) |
 | `--no-foot-ik`    | In a level, leave the feet as animated instead of on the ground |
 | `--spawn X,Y,Z[,H]` | In a level, stand models on the floor below this point (default: below the level's middle), facing H degrees (0 = +Z, 90 = +X) |
+| `--npcs N`        | In a level, N copies of the character (0 to 64) wandering by themselves, finding their way and keeping out of each other's way (default: a scene's `npcs`, else none) |
 | `--clips LIST`    | Play mode's action clips by (part of) their animations' names, e.g. `stop=Wave,turn=No`: `start`, `stop`, `turn` (both sides), `turn_left`, `turn_right`, `jump`, `fall`, `land` (default: animations named so) |
 
 Give several models to switch between them with M (the demo scene comes first, then the models
@@ -486,6 +491,8 @@ src/scene/
   fly_camera        Free-flying camera controller, driven by Controls
   character         Play mode's character: speed, turning, jumps, its idle/walk/run blend and action clips
   collision         Collision with a level: a grid of its triangles, raycasts, the character's body, moving bodies
+  navigation        Where characters can walk: a navigation grid from a level's collision mesh, A*, string pulling
+  npc               Characters that walk by themselves: wandering, following a path, steering round each other
   demo_scene        The built-in demo scene
   effect            Effect files: particle emitters as text, and placing them in a scene
   effect_instance   An effect standing in a scene: its particle systems and flipbooks
@@ -612,6 +619,7 @@ character = ../assets/models/Fox.glb   # the model play mode walks in it, as a m
 spawn = 0 0 6 180               # where it starts: x y z and a heading in degrees, as --spawn
 character_height = 0.6          # as --character-height
 play = true                     # start in play mode
+npcs = 4                        # copies of the character walking by themselves, as --npcs
 ```
 
 Run one like a model (`engine scenes/courtyard.scene`): it takes its turn in M's cycle, the
@@ -652,8 +660,9 @@ is shown, and `--level`'s comes back after it), and `play = true` starts play mo
 entities are drawn around it, but only the level collides, and the lighting fits the level.
 Saving the file reloads the entities; the level and character change the next time the scene
 is shown. A scene with a level and a
-character needs no entities at all; `spawn`, `character_height` and `play` without a
-`character` are mistakes the parser reports.
+character needs no entities at all; `spawn`, `character_height`, `play` and `npcs` without a
+`character` are mistakes the parser reports. `npcs` adds copies of the character that walk by
+themselves (see "Others walking by themselves: NPCs").
 
 ### The scene editor
 
@@ -2871,6 +2880,77 @@ and before drawing, every frame, in a level:
   `model_pose_refresh` recomputes the joint matrices and bounds.
 - On flat ground every offset is zero and nothing changes (pixel for pixel).
 
+### Others walking by themselves: NPCs
+
+A scene's `npcs = 4` (or `--npcs 4` with a level) adds copies of the character that wander the
+level on their own: each picks a place it can reach, walks there, stands a moment, and picks
+another. They're `Character`s like the player's, moved by `character_update` with the same
+collisions, gaits, turning arc and animation blend; only the stick is different. Three pieces
+make that stick (`navigation.c`, `npc.c`):
+
+**Where it can walk: the navigation grid.** Before anything can find its way, the level has to
+say where the floor is. When the scene loads, `nav_grid_build` lays square columns over the
+level, one and a half times the body's radius wide, and casts a ray straight down each through
+every surface it meets (with `collision_raycast`, the same grid of triangles the character
+collides with). Each surface is a *floor* of that column if it's flat enough (the character's
+`max_slope`), if the surface above it (the ray met it first) leaves room for the body's height,
+and if no wall is within the body's radius: eight short rays sideways at knee height (just over
+a step, so a step beside it isn't a wall) and at head height. So a bridge and the ground under
+it are two floors of one column, and the walkable area has shrunk by the radius: a path along
+the middle of the columns keeps the body off the walls without thinking about its size again.
+
+Neighbouring floors (eight directions) are then *linked* when one is within a step of the other
+and a ray just over a step high between them meets nothing (a kerb too thin for the rays down
+to see is still in the way). A diagonal also needs both of the straight links beside it, so no
+path cuts a corner a body can't. A flood fill numbers the *islands*, the sets of floors linked
+to each other: a closed room, a crate too high to step onto, the top of the tower. An NPC only
+picks destinations on its own island, so it never searches for a way that doesn't exist.
+
+This is a grid rather than the navigation meshes most engines use (Recast merges walkable cells
+into big convex polygons, which makes searches shorter), but it's the same idea with no polygon
+geometry to get wrong, and stacked floors come for free. It's built on the CPU when the scene
+loads: about 0.2 s for the playground in a release build (31,000 floors in 173 × 173 columns).
+
+**The way there: A\* and string pulling.** `nav_find_path` is A\*: it grows the set of floors
+reached from the start, always taking next the one whose distance walked so far *g* plus the
+straight-line distance to the goal *h* is smallest (a binary heap keeps them in order). Since
+the straight line can never be longer than the real way (*h* is "admissible"), the first time
+the goal comes off the heap the path to it is the shortest over the links. That path goes from
+column to column in eight directions, zigzagging across open ground, so `nav_smooth_path` pulls
+it straight like a string: from each corner, the next is the farthest point of the path a
+straight walk still reaches, which `nav_line_clear` checks by stepping along the line a quarter
+of a column at a time and making sure each step lands on a floor linked to the last. What's left
+is a handful of corners, at the ends of walls and the tops and bottoms of stairs.
+
+**Getting there without bumping: steering.** `npc_follow` points the stick at the next corner,
+moves on to the one after when it's within one and a half body radii (a corner exactly on the line
+would need a turn sharper than the walking arc), slows for the last one, and plans again from
+where it is if it hasn't got any nearer a corner for three seconds (pushed off its path, say).
+Then `npc_avoid` turns that stick away from the others, in the spirit of Craig Reynolds'
+steering behaviours. For each other character (the other NPCs and the player), it works out
+when the two would be closest if both kept their velocities, *t* = −(*r* · *v*) / |*v*|² for
+their relative position *r* and velocity *v*, and how close they'd be then. If that's within
+the next second and a half and nearer than one and a half bodies' widths (a long body like the
+fox's counts as wide as half its length), it steers away from
+where the other will be, harder the sooner and closer. Head on, that point is straight ahead,
+no help: then it turns to its right, and since both do, they pass. Overlapping, they're pushed
+straight apart, and characters on another floor (the bridge over the ground) are ignored. The
+steering only turns the stick; the walls are still the character's own collisions.
+
+Each NPC has its own random numbers (a small xorshift generator) and walks at its own pace, 0.7
+to 1.1 of the gaits' walk, so they spread out instead of marching in step. They're animated like
+the player's character, each with its own pose, and drawn after it. Like play mode, they run on
+real time, so pictures of a scene with NPCs can't be compared pixel for pixel.
+
+`tests/animation_test.c` builds a small level (a wall with a gap at its end, a low step and a
+high one, a closed room, a bridge, a pen of thin kerbs, a ramp too steep to stand on) and checks
+that floors keep off walls, the bridge's column has two floors, which places are one island and
+which aren't, that every link is consistent (both ways, one island, diagonals beside their
+straight links), that the path goes round the wall and is about the shortest, that string pulling
+leaves a few corners and no straight line crosses the wall or a kerb, random destinations, the
+nearest floor, an NPC walking its path to the end, and the steering (alone, head on, far away,
+another floor, overlapping, crossing).
+
 `tests/animation_test.c` builds small levels from quads and checks the closest point, the
 ray-triangle test, raycasts through the grid (a nearer hit in a later column, a ray across the
 whole grid), and the character: floors, walls (one big move doesn't pass through), sliding,
@@ -2917,8 +2997,8 @@ vertex.
   model's nodes (a torch in a hand), curves over a particle's life instead of start and end
   values, motion vectors for flipbook frames (smoother with fewer frames), particles casting shadows (into the shadow maps, as soft shadows), and
   collisions with what's off screen (a height map or a distance field of the scene)
-- Scenes: the character as an entity in the scene's hierarchy (several characters, others
-  walking by themselves along paths), entities
+- Scenes: the character as an entity in the scene's hierarchy (several kinds of
+  characters), entities
   that move along paths or bob, a light's flicker, glTF's own scene graph opened as entities,
   components kept in arrays by type and updated by systems (cache-friendly, and the shape most
   engines settle on)
@@ -2938,8 +3018,13 @@ vertex.
 - Textures already compressed in the file (KTX2/Basis)
 - Foot IK: lock planted feet in place while the body moves on, turn feet to
   the slope, and IK for arms (reaching, holding)
+- NPCs: merging the navigation grid's cells into polygons (a navigation mesh: shorter
+  searches, smoother paths), building it on a worker thread and saving it beside the level,
+  links for jumps and moving platforms (off-mesh links), paths and behaviours set in the scene
+  (patrols, following the player, fleeing it), and reciprocal velocity obstacles (ORCA) for
+  crowds, which avoid each other more smoothly than steering
 - Collision: a sphere cast for the camera (a ray lets it get too close to edges), collision
-  between characters, bodies that push the character (a lift rising into it from below), and
+  between characters (NPCs now only steer round each other), bodies that push the character (a lift rising into it from below), and
   a long body that stands on all its feet (a ray under each end, not just the middle)
 - Motion matching, or a blend space of start and stop clips by angle, instead of one clip per
   action; clips' root motion driving the character during them

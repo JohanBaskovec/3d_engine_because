@@ -23,6 +23,7 @@ AppOptions app_default_options(void) {
         .validation = true,
 #endif
         .exposure = 1.0f,
+        .npcs = -1,
         .sun_intensity = -1.0f,
         .env_intensity = 1.0f,
         .shadow_distance = -1.0f,
@@ -405,6 +406,134 @@ static void place_in_level(App* app, Vec3 bounds_min, Vec3 bounds_max) {
              app->shape.back);
 }
 
+/* ---- NPCs ---- */
+
+static void free_npcs(App* app) {
+    for (uint32_t i = 0; i < app->npc_count; ++i) model_pose_free(&app->npc_poses[i]);
+    free(app->npcs);
+    free(app->npc_poses);
+    app->npcs = NULL;
+    app->npc_poses = NULL;
+    app->npc_count = 0;
+    if (app->has_nav) nav_grid_free(&app->nav);
+    app->has_nav = false;
+}
+
+/* In a level, with a character that walks: the navigation grid from the
+ * level's static surfaces, for a body the character's size, then `count`
+ * copies of the character on random floors of the island the player
+ * starts on, a little apart. */
+static void spawn_npcs(App* app, uint32_t count) {
+    double start = window_time();
+    /* Columns one and a half times the body's radius: fine enough that a
+     * passage a little wider than the body stays open (the floors are
+     * already a radius from the walls), coarse enough to build in a moment
+     * (the work grows with the square of how fine). */
+    if (!nav_grid_build(&app->nav, &app->collision, &app->shape, 1.5f * app->shape.radius)) {
+        LOG_WARN("Navigation: nowhere to walk in the level, no NPCs");
+        return;
+    }
+    app->has_nav = true;
+    LOG_INFO("Navigation: %u floors in %ux%u columns of %.3g, %u islands, built in %.2f s", app->nav.node_count,
+             app->nav.nx, app->nav.nz, app->nav.cell, app->nav.component_count, window_time() - start);
+    int32_t home = nav_nearest_node(&app->nav, app->character.position, app->shape.step_height, 8);
+    if (home < 0) {
+        LOG_WARN("Navigation: the character doesn't start on a floor the grid has, no NPCs");
+        return;
+    }
+    app->npcs = calloc(count, sizeof(Npc));
+    app->npc_poses = calloc(count, sizeof(ModelPose));
+    if (!app->npcs || !app->npc_poses) FATAL("Out of memory");
+    uint32_t rng = 20240611u;
+    float apart = 4.0f * app->shape.radius + app->body_length;
+    for (uint32_t i = 0; i < count; ++i) {
+        /* A free spot: away from the player and from those placed already. */
+        int32_t node = -1;
+        for (int tries = 0; tries < 64 && node < 0; ++tries) {
+            int32_t n = nav_random_node(&app->nav, app->nav.component[home], &rng);
+            if (n < 0) break;
+            Vec3 p = app->nav.positions[n];
+            bool free_spot = vec3_length(vec3_sub(p, app->character.position)) > 2.0f * apart;
+            for (uint32_t j = 0; j < i && free_spot; ++j) {
+                free_spot = vec3_length(vec3_sub(p, app->npcs[j].character.position)) > apart;
+            }
+            if (free_spot) node = n;
+        }
+        if (node < 0) break; /* no room for more */
+        float heading = 2.0f * VM_PI * (float)(nav_random(&rng) % 360) / 360.0f;
+        npc_init(&app->npcs[i], &app->nav, node, heading, app->character.scale, 2654435761u * (i + 1));
+        model_pose_init(&app->model, &app->npc_poses[i]);
+        ++app->npc_count;
+    }
+    LOG_INFO("NPCs: %u wandering", app->npc_count);
+}
+
+/* A frame of the NPCs: each follows its path, steered round the others
+ * and the player, then walks as the player's character does, and is
+ * posed the same way. */
+static void update_npcs(App* app, float dt) {
+    uint32_t n = app->npc_count;
+    if (n == 0 || dt <= 0.0f) return;
+    /* Everyone's position and velocity: the NPCs, then the player. */
+    Vec3 positions[65], velocities[65];
+    for (uint32_t i = 0; i <= n; ++i) {
+        const Character* c = i < n ? &app->npcs[i].character : &app->character;
+        positions[i] = c->position;
+        velocities[i] = vec3_scale(vec3(sinf(c->heading), 0.0f, cosf(c->heading)), c->speed);
+    }
+    NpcWorld w = {&app->nav, app->shape.radius, app->shape.height, app->shape.step_height};
+    CharacterBounds bounds = {.world = &app->world, .shape = app->shape};
+    for (uint32_t i = 0; i < n; ++i) {
+        Npc* npc = &app->npcs[i];
+        float speed;
+        Vec2 dir = npc_follow(npc, &w, dt, &speed);
+        /* The others: everyone but this one. */
+        Vec3 others[64], other_velocities[64];
+        uint32_t count = 0;
+        for (uint32_t j = 0; j <= n; ++j) {
+            if (j == i) continue;
+            others[count] = positions[j];
+            other_velocities[count++] = velocities[j];
+        }
+        /* A long body (a fox) needs more room than its radius: half its
+         * length, as it turns. */
+        float radius = fmaxf(app->shape.radius, 0.5f * app->body_length);
+        Vec2 stick = npc_avoid(positions[i], velocities[i], (Vec2){dir.x * speed, dir.y * speed}, others,
+                               other_velocities, count, radius, app->shape.height);
+        /* The stick as play mode reads it, from a camera looking down -Z:
+         * x to the right (+X), y forward (-Z). */
+        Vec2 input = {stick.x, -stick.y};
+        character_update(&npc->character, &app->gaits, &app->model, input, app->gaits.walk_speed * npc->pace, 0.0f,
+                         dt, &bounds);
+    }
+    /* Their poses: idle, walk and run shared by speed, as the player's. */
+    for (uint32_t i = 0; i < n; ++i) {
+        int32_t animations[CHARACTER_MAX_SHARES];
+        float times[CHARACTER_MAX_SHARES], shares[CHARACTER_MAX_SHARES], weights[CHARACTER_MAX_SHARES];
+        uint32_t count = character_shares(&app->npcs[i].character, &app->gaits, &app->model, animations, times, shares);
+        animation_mix_weights(shares, count, weights);
+        AnimationLayer layers[CHARACTER_MAX_SHARES];
+        uint32_t used = 0;
+        for (uint32_t k = 0; k < count; ++k) {
+            if (animations[k] < 0 || weights[k] <= 0.0f) continue;
+            layers[used++] = (AnimationLayer){.animation = animations[k], .time = times[k], .weight = weights[k]};
+        }
+        ModelPose* pose = &app->npc_poses[i];
+        pose->pin_node = app->gaits.root_node;
+        pose->pin_x = app->pin_x;
+        pose->pin_z = app->pin_z;
+        model_pose_layers(&app->model, pose, layers, used);
+    }
+}
+
+static void draw_npcs(App* app) {
+    for (uint32_t i = 0; i < app->npc_count; ++i) {
+        Mat4 m = character_transform(&app->npcs[i].character);
+        m = mat4_mul(m, mat4_translate(vec3(0.0f, app->feet_offset, 0.0f)));
+        renderer_draw_model_posed(&app->renderer, &app->model, &app->npc_poses[i], m);
+    }
+}
+
 static void free_level_bodies(App* app) {
     for (uint32_t i = 0; i < app->body_count; ++i) collision_body_free(&app->bodies[i]);
     free(app->bodies);
@@ -711,6 +840,9 @@ static void scene_load(App* app, uint32_t index, bool first) {
         app->pin_z = MAT4_AT(root, 2, 3);
         model_pose_free(&first_frame);
     }
+    uint32_t npcs = opts->npcs >= 0 ? (uint32_t)opts->npcs : app->has_scene ? app->scene_world.desc.npcs : 0;
+    if (in_level && app->has_gaits && npcs > 0) spawn_npcs(app, npcs);
+    else if (npcs > 0) app_show_message(app, "NPCs need a level and a model with walk and run cycles");
     app->leg_count = 0;
     memset(app->leg_offsets, 0, sizeof(app->leg_offsets));
     app->body_tilt = 0.0f;
@@ -896,6 +1028,7 @@ static void scene_unload(App* app) {
         renderer_set_overlay_text(renderer, "");
     }
     /* A scene file's level goes with it; the command line's stays. */
+    free_npcs(app);
     if (app->level_from_scene) unload_level(app);
     if (app->has_smoke) renderer_destroy_particles(renderer, &app->smoke);
     app->has_smoke = false;
@@ -2075,6 +2208,7 @@ bool app_frame(App* app, const Controls* controls) {
     if (app->has_scene) world_update(&app->scene_world, dt * app->opts.anim_speed);
     if (app->posed && is_play(app, app->animation)) play_update(app, controls, dt);
     else fly_camera_update(&app->camera, controls, dt);
+    if (level_shown(app)) update_npcs(app, dt);
     if (app->posed) {
         /* The blend weight sweeps from all a to all b and back over 10 s,
          * like a character speeding up to a run and slowing down again. */
@@ -2133,6 +2267,7 @@ bool app_frame(App* app, const Controls* controls) {
     if (!renderer_begin_frame(renderer, &view, &lighting)) return false;
     if (app->posed) renderer_draw_model_posed(renderer, model, &app->pose, app->model_transform);
     else if (app->has_model) renderer_draw_model(renderer, model, mat4_identity());
+    if (level_shown(app)) draw_npcs(app);
     if (app->has_floor) renderer_draw_model(renderer, &app->floor, app->floor_transform);
     else if (!app->has_model && !app->has_scene) demo_scene_draw(renderer, &app->demo, t);
     if (app->has_scene) world_draw(renderer, &app->scene_world);

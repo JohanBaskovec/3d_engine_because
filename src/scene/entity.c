@@ -76,6 +76,12 @@ static bool scene_key(SceneDesc* d, const char* key, const char* value, uint32_t
         }
     } else if (strcmp(key, "play") == 0) {
         if (!key_value_bool(value, &d->play)) return fail(error, size, line, "play wants true or false");
+    } else if (strcmp(key, "npcs") == 0) {
+        float n;
+        if (key_value_numbers(value, &n, 1) != 1 || n < 0.0f || n > 64.0f || n != floorf(n)) {
+            return fail(error, size, line, "npcs wants a whole number, 0 to 64");
+        }
+        d->npcs = (uint32_t)n;
     } else {
         return fail(error, size, line, "unknown key '%s' in [scene]", key);
     }
@@ -184,8 +190,8 @@ bool scene_desc_parse(const char* text, SceneDesc* out, char* error, size_t erro
     }
     /* Something to show: an entity, or a level or character. */
     if (ok && out->count == 0 && !out->level[0] && !out->character[0]) ok = fail(error, error_size, r.line, "no [entity]");
-    if (ok && (out->play || out->has_spawn || out->character_height > 0.0f) && !out->character[0]) {
-        ok = fail(error, error_size, r.line, "play, spawn and character_height need a character");
+    if (ok && (out->play || out->has_spawn || out->character_height > 0.0f || out->npcs > 0) && !out->character[0]) {
+        ok = fail(error, error_size, r.line, "play, spawn, character_height and npcs need a character");
     }
     if (!ok) scene_desc_free(out);
     else out->file_count = out->count;

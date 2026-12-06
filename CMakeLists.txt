@@ -80,6 +80,8 @@ set(ENGINE_SOURCES
     src/scene/fly_camera.c
     src/scene/character.c
     src/scene/collision.c
+    src/scene/navigation.c
+    src/scene/npc.c
     src/render/light_clusters.c
     src/render/adaptive_resolution.c
     src/render/occlusion.c
@@ -158,6 +160,7 @@ endif()
 if(NOT ANDROID)
 enable_testing()
 add_executable(animation_test tests/animation_test.c src/render/animation.c src/scene/character.c src/scene/collision.c
+    src/scene/navigation.c src/scene/npc.c
     src/render/light_clusters.c src/render/texture_cache.c src/render/adaptive_resolution.c src/render/flipbook.c
     src/scene/effect.c src/scene/entity.c src/scene/scene_edit.c src/core/key_value.c src/render/menu.c src/core/log.c
     src/render/astc.c)

@@ -24,6 +24,7 @@
  *   spawn = 0 0 0 90              # standing there (x y z, heading in degrees),
  *   character_height = 0.6        # scaled to this height (default: --character-height)
  *   play = true                   # starting in play mode
+ *   npcs = 4                      # and copies of it walking around by themselves
  *
  *   [entity]
  *   name = table                  # for children to name as their parent
@@ -104,6 +105,7 @@ typedef struct SceneDesc {
     float spawn_heading; /* degrees */
     float character_height;
     bool play;
+    uint32_t npcs; /* copies of the character that wander the level by themselves (npc.h) */
 } SceneDesc;
 
 /* An entity as an [entity] section with nothing in it reads: at its

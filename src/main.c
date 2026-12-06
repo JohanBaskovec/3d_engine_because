@@ -89,6 +89,7 @@ static void print_usage(const char* exe) {
     printf("  --level FILE      a level (a glTF model) for the models to stand in and walk\n"
            "                    through in play mode, colliding with its walls and floors\n"
            "  --character-height H  in a level, scale models to this height (default 1.2)\n"
+           "  --npcs N            in a level, N copies of the model wander by themselves (a scene's npcs = N)\n"
            "  --spawn X,Y,Z[,HEADING]  in a level, where models stand (default: its\n"
            "                    middle), facing HEADING degrees (0 = +Z, 90 = +X)\n"
            "  --no-foot-ik      in a level, don't put the feet on the ground (steps, slopes)\n"
@@ -180,6 +181,12 @@ static AppOptions parse_options(int argc, char** argv, long* max_frames) {
             opts.character_height = strtof(argv[++i], NULL);
             if (!(opts.character_height > 0.0f)) {
                 fprintf(stderr, "--character-height expects a positive number\n");
+                exit(EXIT_FAILURE);
+            }
+        } else if (strcmp(argv[i], "--npcs") == 0 && i + 1 < argc) {
+            opts.npcs = atoi(argv[++i]);
+            if (opts.npcs < 0 || opts.npcs > 64) {
+                fprintf(stderr, "--npcs expects 0 to 64\n");
                 exit(EXIT_FAILURE);
             }
         } else if (strcmp(argv[i], "--spawn") == 0 && i + 1 < argc) {

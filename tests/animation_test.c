@@ -22,6 +22,8 @@
 #include "scene/character.h"
 #include "scene/effect.h"
 #include "scene/entity.h"
+#include "scene/navigation.h"
+#include "scene/npc.h"
 #include "scene/scene_edit.h"
 
 static int failures = 0;
@@ -1764,12 +1766,15 @@ static void test_scenes(void) {
         {"[scene]\ncharacter = fox.glb\nspawn = 1 2\n", "line 3: spawn wants x y z, or x y z heading"},
         {"[scene]\ncharacter = fox.glb\ncharacter_height = 0\n", "line 3: character_height wants a number above 0"},
         {"[scene]\ncharacter = fox.glb\nplay = yes\n", "line 3: play wants true or false"},
-        {"[scene]\nlevel = a.glb\nplay = true\n", "line 3: play, spawn and character_height need a character"},
+        {"[scene]\nlevel = a.glb\nplay = true\n", "line 3: play, spawn, character_height and npcs need a character"},
+        {"[scene]\nlevel = a.glb\nnpcs = 2\n", "line 3: play, spawn, character_height and npcs need a character"},
+        {"[scene]\ncharacter = fox.glb\nnpcs = 65\n", "line 3: npcs wants a whole number, 0 to 64"},
+        {"[scene]\ncharacter = fox.glb\nnpcs = 1.5\n", "line 3: npcs wants a whole number, 0 to 64"},
     };
     /* Play mode in a scene: a level and a character are enough, without
      * entities. */
     ok = scene_desc_parse("[scene]\nlevel = playground/level.glb\ncharacter = ../models/Fox.glb\n"
-                          "spawn = 1 0.5 -2 90\ncharacter_height = 0.6\nplay = true\n",
+                          "spawn = 1 0.5 -2 90\ncharacter_height = 0.6\nplay = true\nnpcs = 4\n",
                           &d, error, sizeof(error));
     check(ok, "scene: play mode, no entities", 0, 1);
     if (ok) {
@@ -1779,10 +1784,11 @@ static void test_scenes(void) {
               "scene: spawn", d.spawn_heading, 90);
         check_near("scene: character height", d.character_height, 0.6f);
         check(d.play && d.count == 0, "scene: play, no entities", (float)d.count, 0);
+        check(d.npcs == 4, "scene: npcs", (float)d.npcs, 4);
         scene_desc_free(&d);
     }
     ok = scene_desc_parse("[scene]\ncharacter = fox.glb\nspawn = 1 2 3\n[entity]\n", &d, error, sizeof(error));
-    check(ok && d.spawn_heading == 0.0f && d.character_height == 0.0f && !d.play && !d.level[0],
+    check(ok && d.spawn_heading == 0.0f && d.character_height == 0.0f && !d.play && !d.level[0] && d.npcs == 0,
           "scene: spawn without heading, defaults", d.spawn_heading, 0);
     if (ok) scene_desc_free(&d);
     /* Paths from a scene file: relative to its folder, "folder/.." folded. */
@@ -2081,6 +2087,199 @@ static void test_scene_edit_structure(void) {
     desc.entities[3] = moved;
     check(scene_edit_text(want, &desc, NULL) == NULL, "edit: added before the file's", 0, 0);
     scene_desc_free(&desc);
+}
+
+/* A box from lo to hi, its six faces facing out. */
+static void level_box(Vec3 lo, Vec3 hi) {
+    level_quad(vec3(lo.x, hi.y, lo.z), vec3(lo.x, hi.y, hi.z), vec3(hi.x, hi.y, hi.z), vec3(hi.x, hi.y, lo.z)); /* top */
+    level_quad(vec3(lo.x, lo.y, lo.z), vec3(hi.x, lo.y, lo.z), vec3(hi.x, lo.y, hi.z), vec3(lo.x, lo.y, hi.z)); /* bottom */
+    level_quad(vec3(lo.x, lo.y, lo.z), vec3(lo.x, lo.y, hi.z), vec3(lo.x, hi.y, hi.z), vec3(lo.x, hi.y, lo.z)); /* -X */
+    level_quad(vec3(hi.x, lo.y, lo.z), vec3(hi.x, hi.y, lo.z), vec3(hi.x, hi.y, hi.z), vec3(hi.x, lo.y, hi.z)); /* +X */
+    level_quad(vec3(lo.x, lo.y, lo.z), vec3(lo.x, hi.y, lo.z), vec3(hi.x, hi.y, lo.z), vec3(hi.x, lo.y, lo.z)); /* -Z */
+    level_quad(vec3(lo.x, lo.y, hi.z), vec3(hi.x, lo.y, hi.z), vec3(hi.x, hi.y, hi.z), vec3(lo.x, hi.y, hi.z)); /* +Z */
+}
+
+/* Navigation (navigation.c): a floor from -6 to 6 with a wall across x = 0
+ * (from z = -6 to 3: the way round is the gap from 3 to 6), a step 0.2
+ * high and a block 0.6 high beside it, a closed room, a bridge, a pen of
+ * thin kerbs and a steep ramp. */
+static void test_navigation(void) {
+    s_level_vertices = s_level_index_count = 0;
+    level_quad(vec3(-6, 0, -6), vec3(-6, 0, 6), vec3(6, 0, 6), vec3(6, 0, -6));
+    level_box(vec3(-0.1f, 0, -6), vec3(0.1f, 2, 3));            /* the wall */
+    level_box(vec3(2, 0, -5), vec3(3, 0.2f, -4));               /* a step */
+    level_box(vec3(4, 0, -5), vec3(5, 0.6f, -4));               /* too high a step */
+    level_box(vec3(-5, 0, -5), vec3(-4.9f, 2, -2));             /* a closed room: four walls and a roof */
+    level_box(vec3(-2.1f, 0, -5), vec3(-2, 2, -2));
+    level_box(vec3(-5, 0, -5.1f), vec3(-2, 2, -5));
+    level_box(vec3(-5, 0, -2), vec3(-2, 2, -1.9f));
+    level_box(vec3(-5, 2, -5.1f), vec3(-2, 2.1f, -1.9f));
+    level_box(vec3(2, 1.9f, 1), vec3(5, 2, 2));                 /* a bridge, high over the floor */
+    /* A pen of kerbs taller than a step, too thin for the rays down to
+     * meet (between the columns' middles) and below the knee-high rays. */
+    level_box(vec3(0.98f, 0, 4), vec3(1.02f, 0.35f, 5));
+    level_box(vec3(1.98f, 0, 4), vec3(2.02f, 0.35f, 5));
+    level_box(vec3(1, 0, 3.98f), vec3(2, 0.35f, 4.02f));
+    level_box(vec3(1, 0, 4.98f), vec3(2, 0.35f, 5.02f));
+    /* A ramp too steep to stand on (1.2 up for 1 along), though not so
+     * steep that the knee-high rays meet it. */
+    level_quad(vec3(-5.8f, 0, 3.5f), vec3(-5.8f, 0, 5.5f), vec3(-4.8f, 1.2f, 5.5f), vec3(-4.8f, 1.2f, 3.5f));
+    CollisionMesh mesh;
+    check(collision_mesh_build(&mesh, s_level_positions, s_level_indices, s_level_index_count), "nav: level", 0, 0);
+    CharacterShape shape = {.radius = 0.25f, .height = 1.0f, .step_height = 0.3f, .max_slope = 0.7f};
+    NavGrid g;
+    bool ok = nav_grid_build(&g, &mesh, &shape, 0.25f);
+    check(ok && g.node_count > 1000, "nav: grid", (float)g.node_count, 1000);
+    if (!ok) {
+        collision_mesh_free(&mesh);
+        return;
+    }
+    /* Nothing walkable within the radius of the wall. */
+    bool clear = true;
+    for (uint32_t n = 0; n < g.node_count; ++n) {
+        Vec3 p = g.positions[n];
+        if (p.y < 0.5f && p.z < 3.0f && fabsf(p.x) - 0.1f < shape.radius - 1e-3f) clear = false;
+    }
+    check(clear, "nav: kept off the wall", 0, 0);
+    /* Every link: to the neighbouring column that way, going both ways, on
+     * one island, and a diagonal only beside its two straight links. */
+    bool consistent = true;
+    for (uint32_t n = 0; n < g.node_count && consistent; ++n) {
+        for (int d = 0; d < NAV_DIRECTIONS; ++d) {
+            int32_t m = g.links[n][d];
+            if (m < 0) continue;
+            Vec3 step = vec3_sub(g.positions[m], g.positions[n]);
+            consistent = consistent && fabsf(step.x - (float)nav_direction_x[d] * g.cell) < 1e-3f &&
+                         fabsf(step.z - (float)nav_direction_z[d] * g.cell) < 1e-3f &&
+                         g.links[m][(d + 4) % NAV_DIRECTIONS] == (int32_t)n && g.component[m] == g.component[n] &&
+                         ((d & 1) == 0 || (g.links[n][d - 1] >= 0 && g.links[n][(d + 1) % NAV_DIRECTIONS] >= 0));
+        }
+    }
+    check(consistent, "nav: links consistent", 0, 0);
+    /* Nothing stands on the steep ramp (the floor under its high end does). */
+    bool off_ramp = true;
+    for (uint32_t n = 0; n < g.node_count; ++n) {
+        Vec3 p = g.positions[n];
+        if (p.x > -5.8f && p.x < -4.8f && p.z > 3.5f && p.z < 5.5f && p.y > 0.01f) off_ramp = false;
+    }
+    check(off_ramp, "nav: not on the steep ramp", 0, 0);
+    /* The bridge's column has two floors: the bridge and the ground. */
+    int32_t on_bridge = nav_node_at(&g, vec3(3.6f, 2.5f, 1.6f), 0.3f);
+    int32_t under = nav_node_at(&g, vec3(3.6f, 0.5f, 1.6f), 0.3f);
+    check(on_bridge >= 0 && under >= 0 && fabsf(g.positions[on_bridge].y - 2.0f) < 1e-3f &&
+              fabsf(g.positions[under].y) < 1e-3f,
+          "nav: two floors in a column", on_bridge >= 0 ? g.positions[on_bridge].y : -1.0f, 2.0f);
+    /* Linked: the low step to the floor; not: the high one, the bridge, the room. */
+    int32_t left = nav_node_at(&g, vec3(-3.4f, 0.5f, 2.4f), 0.3f), right = nav_node_at(&g, vec3(3.4f, 0.5f, -2.4f), 0.3f);
+    int32_t step = nav_node_at(&g, vec3(2.6f, 0.5f, -4.6f), 0.3f), high = nav_node_at(&g, vec3(4.6f, 1.0f, -4.6f), 0.3f);
+    int32_t room = nav_node_at(&g, vec3(-3.4f, 0.5f, -3.4f), 0.3f);
+    check(left >= 0 && right >= 0 && step >= 0 && high >= 0 && room >= 0 && on_bridge >= 0, "nav: nodes found", 0, 0);
+    if (left >= 0 && right >= 0 && step >= 0 && high >= 0 && room >= 0 && on_bridge >= 0) {
+        check(g.component[left] == g.component[right] && g.component[step] == g.component[right],
+              "nav: the floor and the low step are one island", 0, 0);
+        check(g.component[high] != g.component[right], "nav: the high step is another", 0, 0);
+        check(g.component[room] != g.component[right], "nav: the closed room is another", 0, 0);
+        check(g.component[on_bridge] != g.component[right], "nav: the bridge is another", 0, 0);
+        int32_t pen = nav_node_at(&g, vec3(1.375f, 0.5f, 4.375f), 0.3f);
+        int32_t by_pen = nav_node_at(&g, vec3(0.625f, 0.5f, 4.375f), 0.3f);
+        check(pen >= 0 && by_pen >= 0 && g.component[pen] != g.component[right] &&
+                  g.component[by_pen] == g.component[right],
+              "nav: the pen of kerbs is another", 0, 0);
+        check(pen >= 0 && by_pen >= 0 && !nav_line_clear(&g, by_pen, pen, shape.step_height),
+              "nav: no straight line over a kerb", 0, 0);
+
+        /* The way from one side of the wall to the other goes through the gap. */
+        int32_t path[4096];
+        uint32_t count = nav_find_path(&g, left, right, path, 4096);
+        check(count > 2, "nav: a path", (float)count, 3);
+        float through = -INFINITY, length = 0.0f;
+        for (uint32_t i = 0; i < count; ++i) {
+            through = fmaxf(through, g.positions[path[i]].z);
+            if (i > 0) length += vec3_length(vec3_sub(g.positions[path[i]], g.positions[path[i - 1]]));
+        }
+        check(through > 3.0f, "nav: through the gap", through, 3.0f);
+        /* No shorter than going round the wall's end (and A* finds about that). */
+        Vec3 a = g.positions[left], b = g.positions[right], corner = vec3(0.0f, 0.0f, 3.0f + shape.radius);
+        float round = vec3_length(vec3_sub(corner, a)) + vec3_length(vec3_sub(b, corner));
+        check(length >= round - 1e-3f && length < round * 1.12f, "nav: about the shortest", length, round);
+        /* Straightened: a handful of corners, the first and last kept, and
+         * each straight stretch walkable. */
+        Vec3 corners[64];
+        uint32_t n = nav_smooth_path(&g, path, count, shape.step_height, corners, 64);
+        check(n >= 3 && n <= 5, "nav: string pulled", (float)n, 3);
+        check(n >= 2 && vec3_length(vec3_sub(corners[0], a)) < 1e-6f && vec3_length(vec3_sub(corners[n - 1], b)) < 1e-6f,
+              "nav: ends kept", 0, 0);
+        check(!nav_line_clear(&g, left, right, shape.step_height), "nav: no straight line through the wall", 0, 0);
+        int32_t near_left = nav_node_at(&g, vec3(-3.4f, 0.5f, -0.6f), 0.3f);
+        check(near_left >= 0 && nav_line_clear(&g, left, near_left, shape.step_height), "nav: a clear line", 0, 0);
+        check(nav_find_path(&g, left, room, path, 4096) == 0, "nav: no way into the room", 0, 0);
+        check(nav_find_path(&g, left, right, path, 3) == 0, "nav: path too long for the buffer", 0, 0);
+        /* Random destinations stay on the island. */
+        uint32_t rng = 1234;
+        bool same = true;
+        for (int i = 0; i < 50; ++i) {
+            int32_t r = nav_random_node(&g, g.component[left], &rng);
+            same = same && r >= 0 && g.component[r] == g.component[left];
+        }
+        check(same, "nav: random nodes on the island", 0, 0);
+        /* Nearest: off the grid (inside the wall), the nearest floor beside it. */
+        int32_t near = nav_nearest_node(&g, vec3(0.0f, 0.5f, -2.0f), 0.3f, 3);
+        check(near >= 0 && fabsf(g.positions[near].x) < 0.6f, "nav: nearest beside the wall",
+              near >= 0 ? g.positions[near].x : 99.0f, 0);
+
+        /* An NPC walking the path (moved straight where it's told) gets there
+         * and stops to wait. */
+        Npc npc;
+        npc_init(&npc, &g, left, 0.0f, 1.0f, 99);
+        npc.wait = 0.0f;
+        NpcWorld world = {&g, shape.radius, shape.height, shape.step_height};
+        bool planned = npc_plan(&npc, &world);
+        check(planned && npc.path_count >= 2, "npc: planned", (float)npc.path_count, 2);
+        float walked = 0.0f;
+        bool arrived = false;
+        for (int frame = 0; frame < 2000 && planned; ++frame) {
+            float speed;
+            Vec2 dir = npc_follow(&npc, &world, 1.0f / 60.0f, &speed);
+            if (npc.wait > 0.0f) {
+                arrived = true;
+                break;
+            }
+            Vec3 step3 = vec3(dir.x * speed * 2.0f / 60.0f, 0.0f, dir.y * speed * 2.0f / 60.0f);
+            npc.character.position = vec3_add(npc.character.position, step3);
+            int32_t under_npc = nav_node_at(&g, npc.character.position, 0.3f);
+            if (under_npc >= 0) npc.character.position.y = g.positions[under_npc].y;
+            walked += vec3_length(step3);
+        }
+        check(arrived && walked > 1.0f, "npc: walked to its destination", walked, 1);
+    }
+
+    /* Avoiding: alone, the stick is the path's; head on, both turn right
+     * (each its own), so they pass; overlapping, pushed apart. */
+    Vec3 me = vec3(0, 0, 0), other = vec3(0, 0, -2); /* a second apart, at 1 + 1 m/s */
+    Vec3 my_velocity = vec3(0, 0, -1), other_velocity = vec3(0, 0, 1);
+    Vec2 forward = {0.0f, -1.0f};
+    Vec2 alone = npc_avoid(me, my_velocity, forward, NULL, NULL, 0, 0.25f, 1.0f);
+    check(alone.x == 0.0f && alone.y == -1.0f, "npc: alone, straight on", alone.x, 0);
+    Vec2 turned = npc_avoid(me, my_velocity, forward, &other, &other_velocity, 1, 0.25f, 1.0f);
+    Vec2 theirs = npc_avoid(other, other_velocity, (Vec2){0.0f, 1.0f}, &me, &my_velocity, 1, 0.25f, 1.0f);
+    check(turned.x > 0.1f && theirs.x < -0.1f, "npc: head on, both turn right", turned.x, 0.1f);
+    Vec3 far_away = vec3(0, 0, -30);
+    Vec2 calm = npc_avoid(me, my_velocity, forward, &far_away, &other_velocity, 1, 0.25f, 1.0f);
+    check(calm.x == 0.0f && calm.y == -1.0f, "npc: far away, no turn", calm.x, 0);
+    Vec3 upstairs = vec3(0, 3, -1);
+    Vec2 other_floor = npc_avoid(me, my_velocity, forward, &upstairs, &other_velocity, 1, 0.25f, 1.0f);
+    check(other_floor.x == 0.0f, "npc: another floor ignored", other_floor.x, 0);
+    Vec3 touching = vec3(0.2f, 0, 0), still = vec3(0, 0, 0);
+    Vec2 apart = npc_avoid(me, still, (Vec2){0, 0}, &touching, &still, 1, 0.25f, 1.0f);
+    check(apart.x < -0.1f, "npc: overlapping, pushed apart", apart.x, -0.1f);
+    /* Crossing paths (the other comes from the right): it steers away from
+     * where they'd meet. */
+    Vec3 from_right = vec3(1, 0, -1), leftwards = vec3(-1, 0, 0);
+    Vec2 crossing = npc_avoid(me, my_velocity, forward, &from_right, &leftwards, 1, 0.25f, 1.0f);
+    check(crossing.x != 0.0f || crossing.y != -1.0f, "npc: crossing, steers", crossing.x, 0);
+
+    nav_grid_free(&g);
+    collision_mesh_free(&mesh);
 }
 
 /* The texel an ASTC block's endpoints and weight give, worked out the way
@@ -2597,6 +2796,7 @@ int main(void) {
     test_scenes();
     test_scene_edit();
     test_scene_edit_structure();
+    test_navigation();
     test_astc();
     test_menu_and_gyro();
     if (failures) {

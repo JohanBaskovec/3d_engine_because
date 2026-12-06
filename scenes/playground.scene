@@ -5,7 +5,8 @@
 # Khronos sample model (tools/fetch_sample_models.sh), bundled in the APK.
 #
 # WASD (or the left stick) walks, space jumps; N leaves play mode (it comes
-# back after the Fox's own animations).
+# back after the Fox's own animations). Four more foxes walk around by
+# themselves, over the floors they can reach, keeping out of each other's way.
 
 [scene]
 sun = -0.45 0.8 0.4
@@ -15,3 +16,4 @@ character = ../assets/models/Fox.glb
 character_height = 0.6
 spawn = 0 0 6 180               # in front of the crates, looking towards the decks
 play = true
+npcs = 4                        # other foxes wandering about, finding their way (npc.h)
